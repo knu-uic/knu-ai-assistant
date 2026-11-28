@@ -1,0 +1,43 @@
+/* Reader window shares the console palette, with space reserved for document content. */
+.server-console .notice-dialog{width:min(1020px,calc(100vw - 64px));height:min(820px,calc(100vh - 64px));top:32px;right:32px;min-width:min(420px,calc(100vw - 20px));border:1px solid #cbd9cf;border-radius:14px;background:#fff;box-shadow:0 20px 80px #102b2433}
+.server-console .notice-dialog[open]{display:flex;flex-direction:column}
+.server-console .notice-dialog-head{flex-shrink:0;min-height:54px;padding:10px 20px;background:#172d25;color:#edf5f0;border-bottom:1px solid #294638}
+.server-console .notice-dialog-head strong{font-size:13px;letter-spacing:.01em}
+.server-console .notice-dialog-head button{font-size:11px;padding:6px 10px;color:#d9eadd;background:#294438;border:1px solid #496554}
+.server-console .notice-dialog .detail{height:auto;min-height:0;flex:1;padding:22px 24px;scrollbar-gutter:stable;font-size:13px;color:#273b30}
+.server-console .notice-dialog .detail>.eyebrow{font-size:10px;letter-spacing:.04em;color:#538166}
+.server-console .notice-dialog .detail h2{font-size:23px;letter-spacing:-.035em;line-height:1.45;margin:6px 0 16px;overflow-wrap:anywhere}
+.server-console .notice-dialog .detail h3{font-size:13px;color:#335b43;margin:22px 0 10px}
+.server-console .notice-dialog .metadata{flex-wrap:wrap;align-items:center;gap:6px 16px;padding:10px 0;margin-bottom:12px;font-size:11px;color:#7b887f;border-top:1px solid #e6ece7}
+.server-console .notice-dialog .metadata .text-link{padding:0;font-size:11px}
+.server-console .notice-dialog .detail>.muted{font-size:11px;line-height:1.6}
+.server-console .notice-dialog .curriculum-detail-controls{margin:0 0 14px;padding:12px 14px;background:#f6f9f7;border-radius:8px}
+.server-console .notice-dialog .curriculum-source-actions{gap:6px;margin-bottom:12px}
+.server-console .notice-dialog .curriculum-source-actions button{font-size:11px;padding:7px 10px}
+.server-console .notice-dialog .curriculum-detail-controls label{font-size:11px;color:#6a7e70;gap:6px}
+.server-console .notice-dialog .curriculum-detail-controls select{font-size:13px;padding:7px 10px;border-radius:6px}
+.server-console .notice-dialog .curriculum-detail-controls p{font-size:10px;margin-top:6px}
+.notice-audience-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(200px,100%),1fr));gap:8px}
+.server-console .notice-dialog .notice-audience-grid article{border:1px solid #e2eae4;border-radius:7px;background:#fafcfb;padding:10px 12px;font-size:12px;line-height:1.6}
+.server-console .notice-dialog .notice-metadata article p{font-size:10px;color:#859188;line-height:1.6;margin:5px 0 0}
+.server-console .notice-dialog .stored-body{padding:16px;background:#fafcfb;border:1px solid #e2eae4;border-radius:8px;min-width:0}
+.server-console .notice-dialog .notice-attachment{border:1px solid #dce6df;border-radius:8px;margin:8px 0;padding:0;min-width:0;overflow:hidden}
+.server-console .notice-dialog .notice-attachment>summary{padding:12px 14px;cursor:pointer;font-size:12px;font-weight:600;color:#355a43;background:#f5f8f6;overflow-wrap:anywhere}
+.server-console .notice-dialog .notice-attachment>.text-link{margin:8px 12px;font-size:11px}
+.server-console .notice-dialog .attachment-markdown{max-height:none;background:white;border-radius:0;padding:14px;overflow:visible;min-width:0}
+.markdown-content .document-table-scroll{width:100%;max-width:100%;overflow-x:auto;margin:12px 0;border:1px solid #dce5df;border-radius:6px;overscroll-behavior-x:contain;container-type:inline-size}
+.markdown-content .document-table-scroll:focus-visible{outline:2px solid #629a77;outline-offset:2px}
+.markdown-content .document-table-scroll>table{display:table;width:100%;min-width:0;max-width:none;table-layout:auto;margin:0;border-collapse:collapse;font-size:12px;line-height:1.45}
+.markdown-content .document-table-scroll th,.markdown-content .document-table-scroll td{padding:4px 6px;white-space:nowrap;overflow-wrap:normal;word-break:normal;vertical-align:middle}
+.markdown-content .document-table-scroll th{background:#edf4ef;color:#335941}
+@media(max-width:700px){.server-console .notice-dialog .detail{padding:16px}.server-console .notice-dialog .detail h2{font-size:20px}}
+
+.server-console .notice-dialog-head>.notice-dialog-head-actions,
+.server-console #notice-dialog-actions{display:flex;align-items:center;gap:7px}
+.server-console .notice-dialog-head-actions button{width:30px;height:30px;flex:0 0 30px;padding:6px;border-radius:6px;display:inline-flex;align-items:center;justify-content:center}
+.server-console .notice-dialog-head-actions button svg{width:16px;height:16px}
+.server-console .notice-dialog-head-actions button:hover{background:#365b47}
+.server-console .notice-dialog-head-actions .notice-delete-icon{color:#f2b7b0;background:transparent;border:1px solid #80544e}
+.server-console .notice-dialog-head-actions .notice-delete-icon:hover{background:#613d39}
+.server-console .notice-dialog-head-actions button:focus-visible{outline:2px solid #98cead;outline-offset:2px}
+.server-console .notice-dialog-head-actions button:disabled{opacity:.45;cursor:wait}

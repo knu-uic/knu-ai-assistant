@@ -17,7 +17,8 @@ def test_chunk_boundary_keeps_figure_number_with_inline_description():
 def test_every_independent_figure_chunk_keeps_marker(monkeypatch, figure_type):
     class FakeEmbedder:
         def embed_documents(self, values):
-            return [[float(index)] for index, _ in enumerate(values)]
+            from api.runtime_settings import load_settings
+            return [[float(index)] * load_settings()["embedding"]["dimension"] for index, _ in enumerate(values)]
 
     monkeypatch.setattr("embedding.embed.get_embeddings", lambda *_args: FakeEmbedder())
     text = "[그림 3]\n" + ("긴 문맥 설명 " * 80)
@@ -32,14 +33,16 @@ def test_every_independent_figure_chunk_keeps_marker(monkeypatch, figure_type):
         }],
     )
 
-    assert len(chunks) > 1
+    assert len(chunks) == 1
+    assert text in chunks[0][1]
     assert all("[그림 3]" in chunk[1] for chunk in chunks)
 
 
 def test_every_body_figure_chunk_keeps_body_marker(monkeypatch):
     class FakeEmbedder:
         def embed_documents(self, values):
-            return [[float(index)] for index, _ in enumerate(values)]
+            from api.runtime_settings import load_settings
+            return [[float(index)] * load_settings()["embedding"]["dimension"] for index, _ in enumerate(values)]
 
     monkeypatch.setattr("embedding.embed.get_embeddings", lambda *_args: FakeEmbedder())
     chunks = embed_document_chunks(
@@ -52,12 +55,13 @@ def test_every_body_figure_chunk_keeps_body_marker(monkeypatch):
         }],
     )
 
-    assert len(chunks) > 1
+    assert len(chunks) == 1
+    assert "메뉴 선택 화면 설명 " * 80 in chunks[0][1]
     assert all(chunk[3] == "body_figure" for chunk in chunks)
     assert all("[본문 그림 2]" in chunk[1] for chunk in chunks)
 
 
-def test_pdf_table_chunks_keep_page_table_source_and_header():
+def test_pdf_table_keeps_all_rows_with_page_source_and_header():
     source = (
         "[PDF 1페이지 표 1]\n"
         "[표 헤더] 과목명 | 1학년 1학기 | 계\n"
@@ -65,8 +69,4 @@ def test_pdf_table_chunks_keep_page_table_source_and_header():
     )
 
     chunks = chunk_text(source, chunk_size=180, overlap=30)
-    row_chunks = [chunk for chunk in chunks[1:] if "[행]" in chunk]
-
-    assert row_chunks
-    assert all("[PDF 1페이지 표 1]" in chunk for chunk in row_chunks)
-    assert all("[표 헤더] 과목명 | 1학년 1학기 | 계" in chunk for chunk in row_chunks)
+    assert chunks == [source]

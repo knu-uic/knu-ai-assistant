@@ -1,0 +1,29 @@
+{
+  "schemaVersion": 1,
+  "source": "Codmes/packages/office-engine",
+  "files": {
+    "__init__.py": "48f003087b6cc1990e84a95cbc35c05d2fca005032bf9971b8a8dfe3c6f10593",
+    "__main__.py": "6dcad73e85fe0937207779af73f881c36d28771484c7ae7de918052bb0ea4cd7",
+    "biff.py": "52ecd1875cedccb17c77248c4bb06388875dc91f370c2d5253e29a96462ea23c",
+    "blocks.py": "b6e404ae6efe80f0130b3952f8f1628837d5164ed02e3a03868003f3ee3d0db2",
+    "cells.py": "1e26526e27c9463806e072bf135058a0aa3265b521084735585fcd2b2ed7086d",
+    "diagrams.py": "bfe93e09bfae41ae0cb9474d62f96b43c3165935dcf1357d838012a5b459ee43",
+    "document.py": "559734425d27d84336b82a29456469d40ea7be9efe8200b954d33079f049d478",
+    "editor_blocks.py": "0a347ed501481bc6ac04a5b63ec473005b28c0ab539cbe01a89445f2e74568bb",
+    "embedded_ocr.py": "92ea9dbc54ddceb3748ff285b0d9f29afe4a69eb807668504d12f5e1361c4d06",
+    "figure-response.json": "ad1624ec8cc4263571f2614497256cc04ea20eda82a405d6580cc86b813ebd30",
+    "figure.py": "961191a07d3995e855627e64201ba0487bc4327dd71bc22f8eedafc2f03fcaa2",
+    "graph.py": "3741b6bc31e1c3b86a07244c18dd5eff5bfdb57a0570b9431fb05af968e74fdb",
+    "java/OfficeEngine.java": "236a03819028cbf4e21e1be95a1124ce9c418e8a1d103ff7eae14b285c4c1268",
+    "page_crop.py": "1e566269b47a146499a6ec51b6ee27ed91767ccf3a8625e35c87c7ebc35b0a28",
+    "prepare.py": "7eac600db43d5212d3b927d427adf1106416e6ff0253bcbd0af056c924619911",
+    "preservation.py": "3ecda793d225e770f6db162708b8abfed4aa2cca658549b1fbd7adc2f239a82d",
+    "raster.py": "9f180b3694543ee060e93a7803ebcce19ba86ba2c7a907934f6c15c93cc73b69",
+    "runtime.py": "ba4dd685b682531dd0dab6f6551a01eca789182d87264e2dc0ee586045f5cbf4",
+    "source_charts.py": "9fc8858ac07095fa9836e948bae1b6c8cf3cf0f89251ba15181fa105c65aa3a2"
+  },
+  "knuLocalFiles": [
+    "blocks.py",
+    "raster.py"
+  ]
+}

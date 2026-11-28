@@ -72,6 +72,9 @@ pub struct StandaloneRuntime {
 }
 
 impl StandaloneRuntime {
+    pub fn node_path(&self) -> PathBuf {
+        self.runtime_root.join("node/bin").join(executable("node"))
+    }
     pub fn discover(runtime_root: PathBuf, data_root: PathBuf) -> Result<Self, String> {
         let postgres = runtime_root
             .join("postgres/bin")
@@ -155,6 +158,13 @@ impl StandaloneRuntime {
         Ok(selected)
     }
 
+    pub fn set_api_port(&self, port: u16) -> Result<(), String> {
+        let updated = RuntimePorts { api: port, ..self.ports() };
+        save_ports(&self.data_root, updated)?;
+        *self.ports.lock().map_err(|_| "port lock failed")? = updated;
+        Ok(())
+    }
+
     pub fn prepare_api_port(&self, logs: &Arc<Mutex<VecDeque<String>>>) -> Result<u16, String> {
         let current = self.ports();
         let selected = select_available_port(current.api, 8000, 8019, "KNU API")?;
@@ -188,10 +198,7 @@ impl StandaloneRuntime {
             // independently of the user's legacy console code page.
             .env("PYTHONUTF8", "1")
             .env("PYTHONIOENCODING", "utf-8")
-            .env(
-                "KNU_CONTEXT_NODE",
-                self.runtime_root.join("node/bin").join(executable("node")),
-            )
+            .env("KNU_AGENT_NODE", self.node_path())
             .env("RUNTIME_ENV", "local")
             .env(
                 "DATABASE_URL",
@@ -232,22 +239,13 @@ impl StandaloneRuntime {
                 "OPENAI_COMPAT_BASE_URL",
                 env_or("OPENAI_COMPAT_BASE_URL", "http://127.0.0.1:11434/v1"),
             )
-            .env("VLM_PROVIDER", env_or("VLM_PROVIDER", "ollama"))
+            .env("LLM_PROVIDER", env_or("LLM_PROVIDER", "ollama"))
             .env("LLM_MODEL", env_or("LLM_MODEL", "gemma4:12b-mlx"))
-            .env(
-                "DOCUMENT_IMAGE_ANALYSIS_ENABLED",
-                env_or("DOCUMENT_IMAGE_ANALYSIS_ENABLED", "true"),
-            )
             .env(
                 "NOTICE_POLL_ENABLED",
                 env_or("NOTICE_POLL_ENABLED", "false"),
             )
             .env("DOCUMENT_ASSETS_ROOT", self.data_root.join("assets"))
-            .env(
-                "HWP2HWPX_JAR",
-                self.runtime_root
-                    .join("knu/server/api/third_party/hwp2hwpx/build/hwp2hwpx-patched.jar"),
-            )
             .env("HWP_ASSETS_ROOT", self.data_root.join("assets"))
             .env(
                 "KNU_CODEX_AUTH_PATH",
@@ -256,13 +254,13 @@ impl StandaloneRuntime {
             .env(
                 "PLAYWRIGHT_BROWSERS_PATH",
                 &self.browser_root,
-            )
-            .env(
-                "PADDLE_PDX_CACHE_HOME",
-                self.runtime_root.join("knu/.paddlex"),
-            )
-            .env("PADDLE_PDX_MODEL_SOURCE", "BOS")
-            .env("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True");
+            );
+        #[cfg(target_os = "macos")]
+        command.env("PLAYWRIGHT_NODEJS_PATH", self.node_path());
+        let fcm_credentials = self.data_root.join("config/notice-push-credentials.json");
+        if fcm_credentials.is_file() {
+            command.env("KNU_FCM_CREDENTIALS", fcm_credentials);
+        }
 
         let mut path_entries = vec![
             self.runtime_root.join("postgres/bin"),
@@ -697,6 +695,10 @@ mod tests {
         }));
         assert!(command.get_envs().any(|(name, value)| {
             name == "PYTHONIOENCODING" && value == Some(std::ffi::OsStr::new("utf-8"))
+        }));
+        #[cfg(target_os = "macos")]
+        assert!(command.get_envs().any(|(name, value)| {
+            name == "PLAYWRIGHT_NODEJS_PATH" && value == Some(runtime.node_path().as_os_str())
         }));
         let runtime = runtime.with_browser_root(Some(PathBuf::from("/dev/browsers")));
         let mut command = Command::new("python");

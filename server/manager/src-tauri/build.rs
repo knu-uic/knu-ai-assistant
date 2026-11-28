@@ -24,7 +24,9 @@ fn main() {
             runtime.join("redis/bin").join(executable("redis-server")),
             runtime.join("java/bin").join(executable("java")),
             runtime.join("node/bin").join(executable("node")),
-            runtime.join("knu/server/api/third_party/codmes-context-engine/bridge.mjs"),
+            runtime.join("knu/server/api/shared/agent_runtime/worker.mjs"),
+            runtime.join("caddy").join(executable("caddy")),
+            runtime.join("caddy/LICENSE"),
             runtime.join("runtime-manifest.json"),
         ];
         for path in required {

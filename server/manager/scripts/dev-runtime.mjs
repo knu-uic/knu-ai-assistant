@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { pipeline } from 'node:stream/promises';
 import { Readable, Transform } from 'node:stream';
 import { createWriteStream } from 'node:fs';
+import { prepareDocumentModel,validatePreparedDocumentModel } from './prepare-document-model.mjs';
 
 export const managerRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const repoRoot = path.resolve(managerRoot, '../..');
@@ -33,9 +34,15 @@ export async function validateRuntime(root, platform = process.platform, arch = 
   for (const relative of [pythonRelative(platform), ...['postgres/bin/postgres', 'postgres/bin/initdb',
     'postgres/bin/createdb', 'postgres/bin/psql', 'postgres/bin/pg_dump', 'redis/bin/redis-server',
     'java/bin/java', 'node/bin/node'].map(value => binary(value, platform)),
-    'knu/server/api/requirements.txt', 'knu/server/api/third_party/hwp2hwpx/build/hwp2hwpx-patched.jar']) {
+    'knu/server/api/requirements.txt']) {
     if (!(await fs.stat(path.join(root, relative))).isFile()) throw new Error(`Runtime file missing: ${relative}`);
   }
+  if (manifest.required?.includes('caddy')) {
+    for (const relative of [binary('caddy/caddy', platform), 'caddy/LICENSE']) {
+      if (!(await fs.stat(path.join(root, relative))).isFile()) throw new Error(`Runtime file missing: ${relative}`);
+    }
+  }
+  if(manifest.required?.includes('mineru-pro'))await validatePreparedDocumentModel(root,manifest.documentModel);
   const vector = platform === 'win32' ? ['lib/vector.dll', 'lib/postgresql/vector.dll']
     : platform === 'darwin' ? ['lib/vector.dylib', 'lib/postgresql/vector.dylib'] : ['lib/vector.so', 'lib/postgresql/vector.so'];
   for (const alternatives of [vector, ['share/extension/vector.control', 'share/postgresql/extension/vector.control']]) {
@@ -186,7 +193,7 @@ async function preparePython(runtimeRoot, requirements) {
   const pythonVersion = await run(packaged, ['-B', '-c', 'import sys; print(sys.version.split()[0])'], { capture: true });
   await run(uv, ['python', 'install', pythonVersion, '--install-dir', destination], { env });
   const python = await run(uv, ['python', 'find', pythonVersion, '--managed-python'], { env, capture: true });
-  await run(uv, ['pip', 'install', '--python', python, '--system', '--break-system-packages',
+  await run(uv, ['pip', 'install', '--index-strategy', 'unsafe-best-match', '--python', python, '--system', '--break-system-packages',
     '--requirements', path.join(repoRoot, 'server/api/requirements.txt')], { env });
   await fs.writeFile(marker, JSON.stringify({ python }), { mode: 0o600 });
   return python;
@@ -241,6 +248,8 @@ export async function setup(args = process.argv.slice(2)) {
     }
   }
   const requirements = await fs.readFile(path.join(repoRoot, 'server/api/requirements.txt'), 'utf8');
+  const { prepareCaddy } = await import('./prepare-caddy.mjs');
+  await prepareCaddy({ destination: path.join(devRoot, 'caddy'), cacheRoot: path.join(devRoot, 'caddy-cache') });
   const nodeVersion = await run(path.join(runtimeRoot, binary('node/bin/node', process.platform)), ['--version'], { capture: true });
   if (!/^v\d+\./.test(nodeVersion) || Number(nodeVersion.slice(1).split('.')[0]) < 22) {
     throw new Error('The runtime must include Node.js 22+ for the conversation context engine');
@@ -252,6 +261,12 @@ export async function setup(args = process.argv.slice(2)) {
   if (hasPip === 'True') await run(pythonPath, ['-B', '-m', 'pip', 'check']);
   else await run(await ensureUv(), ['pip', 'check', '--python', pythonPath]);
   const browserRoot = await prepareBrowsers(runtimeRoot, pythonPath, requirements);
+  const { prepareOfficeEngine } = await import('./prepare-office-engine.mjs');
+  await prepareOfficeEngine({ apiRoot: path.join(repoRoot, 'server/api'), javaHome: path.join(runtimeRoot, 'java'), python: pythonPath });
+  const { prepareHwpReader } = await import('./prepare-hwp-reader.mjs');
+  await prepareHwpReader({ apiRoot: path.join(repoRoot, 'server/api'), python: pythonPath });
+  await prepareDocumentModel({python:pythonPath,runtime:path.join(repoRoot,'server/api/parsers/mineru_runtime.py')});
+  await run(pythonPath, ['-B', '-c', 'from retrieval.local_reranker import check_runtime; print(check_runtime())'], { cwd: path.join(repoRoot,'server/api') });
   if (!args.includes('--skip-npm')) {
     const lock = await fs.readFile(path.join(managerRoot, 'package-lock.json'), 'utf8');
     const marker = path.join(devRoot, 'npm-lock.sha256');

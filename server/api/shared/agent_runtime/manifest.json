@@ -1,0 +1,28 @@
+{
+  "format": 1,
+  "source": "Codmes/packages/agent-runtime",
+  "files": {
+    "capacity-worker.mjs": "cfc1946234dced645bb9d1a08172dba9dbfe179df7101a5356f2545f414c8792",
+    "capacity.mjs": "20dd1f9cf88af0fd261285e693a6d348c969464f747719d659bdb659da4bafca",
+    "engine.mjs": "9d3cbf6f05da984629e76c50aa493bd666a0ac8f5dd0249f31f9d280d1068623",
+    "gemini.mjs": "c823ee744f38613db5e2426e5b8b40c43729f6e6ce45caba8a3c47f131f9be55",
+    "http.mjs": "ec23dfcea947a66953e7fbbef8e274d5d5a8708efd86f3d9c8a42fbe30cbd4fe",
+    "lmstudio-sdk.NOTICES.txt": "b104d404d53773e19eadad74d1deecd4fd3e7695a66884c1aad036e7faf586ee",
+    "lmstudio-sdk.bundle.mjs": "c5ad0a1b16cddc85ba1c0d9cd7fdc86901f1d41852638695e1d71950e4ab3df3",
+    "lmstudio-sdk.manifest.json": "b87dbe1d4b67cc99fc799086d51c6fe1c05952c50301f10aab4ccccd155d03f3",
+    "lmstudio-tokenizer.mjs": "e8f2ff8a2b03f85d15b8ebe6f09e2be1807cc75cf2b014f06e654c92c2ac3f0b",
+    "media.mjs": "adfcfbce754b2442ca5c8674e872ec34c77aea5e086e91e2d03bd4990f421a11",
+    "provider.mjs": "70b102e854a1da7b83686f373ef16e29593aa8cbcee5f54b0514818e87457643",
+    "source-review.mjs": "bda83150e5c1dfadc183ffb2870741d68352bf43b70508a18b9a2be0ca0a59f4",
+    "store.mjs": "5b8de8ce3870f218bbc6d786efa90b3163321b056edd6ffadd8da3b642c4a241",
+    "tool-progress.mjs": "ef4d954728c0bcf961558df43e99510ab86350503db82a4b7784580ec09b78b6",
+    "worker.mjs": "9a30da00ddb20774bc7f92175d49a571da141a34f812289e2b09a8398530d7e2"
+  },
+  "knuLocalFiles": [
+    "engine.mjs",
+    "gemini.mjs",
+    "lmstudio-tokenizer.mjs",
+    "provider.mjs",
+    "worker.mjs"
+  ]
+}

@@ -5,6 +5,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from slowapi.errors import RateLimitExceeded
 
+from interfaces.http.gateway import GatewayMiddleware
 from config import WEB_CORS_ORIGINS
 from db.pool import pool
 from api.ratelimit import limiter
@@ -21,12 +22,15 @@ async def lifespan(app: FastAPI):
         async with mcp_app.router.lifespan_context(mcp_app):
             yield
     finally:
+        from api import document_model
+        document_model.unload()
         mcp_asgi_app.app = None
         await pool.close()
 
 
 app = FastAPI(title="KNU AI Assistant API", lifespan=lifespan)
 app.state.limiter = limiter
+app.add_middleware(GatewayMiddleware)
 
 # 웹 SPA 오리진 허용. 개발은 vite proxy로 동일 오리진이라 불필요하나,
 # prod에서 웹이 API를 다른 오리진으로 직접 호출하는 경우 대비.

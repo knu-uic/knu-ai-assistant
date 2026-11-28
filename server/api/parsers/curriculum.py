@@ -1,196 +1,108 @@
-"""학과 교육과정표 PDF → VLM 기반 범용 마크다운 표 추출.
-
-학과별 표 양식이 다양해서 정해진 컬럼 매칭(결정론 파서)은 재사용 불가 ➔
-ODL(opendataloader-pdf)이 페이지를 마크다운(HTML 표)으로 뽑고, LLM이 양식
-다양성을 흡수해 [이수구분 | 과목명 | 학점 | 학년/학기] 4컬럼 마크다운 표로
-통일 정규화한다.
-"""
-
+"""공통 PDF 추출 결과에 적용 입학연도·표 조회 정보를 붙인다."""
 from __future__ import annotations
 
-import logging
+import hashlib
 import re
-import datetime
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from model import get_llm, local_inference_slot
-from parsers.pdf_parser import parse_pdf
-from langchain_core.messages import HumanMessage
+from bs4 import BeautifulSoup
 
-logger = logging.getLogger(__name__)
+from extractors.attachments import extract_pdf_bytes
+from parsers.table_representations import representations
 
-# VLM이 매 응답 첫 줄에 박아주는 입학년도 라벨 prefix.
-_YEAR_RE = re.compile(r"^\s*\[YEAR:\s*(.*?)\]\s*$", re.MULTILINE)
-_NO_TABLE = "[NO_TABLE]"
-
-# ODL 마크다운에서 페이지 경계를 표시할 sentinel (parse_pdf에 넘긴 뒤 split).
-_PAGE_SEP = "\n\n<<<ODL_PAGE_BREAK>>>\n\n"
-
-_HYBRID_PROMPT = """이 데이터는 대학 교육과정표 PDF 한 페이지를 opendataloader-pdf로 추출한 마크다운이다. 표는 HTML <table>(병합셀은 rowspan/colspan 속성)로 들어있을 수 있다.
-
-이 페이지에 교육과정 표가 없으면(목차, 안내문, 표지 등) 다른 말 없이 정확히 `[NO_TABLE]`만 출력하라.
-
-교육과정 표가 있으면 다음 형식을 정확히 지켜 마크다운 표로 정규화하여 출력하라. 다른 설명이나 코드블록(```) 금지.
-1. 첫 줄: 적용 입학년도 라벨을 감지하여 `[YEAR: <라벨>]` 형식으로 출력 (예: `[YEAR: 2025학년도 입학자부터 적용]`). 라벨을 찾을 수 없으면 `[YEAR: ]` (비움)으로 출력.
-2. 두 번째 줄부터: 4컬럼 마크다운 표 출력. 헤더는 정확히:
-   `| 이수구분 | 과목명 | 학점 | 학년/학기 |`
-   `| --- | --- | --- | --- |`
-
-행 작성 규칙 (반드시 준수):
-- 이수구분: '구분' 또는 분류 열을 읽는다. rowspan 병합으로 여러 행에 걸친 값은 각 해당 행에 모두 채운다(forward-fill). 빈 칸은 상하 문맥을 파악해 '전공필수', '콜라주', '전공선택' 등으로 완벽히 채워 넣는다.
-- 과목명: 줄바꿈으로 아래위로 분할된 과목명(예: 'Global management'와 'case analysis')은 반드시 하나의 과목명('Global management case analysis')으로 온전히 결합해야 한다.
-- 학점: 해당 과목의 취득 학점 수(예: '3', '1').
-- 학년/학기: 학년 헤더(1학년, 2학년 혹은 1, 2, 3, 4 등)와 학기(1학기/2학기 혹은 1, 2, Ⅰ, Ⅱ 등)를 정확히 판독하여 '학년-학기' 형식으로 변환하여 채운다 (예: '1-1', '2-2', '3-1', '4-2').
-- 소계, 합계, 편성 합계 등의 요약 통계 행은 최종 표에서 제외하라.
-
-[입력: 페이지 마크다운]
-{page_markdown}
-"""
+VERSION = 8
+_INTAKE = re.compile(
+    r"(?P<start>(?:19|20|21)\d{2})(?:\s*(?:학년도|년도|년))?"
+    r"(?:\s*[~∼〜～–—-]\s*(?P<end>(?:19|20|21)\d{2}))?"
+    r"\s*(?P<unit>학년도|년도|년|학번)\s*(?P<cohort>입학(?:자|생)|신입생|편입(?:생|학자))?\s*(?P<from>부터)?\s*(?:적용|대상)"
+)
+_COMPACT_INTAKE = re.compile(r'(?P<start>\d{2})(?:\s*[~∼〜～–—-]\s*(?P<end>\d{2}))?\s*(?:학년도|년도|년|학번)?\s*(?P<cohort>입학(?:자|생)|신입생|편입(?:생|학자))\s*(?P<from>부터)?\s*(?:적용|대상)')
 
 
-def _split_year_prefix(response: str) -> tuple[str | None, str]:
-    """VLM 응답의 `[YEAR: ...]` prefix를 떼어내 (year_label, markdown_table) 반환.
-    prefix 없거나 라벨이 빈 문자열이면 year_label=None.
-    """
-    match = _YEAR_RE.search(response)
+def intake_range(text: str, reference_year: int | None = None) -> dict:
+    """원문에 명시된 범위·단일 연도·'부터'를 구분한다."""
+    match = _INTAKE.search(" ".join(text.split()))
+    compact = False
+    if match is not None and not match['cohort'] and match['unit'] != '학번':
+        match = None
+    if match is None and reference_year is not None:
+        match = _COMPACT_INTAKE.search(' '.join(text.split()))
+        compact = match is not None
     if not match:
-        return None, response.strip()
-    label = match.group(1).strip()
-    table = (response[:match.start()] + response[match.end():]).strip()
-    return (label or None), table
-
-
-def _is_no_table(response: str) -> bool:
-    return response.strip() == _NO_TABLE
-
-
-def _page_to_year(page_num: int, page_md: str) -> dict | None:
-    """페이지 마크다운(ODL 추출)을 LLM에 던져 year dict 1개 반환. 표 없으면 None.
-    LLM 호출 실패 시 예외를 그대로 위로 던진다 (fail-fast).
-    """
-    if not page_md.strip():
-        logger.info("page %d: 빈 페이지 — skip", page_num)
-        return None
-
-    prompt = _HYBRID_PROMPT.format(page_markdown=page_md)
-
-    llm = get_llm()
-    msg = HumanMessage(content=prompt)
-    with local_inference_slot():
-        response = llm.invoke([msg])
-    content = response.content.strip()
-    
-    if _is_no_table(content):
-        logger.info("page %d: NO_TABLE — 커리큘럼 표 없는 페이지, skip", page_num)
-        return None
-        
-    year_label, markdown_table = _split_year_prefix(content)
-    if not markdown_table:
-        logger.info("page %d: 응답에 표 본문 없음 — skip", page_num)
-        return None
-        
-    return {
-        "page_number": page_num,
-        "year_label": year_label,
-        "markdown_table": markdown_table,
-    }
-
-
-def _parse_start_year(year_label: str | None) -> int | None:
-    """라벨 텍스트에서 4자리 시작 연도를 안전하게 파싱합니다."""
-    if not year_label:
-        return None
-    nums = [int(y) for y in re.findall(r"\d{4}", year_label)]
-    if not nums:
-        return None
-    start = nums[0]
-    current_year = datetime.date.today().year
-    if 2000 <= start <= current_year + 3:
-        return start
-    return None
+        return {"year_label": None, "admission_year_start": None,
+                "admission_year_end": None, "range_basis": "unknown"}
+    start = int(match['start'])
+    end = int(match['end']) if match['end'] else None
+    if compact:
+        century = reference_year // 100 * 100
+        start += century
+        end = end + century if end is not None else None
+    if end is not None and end < start:
+        raise ValueError(f"교육과정 적용 연도 범위가 역전되었습니다: {match[0]}")
+    return {"year_label": match[0], "admission_year_start": start,
+            "admission_year_end": end if end is not None else None if match['from'] else start,
+            "range_basis": "explicit_range" if end is not None else "explicit_from" if match['from'] else "explicit_year"}
 
 
 def resolve_applicable_years(parsed_years: list[dict]) -> list[dict]:
-    """연도 오름차순 정렬 및 종료 연도 자동 스패닝을 수행해 적용 연도 리스트와 리드 문장을 보강합니다."""
-    current_year = datetime.date.today().year
-
-    decorated = []
-    for item in parsed_years:
-        start = _parse_start_year(item.get("year_label"))
-        decorated.append((start, item))
-
-    valid_items = [x for x in decorated if x[0] is not None]
-    invalid_items = [x for x in decorated if x[0] is None]
-
-    valid_items.sort(key=lambda x: x[0])
-
-    max_end_year = current_year + 1
-    results = []
-
-    for i, (start, item) in enumerate(valid_items):
-        if i + 1 < len(valid_items):
-            end = valid_items[i + 1][0] - 1
-        else:
-            end = max(start, max_end_year)
-
-        if end < start:
-            end = start
-
-        applicable = list(range(start, end + 1))
-        enumerated = ", ".join(f"{y}학년도" for y in applicable)
-        lead = f"이 교육과정은 {enumerated} 입학자에게 적용됩니다."
-
-        item["applicable_years"] = applicable
-        item["lead_sentence"] = lead
-        results.append(item)
-
-    for _, item in invalid_items:
-        item["applicable_years"] = []
-        item["lead_sentence"] = ""
-        results.append(item)
-
+    """명시 범위는 그대로 유지. '부터'만 같은 PDF의 다음 개정 시작 연도로 닫는다."""
+    results = [{**item, **intake_range(item.get('year_label') or '')} for item in parsed_years]
+    starts = sorted({p['admission_year_start'] for p in results if p['admission_year_start'] is not None})
+    for item in results:
+        start, end = item['admission_year_start'], item['admission_year_end']
+        if start is not None and item['range_basis'] == 'explicit_from':
+            following = next((value for value in starts if value > start), None)
+            if following is not None:
+                end = item['admission_year_end'] = following - 1
+                item['range_basis'] = 'from_until_next_revision'
+        item['applicable_years'] = list(range(start, end + 1)) if start is not None and end is not None else []
     return results
 
 
 def parse(pdf_path: str | Path) -> dict:
-    """PDF의 모든 페이지를 ODL(마크다운) + LLM으로 파싱하여 입학년도별 정규화 마크다운 표를 모으고 적용 연도를 보정합니다.
+    path = Path(pdf_path)
+    if not path.is_file():
+        return {'years': []}
+    data = path.read_bytes()
+    html, meta = extract_pdf_bytes(data,path.name)
+    if meta.get('review_required'):
+        # Never replace a complete source snapshot with failed/partial pages.
+        raise ValueError('교육과정 PDF 공통 추출 결과가 불완전합니다: '+str(meta.get('review_reason')))
+    page_count = meta['document']['page_count']
+    from office_engine.blocks import normalize,answer_text
+    document=normalize(meta['document'])
+    status = document.get('page_status')
+    if status and [page['page'] for page in status] != list(range(1, page_count + 1)):
+        raise ValueError('교육과정 PDF에 누락되거나 잘못된 페이지 번호가 있습니다.')
+    if any(block['page_start'] is not None and not 1 <= block['page_start'] <= page_count
+           for block in document['blocks']):
+        raise ValueError('교육과정 PDF에 잘못된 원문 페이지 위치가 있습니다.')
+    records=[]
+    for number in range(1,page_count+1):
+        blocks=[b for b in document['blocks'] if b.get('page_start')==number]
+        body='\n\n'.join(v for b in blocks if (v:=answer_text(b,images=False)))
+        text='\n'.join(b['text'] for b in blocks if b.get('origin')!='generated')
+        native = (meta.get('native_page_texts') or ['']*page_count)[number-1]
+        detected = intake_range(native) if native else intake_range(text)
+        method = 'pdf_text' if native and detected['year_label'] else meta['document'].get('extraction_engine')
+        if detected['year_label'] is None:
+            detected = intake_range(text)
+            method = meta['document'].get('extraction_engine')
+        engine = meta['document'].get('extraction_engine')
+        tables = representations(body,page_number=number,
+            source_kind='native_pdf' if next((p.get('route') for p in meta['document'].get('page_status',[]) if p['page']==number), 'native' if engine=='pymupdf4llm' else '') in {'native','native_with_figures'} else 'unverified_pdf')
+        records.append({'page_number':number,'document':{**document,'blocks':blocks},'markdown':text,'source_text':text,'native_text':native,
+                        'table_representations':tables,**detected,
+                        'label_source':method if detected['year_label'] else 'unknown'})
+    # The cache stores JSON metadata and derived file paths, never duplicate PDF bytes.
+    source_asset = {key:value for key,value in meta.items() if key not in {'raw_bytes','derived_assets','figure_contents'}}
+    return {'version':VERSION,'page_count':page_count,
+            'source_sha256':hashlib.sha256(data).hexdigest(),
+            'content_format':'blocks','source_asset':source_asset,
+            'derived_assets':meta.get('derived_assets') or [],
+            'years':resolve_applicable_years(records)}
 
-    반환: {"years": [{"page_number": int, "year_label": str|None, "markdown_table": str, "applicable_years": list[int], "lead_sentence": str}]}
-    실패 정책: 한 페이지라도 LLM 호출에서 예외 발생하면 즉시 raise (fail-fast).
-    """
-    if not Path(pdf_path).exists():
-        return {"years": []}
-
-    md = parse_pdf(Path(pdf_path).read_bytes(), markdown_with_html=True, page_separator=_PAGE_SEP)
-    if not md:
-        return {"years": []}
-
-    pages_data = [
-        (i + 1, page_md.strip())
-        for i, page_md in enumerate(md.split(_PAGE_SEP))
-        if page_md.strip()
-    ]
-    if not pages_data:
-        return {"years": []}
-
-    # API 지연 흡수용 병렬 (Rate Limit 고려하여 max_workers=3으로 제한)
-    # 한 페이지라도 예외 발생하면 list() 평가 중 raise → ingest 스크립트 abort.
-    with ThreadPoolExecutor(max_workers=3) as executor:
-        results = list(executor.map(
-            lambda t: _page_to_year(t[0], t[1]),
-            pages_data,
-        ))
-
-    years_data = [r for r in results if r is not None]
-    resolved_years = resolve_applicable_years(years_data)
-    return {"years": resolved_years}
 
 
 def render_text(parsed_year: dict) -> str:
-    """parse() 결과의 한 year를 RAG 본문 텍스트로 직렬화.
-    적용 리드 문장과 마크다운 표를 결합해 리턴합니다.
-    """
-    lead = parsed_year.get("lead_sentence") or ""
-    body = parsed_year.get("markdown_table") or ""
-    return f"{lead}\n\n{body}".strip() if lead else body.strip()
+    return (parsed_year.get('markdown') or parsed_year.get('markdown_table') or '').strip()

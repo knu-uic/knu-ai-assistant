@@ -1,11 +1,14 @@
 mod development;
 mod manager;
+mod network;
+mod gateway;
 mod standalone;
+mod model_providers;
 
 use manager::{
-    apply_dock_policy, clear_logs, export_notice_data, import_notice_data, open_auth_url,
-    open_external_url, runtime_status, set_show_dock_icon, shutdown_managed_server,
-    start_managed_server, start_server, stop_server, ManagerState,
+    clear_logs, export_notice_data, import_notice_data, open_auth_url,
+    get_network_settings, save_network_settings, open_external_url, runtime_status, shutdown_managed_server,
+    start_server, stop_server, ManagerState,
 };
 use tauri::{
     menu::{Menu, MenuItem},
@@ -68,11 +71,12 @@ fn menu_bar_template_icon(letter: char) -> tauri::image::Image<'static> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
+        .manage(model_providers::bridge::ProviderController::default())
         .setup(|app| {
             let state = ManagerState::new(app.handle());
-            let show_dock_icon = state.show_dock_icon();
             app.manage(state);
-            apply_dock_policy(app.handle(), show_dock_icon);
+            #[cfg(target_os = "macos")]
+            let _ = app.set_activation_policy(tauri::ActivationPolicy::Accessory);
 
             let open =
                 MenuItem::with_id(app, "open", "KNU Server Manager 열기", true, None::<&str>)?;
@@ -93,10 +97,12 @@ pub fn run() {
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "open" => show_manager(app),
                     "start" => {
-                        let _ = start_managed_server(app.state::<ManagerState>().inner());
+                        let app=app.clone();
+                        tauri::async_runtime::spawn(async move{let _=start_server(app).await;});
                     }
                     "stop" => {
-                        let _ = stop_server(app.state::<ManagerState>());
+                        let app=app.clone();
+                        tauri::async_runtime::spawn(async move{let _=stop_server(app).await;});
                     }
                     "quit" => {
                         app.exit(0);
@@ -126,13 +132,17 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            model_providers::model_providers_run,
+            model_providers::model_providers_cancel,
             runtime_status,
+
+            get_network_settings,
+            save_network_settings,
             start_server,
             stop_server,
             clear_logs,
             open_auth_url,
             open_external_url,
-            set_show_dock_icon,
             export_notice_data,
             import_notice_data
         ])

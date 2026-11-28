@@ -1,0 +1,40 @@
+<!doctype html><html lang="ko"><meta charset="utf-8"><div id="app"></div><script>
+const runtime={running:true,api_running:true,worker_running:true,database_running:true,redis_running:true,deployment_mode:'standalone',data_root:'/server/data',url:'http://127.0.0.1:8000',admin_token:'ui-fixture-only',server_root:'/server/runtime/knu',python_path:'/server/runtime/python',logs:['[api] Application startup complete.','[caddy] HTTPS gateway listening on :8443','[worker] Ready for document jobs']};
+const network={settings:{port:8000},localUrl:runtime.url,clientUrls:['https://100.88.1.2:8443'],mcpUrls:['https://100.88.1.2:8443/api/mcp/'],apiRunning:true,gatewayRunning:true,certificatePath:'/server/data/caddy/pki/authorities/local/root.crt'};
+window.setRuntimeState=changes=>Object.assign(runtime,changes);
+window.powerCalls=0;
+window.__TAURI_INTERNALS__={invoke:async(command,args)=>{if(command==='runtime_status')return runtime;if(command==='get_network_settings')return network;if(command==='save_network_settings'){network.settings=args.settings;return network}if(command==='clear_logs'){runtime.logs=[];return}if(command==='start_server'||command==='stop_server'){
+ window.powerCalls++;const starting=command==='start_server';
+ if(window.delayPower){runtime.operation=starting?'starting':'stopping';runtime.operation_message=starting?'데이터베이스를 시작하고 있습니다.':'서버 프로세스를 종료하고 있습니다.';runtime.operation_error=null;
+ return new Promise((resolve,reject)=>{window.finishPower=success=>{runtime.operation='idle';runtime.operation_message='';if(success){runtime.running=starting;runtime.api_running=starting;runtime.worker_running=starting;resolve();}else{runtime.operation_error='테스트 서버 시작 실패';reject(Error(runtime.operation_error));}}});}
+ runtime.running=starting;return}
+throw Error('Unknown fixture command: '+command)}};
+let crawlRun={status:"complete",started_at:"fixture-default",sources:{main:{code:"main",name:"학교 공지"}}};
+window.setCrawlRun=run=>{crawlRun=run};window.readCrawlRun=()=>crawlRun;window.adminWrites=[];
+let noticeFeed=[{id:1,kind:'stored',title:'2026학년도 동계 계절학기 수강 신청 안내',source:'학교 공지',posted_at:'2026-11-07',category:'학사',storage_bytes:12000}];
+if(new URLSearchParams(location.search).get('selection_case')==='mixed')noticeFeed=[
+ {id:1,kind:'stored',title:'저장된 공지',source:'학교 공지',category:'학사',storage_bytes:12000},
+ {kind:'registry',title:'미수집 학교 공지',source:'학교 공지',source_code:'main_notice',url:'https://school.test/a',collectable:true,collection_scope:'notice'},
+ {kind:'registry',title:'미수집 학과 공지',source:'학과 공지',source_code:'cse_notice',url:'https://school.test/b',collectable:true,collection_scope:'notice'}
+];
+window.setNoticeFeed=items=>{noticeFeed=items};window.deletedNoticeIds=[];window.batchCollectRequests=[];
+window.fetch=async(input,init)=>{if(init?.method&&init.method!=="GET")window.adminWrites.push(String(input));
+ const url=new URL(String(input)),path=url.pathname.replace('/api/admin','');let result;
+ if(path==='/status')result={notice_count:128,account_count:24,review_count:0};
+ else if(path==='/tools')result={server:'KNU MCP Server',group_descriptions:{'knu.notice':'학교 공지와 문서 검색','knu.source':'원본 문서·페이지·이미지 조회'},items:[{name:'knu_documents',public_name:'knu_documents',group:'knu.notice',enabled:true,description:'학교 공지와 대학생활 문서에서 질문과 관련된 자료를 검색합니다.',input_schema:{type:'object',properties:{query:{type:'string'}}},annotations:{readOnlyHint:true}},{name:'documents_read',public_name:'documents_read',group:'knu.source',enabled:true,description:'검색한 문서의 원문과 표를 지정한 범위로 조회합니다.',input_schema:{type:'object',properties:{document_ref:{type:'string'}}},annotations:{readOnlyHint:true}}]};
+ else if(path==='/notices/filters')result={sources:[{code:'main',name:'학교 공지'}],categories:['학사','장학'],extraction_versions:['notice-v35']};
+ else if(path==='/notices/sync-list')result={status:'idle',sources:[],supported_sources:[{code:'main',name:'학교 공지',source_kind:'notice'}]};
+ else if(path==='/notices/storage')result={notice_count:128,asset_count:246,bytes:38400000,database_bytes:98000000};
+ else if(path==='/notices/feed'){let filtered=noticeFeed.filter(n=>!url.searchParams.get('q')||n.title.includes(url.searchParams.get('q')));const offset=Number(url.searchParams.get('offset')||0),limit=Number(url.searchParams.get('limit')||10);result={total:filtered.length,items:filtered.slice(offset,offset+limit)};}
+ else if(init?.method==='DELETE'&&/^\/notices\/\d+$/.test(path)){const id=Number(path.split('/').pop());if((window.failDeleteIds||[]).includes(id))return new Response(JSON.stringify({detail:'수집 작업 중입니다.'}),{status:409,headers:{'Content-Type':'application/json'}});noticeFeed=noticeFeed.filter(n=>n.id!==id);window.deletedNoticeIds.push(id);result={deleted:true};}
+ else if(path==='/notices/collect-batch'){
+  const request=JSON.parse(init.body);window.batchCollectRequests.push(request);
+  if(window.failBatchCollect)return new Response(JSON.stringify({detail:'이미 크롤링이 실행 중입니다.'}),{status:409,headers:{'Content-Type':'application/json'}});
+  result={accepted_count:request.items.length,already_stored_urls:[]};
+ }
+ else if(path==='/crawl/status')result={active:crawlRun.status==='running',pending:false,run:crawlRun};
+ else if(path==='/accounts')result={items:[]};
+ else throw Error('Missing fixture API: '+path);
+ return new Response(JSON.stringify(result),{status:200,headers:{'Content-Type':'application/json'}});
+};
+</script><script type="module" src="/src/main.ts"></script></html>

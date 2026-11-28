@@ -3,10 +3,25 @@
   "productName": "KNU Server Manager",
   "version": "0.2.3",
   "identifier": "kr.ac.kongju.knu-server-manager",
-  "build": { "beforeDevCommand": "npm run dev", "devUrl": "http://localhost:1421", "beforeBuildCommand": "npm run build", "frontendDist": "../dist" },
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1421",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
   "app": {
-    "windows": [{ "title": "KNU Server Manager", "width": 1220, "height": 800, "minWidth": 980, "minHeight": 680 }],
-    "security": { "csp": "default-src 'self'; connect-src 'self' http://127.0.0.1:*; img-src 'self' http://127.0.0.1:* blob: data:; style-src 'self' 'unsafe-inline'" }
+    "windows": [
+      {
+        "title": "KNU Server Manager",
+        "width": 1220,
+        "height": 800,
+        "minWidth": 980,
+        "minHeight": 680
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; connect-src 'self' http://127.0.0.1:*; img-src 'self' http://127.0.0.1:* blob: data:; style-src 'self' 'unsafe-inline'"
+    }
   },
   "bundle": {
     "active": true,
@@ -14,7 +29,10 @@
     "resources": {
       "../runtime/": "runtime/"
     },
-    "icon": ["icons/icon.png", "icons/icon.ico"],
+    "icon": [
+      "icons/icon.png",
+      "icons/icon.ico"
+    ],
     "macOS": {
       "minimumSystemVersion": "14.0",
       "signingIdentity": "-"

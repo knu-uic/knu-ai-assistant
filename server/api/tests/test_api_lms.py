@@ -37,7 +37,7 @@ class _StartJob:
 
 
 def _patch_pool(monkeypatch, pool, start_job=_StartJob):
-    import interfaces.http.web.lms as lms_mod
+    import interfaces.http.client.lms as lms_mod
 
     async def fake_get_pool():
         return pool

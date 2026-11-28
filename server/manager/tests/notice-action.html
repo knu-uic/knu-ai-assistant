@@ -1,0 +1,9 @@
+<!doctype html><html lang="ko"><meta charset="utf-8"><body><div id="notice-list"></div><p id="error"></p>
+<script type="module">
+import '/src/crawl.css';
+import {collectionState,noticeAction,bindNoticeDownloads,collectionStep,noticeTitle,bindNoticeOriginals,noticeDeleteButton,bindNoticeDeletes} from '/src/notice-action.ts';
+const box=document.querySelector('#notice-list'),pending=new Set();let rows=[];
+async function load(){rows=await(await fetch('/fixture/notices')).json();render()}
+function render(){box.innerHTML=rows.map(n=>`<article>${noticeTitle(n.title,n.url)}<span data-collect-url="${n.url}" data-collect-source="${n.source}" data-collect-scope="${n.collection_scope||(n.collectable===false?'source':'notice')}">${noticeAction(pending.has(n.url)?'busy':collectionState(n.stored,n.status,n.run,n.active),'',collectionStep(n.status,n.stage||''))}</span>${n.stored?noticeDeleteButton(n.id||1,n.title,true):''}</article>`).join('');bindNoticeOriginals(box,url=>window.openedOriginal=url);bindNoticeDownloads(box,{pending,changed:render,collect:async(url,source,scope)=>{const response=await fetch(scope==='source'?'/fixture/source-collect':'/fixture/collect',{method:'POST',body:JSON.stringify(scope==='source'?{source_codes:[source]}:{url,source_code:source})});if(!response.ok)throw Error('수집 실패');await load()},error:error=>document.querySelector('#error').textContent=String(error)})}
+const renderOriginal=render;render=function(){renderOriginal();bindNoticeDeletes(box,{confirm:async title=>window.confirm('저장 데이터 삭제: '+title),remove:async id=>{const r=await fetch('/fixture/delete/'+id,{method:'DELETE'});if(!r.ok)throw Error('삭제 실패')},changed:load,error:error=>document.querySelector('#error').textContent=String(error)})};await load();window.refreshNotices=load;
+</script></body></html>

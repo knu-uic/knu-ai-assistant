@@ -7,6 +7,7 @@ import threading
 from pathlib import Path
 
 from api.runtime_settings import DEFAULT_RERANKER_MODEL, load_settings
+from retrieval.local_reranker import backend
 
 SUPPORTED_MODELS = (DEFAULT_RERANKER_MODEL,)
 _LOCK = threading.RLock()
@@ -98,6 +99,7 @@ def reranker_status() -> dict:
         effective = "vector_fallback"
     return {
         **settings,
+        "backend": "mlx-metal" if backend() == "mlx" else "transformers",
         "installed": installed,
         "bytes": _model_bytes(model),
         "cache_path": str(_model_cache_path(model)),

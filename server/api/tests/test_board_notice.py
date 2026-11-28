@@ -128,6 +128,25 @@ def test_body_preserves_blocks_joins_inline_spans_and_keeps_links(monkeypatch):
     assert "첫째 줄\n둘째 줄" in item["body_content"]
 
 
+def test_body_table_preserves_merged_nested_cells_and_source_order():
+    from extractors.atomic_blocks import atomic_ranges
+    crawler = BoardNoticeCrawler(_config())
+    soup = BeautifulSoup('''<div class="view-con"><p>앞</p>
+      <table style="width:100%" onclick="bad()"><tr><th rowspan="2">유형</th><th colspan="2">모집</th></tr>
+      <tr><td>팀 수</td><td>자격</td></tr><tr><td>&lt;유형2&gt;</td><td>6팀</td>
+      <td><p>전공심화</p><table><tr><td>3.0 이상</td></tr></table><img src="/a.png"></td></tr></table>
+      <p>뒤</p></div>''', 'html.parser')
+    body = crawler._body_from_selector(soup, '.view-con')
+    assert body.index('앞') < body.index('<table>') < body.index('뒤')
+    assert 'rowspan="2"' in body and 'colspan="2"' in body
+    assert '&lt;유형2&gt;' in body and '[본문 그림 1]' in body
+    assert 'onclick' not in body and 'style=' not in body
+    parsed = BeautifulSoup(body, 'html.parser')
+    assert len(parsed.find_all('table')) == 2
+    ranges = atomic_ranges(body)
+    assert any(body[start:end].count('<table>') == 2 for start, end in ranges)
+
+
 def test_inline_body_image_keeps_dom_position_context_and_figure_contract(monkeypatch):
     import crawlers.methods.board_notice as board_notice
 
@@ -170,19 +189,67 @@ def test_inline_body_image_keeps_dom_position_context_and_figure_contract(monkey
 
     item = crawler.crawl_detail("https://example.test/notice/body-image")
 
-    before = item["body_content"].index("포털에서 수강 메뉴")
-    marker = item["body_content"].index("[본문 그림 1]")
-    after = item["body_content"].index("선택 후 저장 버튼")
-    assert before < marker < after
-    assert "[그림 설명] 포털 수강 메뉴 선택 화면" in item["body_content"]
-    assert item["body_content"].count("[본문 그림 1]") == 1
-    assert "[본문 그림 2]" not in item["body_content"]
-    assert len(item["assets"]) == 1
-    assert item["assets"][0]["kind"] == "inline_image"
-    assert item["assets"][0]["extra"]["figure"]["marker"] == "[본문 그림 1]"
-    assert "[앞 문맥] 포털에서 수강 메뉴를 선택합니다." in item["assets"][0]["extra"]["figure"]["context"]
-    assert item["attachment_contents"][0]["type"] == "body_figure"
-    assert item["attachment_contents"][0]["name"].startswith("__body__")
+    blocks=item['extra']['document']['blocks']
+    assert [b['kind'] for b in blocks]==['text','figure','text','text']
+    assert '포털에서 수강 메뉴' in blocks[0]['text']
+    assert '수강 메뉴와 저장 버튼' in blocks[2]['text']
+    assert '선택 후 저장 버튼' in blocks[3]['text']
+    assert '[그림 설명]' not in item['body_content'] and '[본문 그림' not in item['body_content']
+    assert len(item['assets'])==1 and item['assets'][0]['kind']=='inline_image'
+    assert item['assets'][0]['extra']['figure']['sha256']==blocks[1]['image']['sha256']
+    assert item['attachment_contents']==[]
+
+
+def test_same_pixels_in_body_and_attachment_are_recognized_once(monkeypatch, tmp_path):
+    from io import BytesIO
+    from pathlib import Path
+    from PIL import Image, PngImagePlugin
+    from crawlers.methods import board_notice
+    from extractors import attachments
+
+    def png(image, *, comment=""):
+        out = BytesIO()
+        metadata = PngImagePlugin.PngInfo()
+        metadata.add_text("Comment", comment)
+        image.save(out, "PNG", pnginfo=metadata)
+        return out.getvalue()
+
+    image = Image.new("RGB", (120, 100), "blue")
+    original = png(image)
+    duplicate = png(image.convert("RGBA"), comment="saved separately")
+    assert duplicate != original
+    image.putpixel((0, 0), (255, 255, 255))
+    other = png(image)
+
+    crawler = BoardNoticeCrawler(_config())
+    crawler._browser_context_factory = _BrowserContext
+    monkeypatch.setattr(board_notice, "ASSETS_DIR", tmp_path)
+    monkeypatch.setattr(crawler, "_fetch_html_text", lambda _: """
+        <h1 class="view-title">포스터 안내</h1>
+        <div class="view-con"><img src="/poster.png"></div>
+        <ul class="view-file">
+          <li><a href="/1/download.do">포스터.png</a></li>
+          <li><a href="/2/download.do">다른 포스터.png</a></li>
+        </ul>
+    """)
+    files = {"/poster.png": original, "/1/download.do": duplicate, "/2/download.do": other}
+    monkeypatch.setattr(attachments, "_download", lambda url, _: files[url.removeprefix("https://example.test")])
+    recognized = []
+
+    def recognize(raw, *_args):
+        recognized.append(raw)
+        return {"status": "complete", "searchText": "포스터 OCR"}
+
+    monkeypatch.setattr(attachments, "_analyze_image", recognize)
+    item = crawler.crawl_detail("https://example.test/notice/poster")
+
+    assert recognized == [original, other]
+    assert item["body_content"] == "포스터 OCR"
+    assert [entry["name"] for entry in item["attachment_contents"]] == ["다른 포스터.png"]
+    alias = next(asset for asset in item["assets"] if asset["filename"] == "포스터.png")
+    assert alias["extracted_text"] == ""
+    assert alias["extra"]["duplicate_of"]["inline_image_number"] == 1
+    assert Path(alias["storage_path"]).read_bytes() == duplicate
 
 
 def test_attachment_fallback_finds_download_links_without_list_selector():
@@ -661,9 +728,26 @@ def test_recent_scope_stops_at_first_page_older_than_cutoff(monkeypatch):
     assert excluded == [{
         "event": "notice_status",
         "source_code": "test_notice",
-        "page": 3,
         "url": "https://example.test/notice/3",
         "title": None,
         "status": "excluded",
         "stage": "최근 수집 범위 제외",
     }]
+
+
+def test_list_title_excludes_badge_but_preserves_category_and_title_words():
+    crawler = BoardNoticeCrawler(_config())
+    soup = BeautifulSoup('''<table><tr><td>1</td><td class="td-subject"><a href="/notice/1">
+        <span class="cate">[공통]</span><strong>새글 작성 방법 안내</strong><span class="new">새글</span>
+        </a></td><td class="td-date">2026.10.15</td></tr></table>''', 'html.parser')
+    records = crawler._collect_post_records(None, 1, _soup=soup)
+    assert records[0]['title'] == '[공통] 새글 작성 방법 안내'
+    assert soup.select_one('.new').get_text() == '새글'
+    assert records[0]['url'] == 'https://example.test/notice/1'
+
+
+def test_detail_title_helper_removes_only_badge_elements():
+    from crawlers.methods.board_notice import _notice_title
+    soup = BeautifulSoup('<h1 class="view-title">2026학년도 동계 계절학기 수학 안내<span class="new">새글</span></h1>', 'html.parser')
+    assert _notice_title(soup.h1) == '2026학년도 동계 계절학기 수학 안내'
+    assert _notice_title(None) == ''

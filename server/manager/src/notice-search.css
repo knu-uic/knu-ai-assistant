@@ -1,0 +1,30 @@
+.server-console .notice-data-heading.notice-heading-with-search{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:12px;margin-bottom:12px}
+.server-console .notice-heading-main{display:flex;align-items:center;gap:12px;min-width:0}
+.server-console .notice-heading-main>div:first-child{flex-shrink:0}
+.server-console .notice-heading-search{display:flex;align-items:center;gap:0;flex:1;min-width:180px;max-width:530px;height:38px;margin:0;padding:0 5px 0 14px;border:1px solid #dbe4de;border-radius:999px;background:#f8faf9;box-shadow:0 1px 2px #183b2310;transition:border-color .15s,box-shadow .15s,background .15s}
+.server-console .notice-heading-search:hover{border-color:#b4cbbb;background:#fff;box-shadow:0 2px 6px #183b2310}
+.server-console .notice-heading-search:focus-within{border-color:#7da48a;background:#fff;box-shadow:0 0 0 3px #45835b12}
+.server-console .notice-heading-search .notice-header-query{display:flex;align-items:center;flex:1;min-width:0;margin:0;position:relative}
+.server-console .notice-heading-search input{width:100%;min-width:0;height:36px;margin:0;padding:0 8px 0 0;border:0;outline:0;border-radius:0;background:transparent;box-shadow:none;color:#243d2e;font-size:12px}
+.server-console .notice-heading-search input:focus{outline:0;box-shadow:none}
+.server-console .notice-heading-search input::placeholder{color:#89988e;font-weight:400}
+.server-console .notice-heading-search #toggle-notice-filters{display:inline-flex;align-items:center;justify-content:center;gap:4px;flex-shrink:0;width:auto;height:28px;margin:0;padding:4px 9px;border:0;border-radius:999px;background:transparent;color:#63776b;font-size:11px;box-shadow:none}
+.server-console .notice-heading-search #toggle-notice-filters:hover,.server-console .notice-heading-search #toggle-notice-filters[aria-expanded=true]{background:#e7f0e9;color:#285b3c}
+.server-console .notice-heading-search #notice-filter-count:empty{display:none}
+.notice-search-divider{flex:0 0 1px;width:1px;height:18px;margin:0 4px;background:#dbe4de}
+.server-console .notice-heading-search .notice-search-submit,.server-console .notice-header-sort .notice-sort-toggle{display:inline-flex;align-items:center;justify-content:center;flex:0 0 30px;width:30px;height:30px;margin:0;padding:6px;border:0;border-radius:50%;background:transparent;color:#3e6a4e;box-shadow:none}
+.server-console .notice-heading-search .notice-search-submit:hover{background:#e5efe8}
+.notice-search-submit svg,.notice-sort-toggle svg{display:block;width:18px;height:18px}
+.server-console .notice-header-sort{position:relative;display:flex;align-items:center;flex-shrink:0}
+.server-console .notice-header-sort .notice-sort-toggle{width:34px;height:34px;flex-basis:34px;border:1px solid #dfe7e1;border-radius:10px;background:#fff;color:#5f7667}
+.server-console .notice-header-sort .notice-sort-toggle:hover,.server-console .notice-header-sort .notice-sort-toggle[aria-expanded=true]{background:#edf4ef;border-color:#a9c4b2;color:#285b3c}
+.server-console .notice-sort-toggle:focus-visible,.server-console .notice-search-submit:focus-visible{outline:2px solid #39865a;outline-offset:2px}
+.notice-sort-menu:popover-open{position:fixed;inset:auto;margin:0;min-width:190px;padding:5px;border:1px solid #dce6df;border-radius:11px;background:#fff;box-shadow:0 8px 28px #15332326;z-index:30}
+.server-console .notice-sort-menu button{display:flex;align-items:center;justify-content:space-between;gap:12px;width:100%;padding:10px 11px;border:0;border-radius:7px;background:transparent;color:#53675b;text-align:left;font-size:12px}
+.server-console .notice-sort-menu button:hover,.server-console .notice-sort-menu button:focus-visible{background:#f0f6f2;outline:none}
+.server-console .notice-sort-menu button[aria-checked=true]{color:#286442;background:#eaf3ed}
+.notice-sort-menu svg,.notice-sort-check-space{width:17px;height:17px;flex:0 0 17px}
+.server-console .notice-primary-filters[hidden]{display:none!important}
+.server-console .notice-heading-with-search+.notice-advanced-filters{margin-top:0;margin-bottom:10px}
+@media(max-width:1100px){.server-console .notice-data-heading.notice-heading-with-search{grid-template-columns:1fr;gap:8px}.server-console .notice-heading-with-search .notice-transfer-actions{justify-content:flex-end}.server-console .notice-heading-search{max-width:none}}
+@media(prefers-reduced-motion:reduce){.server-console .notice-heading-search{transition:none}}

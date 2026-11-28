@@ -29,6 +29,26 @@ def pytest_configure(config):
 
 
 @pytest.fixture(autouse=True)
+def isolated_runtime_settings(request, monkeypatch, tmp_path):
+    """Unit tests must not read the user's enabled VLM or modify its settings."""
+    if request.path.name.endswith("_real.py") or any(m.name.startswith("real_") for m in request.node.iter_markers()):
+        return
+    monkeypatch.setenv("KNU_MANAGER_SETTINGS_PATH", str(tmp_path / "unit-settings.json"))
+    import model
+    monkeypatch.setattr(model, "_LOCAL_INFERENCE_LOCK_PATH", tmp_path / "unit-inference.lock")
+
+
+@pytest.fixture(autouse=True)
+def isolated_page_layout(request, monkeypatch):
+    """Unit tests do not download or load the detector; real audits use it."""
+    if request.path.name.endswith("_real.py") or any(m.name.startswith("real_") for m in request.node.iter_markers()):
+        return
+    from extractors import page_layout
+    monkeypatch.setattr(page_layout, "detect", lambda _image: {"model": page_layout.MODEL,
+        "version": page_layout.VERSION, "regions": []})
+
+
+@pytest.fixture(autouse=True)
 def in_memory_auth_sessions(monkeypatch):
     """Keep revocable portal-session tests independent from a live Redis server."""
     from api import deps
@@ -83,6 +103,9 @@ def disable_rate_limit(request):
         yield
         limiter.reset()
         return
+    # MCP uses the same storage directly, outside SlowAPI's enabled switch.
+    # Keep separate tests from sharing its principal counter as well.
+    limiter.reset()
     limiter.enabled = False
     yield
     limiter.enabled = True

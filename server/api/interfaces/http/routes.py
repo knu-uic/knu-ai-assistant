@@ -4,27 +4,30 @@ from fastapi import Depends, FastAPI
 
 from api.deps import require_user
 from interfaces.http.codmes import plugin_data
-from interfaces.http.shared import assets, auth, health, me, notices
-from interfaces.http.web import chat, conversations, llm_accounts, lms, portal, search
-from interfaces.http import admin
+from interfaces.http.shared import assets, auth, health, me, notices, document_data, university_life
+from interfaces.http.client import chat, conversations, counseling, llm_accounts, lms, portal, search
+from interfaces.http import admin, document_model
 
 
 def register_http_routes(app: FastAPI) -> None:
-    """Attach shared, React-only, and Codmes-only HTTP adapters.
+    """Attach shared, KNU client (web/mobile), and Codmes Surface HTTP adapters.
 
     The grouping here is architectural ownership, not a URL namespace.
-    Existing `/api/*` paths remain stable for both clients.
+    Existing `/api/*` paths remain stable for all consumers.
     """
 
-    # Shared contracts used by both the React app and the Codmes surface.
+    # Shared contracts used by KNU web/mobile and the Codmes Surface.
     app.include_router(health.router, prefix="/api")
     app.include_router(auth.router, prefix="/api")
     app.include_router(notices.router, prefix="/api")
+    app.include_router(university_life.router, prefix="/api")
     app.include_router(assets.router, prefix="/api")
+    app.include_router(document_data.router, prefix="/api")
     app.include_router(me.router, prefix="/api", dependencies=[Depends(require_user)])
 
-    # Standalone React web application contracts.
+    # KNU client contracts shared by the web and mobile applications.
     app.include_router(chat.router, prefix="/api", dependencies=[Depends(require_user)])
+    app.include_router(counseling.router, prefix="/api", dependencies=[Depends(require_user)])
     app.include_router(conversations.router, prefix="/api", dependencies=[Depends(require_user)])
     app.include_router(llm_accounts.router, prefix="/api", dependencies=[Depends(require_user)])
     app.include_router(search.router, prefix="/api", dependencies=[Depends(require_user)])
@@ -36,3 +39,4 @@ def register_http_routes(app: FastAPI) -> None:
 
     # 별도 KNU Server Manager에서만 사용하는 로컬 관리자 계약.
     app.include_router(admin.router, prefix="/api")
+    app.include_router(document_model.router, prefix="/api")

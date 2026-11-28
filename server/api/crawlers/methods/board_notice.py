@@ -1,3 +1,4 @@
+from copy import deepcopy
 import hashlib
 import math
 import os
@@ -18,6 +19,7 @@ from bs4 import BeautifulSoup, NavigableString, Tag
 
 from playwright.sync_api import sync_playwright
 from urllib3.util import create_urllib3_context
+from api.asset_workspaces import notice_workspace
 
 from config import (
     ATTACHMENT_DOWNLOAD_BACKOFF_SECONDS,
@@ -32,6 +34,7 @@ from extractors.attachments import (
     inline_image_to_text,
     xlsx_relevant,
 )
+from extractors.image_analysis import image_pixel_key
 
 ASSETS_DIR = Path(
     os.getenv("DOCUMENT_ASSETS_ROOT")
@@ -44,6 +47,15 @@ _BODY_BLOCK_TAGS = {
     "header", "hr", "li", "main", "nav", "ol", "p", "pre", "section",
     "table", "tbody", "thead", "tfoot", "tr", "ul",
 }
+
+
+def _notice_title(node) -> str:
+    if node is None:
+        return ""
+    title = deepcopy(node)
+    for badge in title.select(".new"):
+        badge.decompose()
+    return title.get_text(" ", strip=True)
 
 
 @dataclass(frozen=True)
@@ -302,17 +314,33 @@ class BoardNoticeCrawler:
         inline_number = 0
         inline_sources: set[str] = set()
 
-        def render(current) -> str:
+        def render(current, in_table=False) -> str:
             nonlocal inline_number
             if isinstance(current, NavigableString):
-                return re.sub(r"[\s\u00a0]+", " ", str(current))
+                from html import escape
+                value = re.sub(r"[\s\u00a0]+", " ", str(current))
+                return escape(value) if in_table else value
             if not isinstance(current, Tag):
                 return ""
             name = current.name.lower()
             if name in {"script", "style", "noscript"}:
                 return ""
             if name == "br":
-                return "\n"
+                return "<br>" if in_table else "\n"
+            if name == "table":
+                return "\n<table>" + "".join(render(child, True) for child in current.children) + "</table>\n"
+            if in_table and name in {"thead", "tbody", "tfoot", "tr", "td", "th", "caption"}:
+                from html import escape
+                attrs = ""
+                if name in {"td", "th"}:
+                    for key in ("rowspan", "colspan"):
+                        value = str(current.get(key, ""))
+                        if value.isdecimal() and 1 <= int(value) <= 10000:
+                            attrs += f' {key}="{int(value)}"'
+                    scope = current.get("scope")
+                    if scope in {"row", "col", "rowgroup", "colgroup"}:
+                        attrs += f' scope="{escape(scope)}"'
+                return f"<{name}{attrs}>" + "".join(render(child, True) for child in current.children) + f"</{name}>"
             if name == "img" and current.get("src"):
                 source = self._abs(str(current.get("src") or "").strip())
                 if not source or source in inline_sources:
@@ -321,10 +349,11 @@ class BoardNoticeCrawler:
                 inline_number += 1
                 return f"\n[본문 그림 {inline_number}]\n"
             if name == "a":
-                label = "".join(render(child) for child in current.children).strip()
+                label = "".join(render(child, in_table) for child in current.children).strip()
                 url = self._abs(str(current.get("href") or "").strip())
                 if not label:
-                    label = url
+                    from html import escape
+                    label = escape(url) if in_table else url
                 # K2Web 작성기가 앞선의 href를 이메일·구분선에 잘못
                 # 복사한 사례는 클릭 가능한 것처럼 변환하지 않는다.
                 if re.fullmatch(r"[^0-9A-Za-z가-힣]+", label):
@@ -332,17 +361,19 @@ class BoardNoticeCrawler:
                 if re.fullmatch(r"[^@\s]+@[^@\s]+", label) and not url.startswith("mailto:"):
                     return label
                 if url.startswith(("http://", "https://")):
+                    if in_table:
+                        from html import escape
+                        return f'<a href="{escape(url, quote=True)}">{label}</a>'
                     return url if label == url else f"[{label}]({url})"
                 return label
-            if name in {"td", "th"}:
-                return "".join(render(child) for child in current.children).strip() + " | "
-
-            content = "".join(render(child) for child in current.children)
+            content = "".join(render(child, in_table) for child in current.children)
             if name == "li":
                 content = content.strip()
                 prefix = "" if re.match(r"^[-*•◆※★]", content) else "- "
                 return f"\n{prefix}{content}\n"
             if name in _BODY_BLOCK_TAGS:
+                if in_table:
+                    return content.strip() + "<br>"
                 return f"\n{content.strip()}\n"
             return content
 
@@ -357,7 +388,9 @@ class BoardNoticeCrawler:
         raw_bytes: bytes,
         mime: str | None,
     ) -> str:
-        ASSETS_DIR.mkdir(parents=True, exist_ok=True)
+        from api.asset_workspaces import working_root
+        root=working_root(ASSETS_DIR)
+        root.mkdir(parents=True, exist_ok=True)
         digest = hashlib.sha1(raw_bytes).hexdigest()
         if mime == "image/png":
             ext = ".png"
@@ -369,18 +402,20 @@ class BoardNoticeCrawler:
             ext = ".bmp"
         else:
             ext = ".jpg"
-        path = ASSETS_DIR / f"{digest}{ext}"
+        path = root / f"{digest}{ext}"
         if not path.exists():
             path.write_bytes(raw_bytes)
         return str(path)
 
     def _save_attachment_asset(self, raw_bytes: bytes, filename: str) -> str:
-        ASSETS_DIR.mkdir(parents=True, exist_ok=True)
+        from api.asset_workspaces import working_root
+        root=working_root(ASSETS_DIR)
+        root.mkdir(parents=True, exist_ok=True)
         digest = hashlib.sha1(raw_bytes).hexdigest()
         ext = Path(filename).suffix.lower()
         if not re.fullmatch(r"\.[a-z0-9]{1,10}", ext):
             ext = ".bin"
-        path = ASSETS_DIR / f"{digest}{ext}"
+        path = root / f"{digest}{ext}"
         if not path.exists():
             path.write_bytes(raw_bytes)
         return str(path)
@@ -489,7 +524,7 @@ class BoardNoticeCrawler:
         except Exception:
             return False
 
-    def _collect_post_records(self, list_page, page_num: int) -> list[dict]:
+    def _collect_post_records(self, list_page, page_num: int, *, _soup=None) -> list[dict]:
         if self.config.list_url_template:
             url = self.config.list_url_template.format(page=page_num)
         elif page_num == 1:
@@ -499,7 +534,7 @@ class BoardNoticeCrawler:
                 f"{self.SOURCE_CODE}: list_url_template 설정이 필요합니다."
             )
 
-        soup = self._fetch_html(url)
+        soup = _soup if _soup is not None else self._fetch_html(url)
 
         records: list[dict] = []
 
@@ -523,7 +558,7 @@ class BoardNoticeCrawler:
 
             records.append({
                 "url": self._abs(href),
-                "title": anchor.get_text(" ", strip=True) or "제목 확인 중",
+                "title": _notice_title(anchor) or "제목 확인 중",
                 "is_pinned": is_pinned,
                 "posted_at": (
                     date_node.get_text(" ", strip=True)
@@ -545,7 +580,7 @@ class BoardNoticeCrawler:
             if record.get("is_pinned")
         }
 
-    def detect_total_pages(self) -> int:
+    def detect_total_pages(self, *, _soup=None) -> int:
         """목록 HTML이 제공하는 실제 마지막 페이지를 읽는다."""
         first_url = (
             self.config.list_url_template.format(page=1)
@@ -554,7 +589,7 @@ class BoardNoticeCrawler:
         )
         if not first_url:
             return max(1, self.config.pages)
-        soup = self._fetch_html(first_url)
+        soup = _soup if _soup is not None else self._fetch_html(first_url)
         node = soup.select_one("._totPage")
         if node:
             try:
@@ -562,6 +597,13 @@ class BoardNoticeCrawler:
             except ValueError:
                 pass
         return max(1, self.config.pages)
+
+    def collect_list_head(self) -> tuple[int, list[dict]]:
+        """Share one HTTP response between page-count detection and page-1 rows."""
+        first_url = (self.config.list_url_template.format(page=1)
+                     if self.config.list_url_template else self.config.list_url or self.BASE_URL)
+        soup = self._fetch_html(first_url)
+        return self.detect_total_pages(_soup=soup), self._collect_post_records(None, 1, _soup=soup)
 
     def _page_numbers(self, scope: CrawlPageScope) -> range:
         start = max(1, scope.start_page)
@@ -675,9 +717,8 @@ class BoardNoticeCrawler:
             selected_url_set: set[str] | None = None
             if select_records:
                 all_records: dict[str, dict] = {}
-                for record_page_num, records in page_batches:
+                for _, records in page_batches:
                     for record in records:
-                        record["_crawl_page"] = record_page_num
                         if (
                             scope.mode != "recent"
                             or record.get("is_pinned")
@@ -707,7 +748,6 @@ class BoardNoticeCrawler:
                                 on_progress({
                                     "event": "notice_status",
                                     "source_code": self.SOURCE_CODE,
-                                    "page": page_num,
                                     "url": record["url"],
                                     "title": record.get("title"),
                                     "status": "excluded",
@@ -728,7 +768,6 @@ class BoardNoticeCrawler:
                                 on_progress({
                                     "event": "notice_status",
                                     "source_code": self.SOURCE_CODE,
-                                    "page": page_num,
                                     "url": record["url"],
                                     "title": record.get("title"),
                                     "status": "excluded",
@@ -763,7 +802,6 @@ class BoardNoticeCrawler:
                                 on_progress({
                                     "event": "notice_status",
                                     "source_code": self.SOURCE_CODE,
-                                    "page": page_num,
                                     "url": record["url"],
                                     "title": record.get("title"),
                                     "status": "skipped",
@@ -808,7 +846,6 @@ class BoardNoticeCrawler:
                                 idx,
                                 len(new_records),
                                 is_pinned=record.get("is_pinned", False),
-                                page_num=page_num,
                                 list_title=record.get("title"),
                                 on_detail_ready=on_detail_ready,
                                 detail_checkpoint=(detail_checkpoints or {}).get(record["url"]),
@@ -825,6 +862,10 @@ class BoardNoticeCrawler:
                             except Exception as error:
                                 result = None
                                 failure = f"{type(error).__name__}: {error}"
+                            if result is not None and result.get("_document_pending"):
+                                if on_progress:
+                                    on_progress({"phase": "details", "pending_increment": 1, "current_url": url})
+                                continue
                             if result is not None:
                                 succeeded += 1
                                 # Persist each completed detail before waiting for
@@ -853,7 +894,6 @@ class BoardNoticeCrawler:
                                         "event": "notice_status",
                                         "phase": "details",
                                         "source_code": self.SOURCE_CODE,
-                                        "page": page_num,
                                         "url": url,
                                         "status": "failed",
                                         "stage": "상세 처리 실패",
@@ -905,7 +945,6 @@ class BoardNoticeCrawler:
         idx: int,
         total: int,
         is_pinned: bool = False,
-        page_num: int | None = None,
         list_title: str | None = None,
         on_detail_ready: Callable[[dict], None] | None = None,
         detail_checkpoint: dict | None = None,
@@ -920,7 +959,6 @@ class BoardNoticeCrawler:
                 idx,
                 total,
                 is_pinned=is_pinned,
-                page_num=page_num,
                 list_title=list_title,
                 detail_checkpoint=detail_checkpoint,
                 on_attachment_checkpoint=on_attachment_checkpoint,
@@ -930,11 +968,17 @@ class BoardNoticeCrawler:
                 on_detail_ready(result)
             return result
         except Exception as error:
+            from db.document_jobs import DocumentPending
+            if isinstance(error, DocumentPending):
+                if on_progress:
+                    on_progress({"event": "notice_status", "source_code": self.SOURCE_CODE,
+                        "url": post_url, "title": list_title,
+                        "status": "pending", "stage": "첨부 화면 분석 대기", "document_job_id": error.job_id})
+                return {"_document_pending": True, "url": post_url, "job_id": error.job_id}
             if on_progress:
                 on_progress({
                     "event": "notice_status",
                     "source_code": self.SOURCE_CODE,
-                    "page": page_num,
                     "url": post_url,
                     "title": list_title,
                     "status": "failed",
@@ -947,7 +991,8 @@ class BoardNoticeCrawler:
             )
             return None
 
-    def crawl_detail(self, post_url: str, *, is_pinned: bool = False) -> dict:
+    def crawl_detail(self, post_url: str, *, is_pinned: bool = False, detail_checkpoint=None,
+                     on_attachment_checkpoint=None, on_progress=None) -> dict:
         """Collect one detail URL while preserving lazy reusable-browser behavior."""
         browser_context = self._browser_context_factory()
         try:
@@ -957,10 +1002,14 @@ class BoardNoticeCrawler:
                 1,
                 1,
                 is_pinned=is_pinned,
+                detail_checkpoint=detail_checkpoint,
+                on_attachment_checkpoint=on_attachment_checkpoint,
+                on_progress=on_progress,
             )
         finally:
             browser_context.close()
 
+    @notice_workspace
     def _crawl_detail_internal(
         self,
         browser_context: _ReusableBrowserContext,
@@ -968,7 +1017,6 @@ class BoardNoticeCrawler:
         idx: int,
         total: int,
         is_pinned: bool = False,
-        page_num: int | None = None,
         list_title: str | None = None,
         detail_checkpoint: dict | None = None,
         on_attachment_checkpoint: Callable[[str, str, dict], None] | None = None,
@@ -979,7 +1027,6 @@ class BoardNoticeCrawler:
                 on_progress({
                     "event": "notice_status",
                     "source_code": self.SOURCE_CODE,
-                    "page": page_num,
                     "url": post_url,
                     "title": values.pop("title", None) or list_title,
                     **values,
@@ -991,10 +1038,7 @@ class BoardNoticeCrawler:
         soup = BeautifulSoup(html, "html.parser")
         http_context = _RequestsDownloadContext(self)
 
-        title = self._text_from_selector(
-            soup,
-            self.config.title_selector,
-        ) or "제목을 찾을 수 없음"
+        title = _notice_title(soup.select_one(self.config.title_selector)) or "제목을 찾을 수 없음"
         report(title=title, status="processing", stage="본문 분석 중")
 
         date = self._text_from_selector(
@@ -1015,16 +1059,25 @@ class BoardNoticeCrawler:
         attachment_names: list[str] = []
 
         assets: list[dict] = []
+        review_reasons: list[str] = []
+        inline_blocks = {}
+        inline_images_by_pixels = {}
+        attachment_sequence: list[dict] = []
         order = 0
         body_source_with_markers = body_content
 
         for image in self._collect_inline_images(soup):
             marker = image["marker"]
+            inline_blocks[marker] = []
             context = self._inline_image_context(body_source_with_markers, marker, image.get("alt", ""))
             print(f"  - 본문 이미지 처리: {image['url']}")
             txt, raw_bytes, mime, analysis = inline_image_to_text(
                 image["url"], http_context, context, marker,
             )
+            if analysis.get("requiresReview"):
+                review_reasons.append("inline_image_analysis_incomplete")
+                if not analysis.get("safePartial"):
+                    txt = ""
 
             if raw_bytes is None:
                 body_content = body_content.replace(marker, "", 1)
@@ -1044,22 +1097,21 @@ class BoardNoticeCrawler:
                 "matchMethod": "html_dom_order",
                 "matchConfidence": 1.0,
             }
-            description_lines = []
-            description = str(analysis.get("description") or "").strip()
-            ocr_text = str(analysis.get("ocrText") or "").strip()
-            if description:
-                description_lines.append(f"[그림 설명] {description}")
-            if ocr_text and ocr_text != description:
-                description_lines.append(f"[그림 내 텍스트] {ocr_text}")
-            if description_lines and analysis.get("contextMatch") != "unrelated":
-                body_content = body_content.replace(
-                    marker, marker + "\n" + "\n".join(description_lines), 1,
-                )
-
-            extracted_text = (
-                f"{marker}\n{context}\n[그림 설명] {txt}"
-                if txt else f"{marker}\n{context}"
-            ).strip()
+            digest=hashlib.sha256(raw_bytes).hexdigest()
+            figure['sha256']=digest
+            if not analysis.get("requiresReview") or analysis.get("safePartial"):
+                pixel_key = image_pixel_key(raw_bytes)
+                if pixel_key is not None:
+                    inline_images_by_pixels.setdefault(pixel_key, {
+                        "inline_image_number": image["number"], "sha256": digest,
+                    })
+            inline_blocks[marker]=[{'kind':'figure','image':{'sha256':digest,'number':image['number'],'label':figure['label']},'source_location':{'inline_image_number':image['number']}}]
+            for block in (analysis.get('document') or {}).get('blocks',[]):
+                copied=deepcopy(block)
+                copied.update(page_start=None,page_end=None,source_location={'inline_image_number':image['number']},parent_image_sha256=digest)
+                inline_blocks[marker].append(copied)
+            if not analysis.get('document') and txt:inline_blocks[marker].append({'kind':'text','text':txt,'extraction_method':'mineru_ocr','parent_image_sha256':digest})
+            extracted_text = txt
             assets.append({
                 "kind": "inline_image",
                 "filename": filename,
@@ -1078,22 +1130,46 @@ class BoardNoticeCrawler:
             })
             order += 1
 
-            if txt and analysis.get("contextMatch") != "unrelated":
-                attachment_contents.append({
-                    "name": f"__body__ · 본문 그림 {image['number']}",
-                    "text": extracted_text,
-                    "type": "body_figure",
-                })
+            for derived in analysis.get("derived_assets") or []:
+                child_figure = derived.get("figure") or {}
+                child_analysis = derived.get("analysis") or {}
+                child_text = str(child_analysis.get("searchText") or "")
+                assets.append({**derived, "source_url": image["url"], "order_idx": order,
+                               "extracted_text": f"{child_figure.get('marker', '')}\n{child_figure.get('context', '')}\n{child_text}" if child_text else "",
+                               "extra": {"parentAttachment": "__body__", "figure": child_figure,
+                                         "analysis": child_analysis, "width": derived.get("width"), "height": derived.get("height")}})
+                order += 1
+        from office_engine.blocks import build,table_from_html
+        body_blocks=[];remaining=body_source_with_markers
+        def append_body_text(value):
+            if not value.strip():return
+            if '<table' not in value:
+                body_blocks.append({'kind':'text','text':value.strip()});return
+            for node in BeautifulSoup(value,'html.parser').contents:
+                if getattr(node,'name',None)=='table':body_blocks.append({'kind':'table','table':table_from_html(str(node))})
+                else:
+                    text=node.get_text() if hasattr(node,'get_text') else str(node)
+                    if text.strip():body_blocks.append({'kind':'text','text':text.strip()})
+        for marker,blocks in inline_blocks.items():
+            before,separator,after=remaining.partition(marker)
+            if not separator:continue
+            append_body_text(before)
+            body_blocks.extend(blocks);remaining=after
+        append_body_text(remaining)
+        body_document=build(body_blocks,format_name='html')
+        body_content=body_document['text']
 
-        # legacy full content도 실제 본문 그림 위치가 반영된 본문을 사용한다.
         content_parts = [body_content] if body_content else []
 
         include_xlsx = True  # 현재는 모든 첨부파일을 텍스트로 변환해서 포함하도록 설정되어 있습니다.
-        review_reasons: list[str] = []
         extraction_quality: list[dict] = []
-        # xlsx_relevant(title, body_text) >> 만약 제목이나 본문에 '공고', '모집', '채용' 같은 단어가 있으면, 첨부된 엑셀 파일도 텍스트로 변환해서 내용에 포함할지 여부 판단하고 싶으면 이 함수를 활용할 수 있습니다. 
-       
+        # xlsx_relevant(title, body_text) >> 만약 제목이나 본문에 '공고', '모집', '채용' 같은 단어가 있으면, 첨부된 엑셀 파일도 텍스트로 변환해서 내용에 포함할지 여부 판단하고 싶으면 이 함수를 활용할 수 있습니다.
+
         attachments = self._collect_attachments(soup)
+
+        def match_inline_image(data: bytes) -> dict | None:
+            return inline_images_by_pixels.get(image_pixel_key(data))
+
         cached_attachments = dict((detail_checkpoint or {}).get("attachments") or {})
         report(
             title=title,
@@ -1114,18 +1190,23 @@ class BoardNoticeCrawler:
             cached = cached_attachments.get(att["filename"]) or {}
             latest_substeps: list[dict] = list(cached.get("substeps") or [])
             cached_result = cached.get("result") if isinstance(cached, dict) else None
+            cached_meta = (cached_result.get("meta") or {}) if isinstance(cached_result, dict) else {}
+            cached_duplicate = cached_meta.get("duplicate_of")
+            # Recheck older attachment checkpoints against the body images collected on this attempt.
+            cached_image_matches = (cached_duplicate in inline_images_by_pixels.values() if cached_duplicate
+                                    else not inline_images_by_pixels)
             if (
                 cached.get("status") == "complete"
                 and isinstance(cached_result, dict)
                 and cached_result.get("source_url") == att.get("download_url")
+                and (cached_meta.get("kind") != "attachment_image" or cached_image_matches)
             ):
                 txt = str(cached_result.get("text") or "")
-                meta = dict(cached_result.get("meta") or {})
+                meta = dict(cached_meta)
                 if on_progress:
                     on_progress({
                         "event": "attachment_status",
                         "source_code": self.SOURCE_CODE,
-                        "page": page_num,
                         "url": post_url,
                         "title": title,
                         "attachment_name": att["filename"],
@@ -1148,7 +1229,6 @@ class BoardNoticeCrawler:
                         on_progress({
                             "event": "attachment_status",
                             "source_code": self.SOURCE_CODE,
-                            "page": page_num,
                             "url": post_url,
                             "title": title,
                             "attachment_name": att["filename"],
@@ -1171,6 +1251,8 @@ class BoardNoticeCrawler:
                     include_xlsx=include_xlsx,
                     progress_callback=emit_attachment_progress,
                     resume_substeps=latest_substeps,
+                    defer_notice_url=post_url if on_attachment_checkpoint else None,
+                    match_inline_image=match_inline_image if inline_images_by_pixels else None,
                 )
                 storage_path = meta.get("storage_path")
                 raw_size = len(meta.get("raw_bytes") or b"")
@@ -1204,26 +1286,29 @@ class BoardNoticeCrawler:
                 on_progress({
                     "event": "attachment_status",
                     "source_code": self.SOURCE_CODE,
-                    "page": page_num,
                     "url": post_url,
                     "title": title,
                     "attachment_name": att["filename"],
                     "status": "failed" if attachment_failed else "complete",
-                    "stage": "검토 필요" if attachment_failed else "완료",
+                    "stage": "본문과 동일한 이미지" if meta.get("duplicate_of") else "검토 필요" if attachment_failed else "완료",
                     "error": meta.get("review_reason") if attachment_failed else None,
                     "size": len(meta.get("raw_bytes") or b"") or int(cached.get("size") or 0),
                     "substeps": cached.get("substeps") or latest_substeps,
                 })
             if isinstance(meta.get("quality"), dict):
                 extraction_quality.append(meta["quality"])
+            attachment_analysis = meta.get("analysis") or {}
+            attachment_sequence.append({**attachment_analysis,"sourceName":att["filename"]}
+                                       if attachment_analysis.get("engine") == "regions" else {"regions":[]})
 
             attachment_names.append(att["filename"])
 
-            if txt and not meta.get("review_required"):
+            if txt and (not meta.get("review_required") or meta.get("safe_partial")):
                 attachment_contents.append({
                     "name": att["filename"],
                     "text": txt,
                     "type": meta.get("kind", "attachment"),
+                    "document": meta.get("document"),
                 })
                 # Do not append attachment OCR to legacy content_parts to avoid duplicate retrieval contamination.
 
@@ -1241,6 +1326,18 @@ class BoardNoticeCrawler:
                 "storage_path": storage_path,
                 "mime_type": meta.get("mime_type"),
                 "extracted_text": meta.get("extracted_text", ""),
+                "extra": {
+                    **({"document": meta["document"]} if meta.get("document") else {}),
+                    **({"unlocated_chart_contexts": meta["unlocated_chart_contexts"]}
+                       if meta.get("unlocated_chart_contexts") else {}),
+                    **({"analysis": meta["analysis"]} if meta.get("analysis") else {}),
+                    **({"duplicate_of": meta["duplicate_of"]} if meta.get("duplicate_of") else {}),
+                    **({"visualAnalysis": {
+                        "status": meta["visual_analysis_status"],
+                        "warnings": meta.get("visual_analysis_warnings") or [],
+                        "notice": meta.get("visual_analysis_notice"),
+                    }} if meta.get("visual_analysis_status") else {}),
+                },
                 "order_idx": order,
             })
 
@@ -1255,7 +1352,7 @@ class BoardNoticeCrawler:
                 extracted_text = search_text
                 if figure and search_text:
                     extracted_text = (
-                        f"[그림 {figure.get('number')}]\n"
+                        f"{figure.get('marker') or '[그림 ' + str(figure.get('number')) + ']'}\n"
                         f"{str(figure.get('context') or '').strip()}\n"
                         f"[그림 설명] {search_text}"
                     ).strip()
@@ -1264,6 +1361,7 @@ class BoardNoticeCrawler:
                     "source_url": att["download_url"],
                     "extracted_text": extracted_text,
                     "extra": {
+                        **(derived.get("extra") or {}),
                         "parentAttachment": att["filename"],
                         "binaryId": derived.get("binaryId"),
                         "sha256": derived.get("sha256"),
@@ -1276,10 +1374,13 @@ class BoardNoticeCrawler:
                 })
                 order += 1
 
-            if not meta.get("review_required"):
+            if not meta.get("review_required") or meta.get("safe_partial"):
                 for figure_content in meta.get("figure_contents") or []:
                     text = str(figure_content.get("text") or "").strip()
                     if not text:
+                        continue
+                    if meta.get("document") and any(block.get("figure_marker") and block["figure_marker"] in text
+                                                    for block in meta["document"].get("blocks", [])):
                         continue
                     attachment_contents.append({
                         "name": (
@@ -1310,11 +1411,11 @@ class BoardNoticeCrawler:
 
             # 신규 구조
             "body_content": body_content,
+            "extra": {"document":body_document},
             "attachment_names": attachment_names,
             "attachment_contents": attachment_contents,
 
             "url": post_url,
-            "_crawl_page": page_num,
             "assets": assets,
             "is_pinned": is_pinned,
             "review_required": bool(review_reasons),

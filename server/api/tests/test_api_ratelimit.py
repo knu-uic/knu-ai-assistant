@@ -27,7 +27,7 @@ def test_429_detail_is_korean(monkeypatch):
 @pytest.mark.real_auth
 def test_chat_limit_is_per_user(monkeypatch):
     """기본 상한 5/minute — 유저 A가 소진해도 유저 B는 통과(키 = JWT sub)."""
-    import interfaces.http.web.chat as chat_mod
+    import interfaces.http.client.chat as chat_mod
     from api.deps import create_portal_access_token
 
     async def fake_answer(student_id, question, history):

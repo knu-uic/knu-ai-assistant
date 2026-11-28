@@ -42,6 +42,9 @@ jobs:
 
       - uses: astral-sh/setup-uv@v6
 
+      - name: Install LibreOffice for the UNO adapter and smoke tests
+        run: brew install --cask libreoffice
+
       - name: Install manager build dependencies
         run: npm ci
         working-directory: server/manager
@@ -140,7 +143,11 @@ jobs:
           set -euo pipefail
           runtime_python="../../.knu-runtime/bin/python"
           site_packages="$($runtime_python -c 'import site; print(site.getsitepackages()[0])')"
-          PYTHONDONTWRITEBYTECODE=1 KNU_CONTEXT_NODE="$PWD/../../../node/bin/node" PYTHONPATH="$PWD:$site_packages" uvx --python "$runtime_python" --from pytest pytest tests -q
+          export PYTHONDONTWRITEBYTECODE=1 KNU_CONTEXT_NODE="$PWD/../../../node/bin/node" PYTHONPATH="$PWD:$site_packages"
+          export PLAYWRIGHT_NODEJS_PATH="$KNU_CONTEXT_NODE" PLAYWRIGHT_BROWSERS_PATH="$PWD/../../.playwright"
+          uvx --python "$runtime_python" --with-requirements requirements-test-office.txt --from pytest pytest tests -q --ignore=tests/test_pdf_continuations.py
+          # OpenCV is only needed for the standalone continuation unit tests.
+          uvx --python "$runtime_python" --from pytest --with 'opencv-python-headless>=4.10,<5' pytest tests/test_pdf_continuations.py -q
 
       - name: Build standalone application
         shell: bash
@@ -207,10 +214,18 @@ jobs:
           xcrun stapler validate "$DMG_PATH"
           spctl --assess --type open --context context:primary-signature --verbose=2 "$DMG_PATH"
 
+      - name: Prepare downloadable installer files
+        shell: bash
+        run: |
+          set -euo pipefail
+          assets="$RUNNER_TEMP/knu-release-assets"
+          bash server/manager/scripts/prepare-release-assets.sh "$DMG_PATH" "$assets"
+          echo "RELEASE_ASSETS=$assets" >> "$GITHUB_ENV"
+
       - uses: actions/upload-artifact@v4
         with:
           name: knu-server-manager-macos-${{ steps.native.outputs.architecture }}
-          path: ${{ env.DMG_PATH }}
+          path: ${{ env.RELEASE_ASSETS }}
           if-no-files-found: error
 
       - name: Publish tagged release
@@ -224,6 +239,9 @@ jobs:
           if [[ "${{ steps.signing.outputs.enabled }}" != "true" ]]; then
             title="$title (unsigned)"
           fi
-          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 \
-            || gh release create "$GITHUB_REF_NAME" --title "$title" --generate-notes
-          gh release upload "$GITHUB_REF_NAME" "$DMG_PATH" --clobber
+          files=("$RELEASE_ASSETS"/*)
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "${files[@]}" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" "${files[@]}" --verify-tag --title "$title" --generate-notes
+          fi

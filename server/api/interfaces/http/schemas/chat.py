@@ -4,7 +4,7 @@ from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, Field, model_validator
-from interfaces.http.schemas.conversations import Conversation
+from interfaces.http.schemas.conversations import Conversation, MAX_HISTORY_MESSAGE_LENGTH
 
 
 class ChatMessage(BaseModel):
@@ -13,12 +13,13 @@ class ChatMessage(BaseModel):
 
 
 class ChatRequest(BaseModel):
-    question: str = Field(min_length=1, max_length=10000)
+    question: str = Field(min_length=1, max_length=MAX_HISTORY_MESSAGE_LENGTH)
     history: list[ChatMessage] = Field(default_factory=list, max_length=20)
     source: Literal["school", "personal"] = "personal"
     conversation_id: UUID | None = None
     revision: int = Field(default=0, ge=0)
     request_id: UUID | None = None
+    reasoning_effort: Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"] | None = None
 
     @model_validator(mode="after")
     def server_history_contract(self):

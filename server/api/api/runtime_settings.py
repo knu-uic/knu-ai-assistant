@@ -10,11 +10,12 @@ import os
 import tempfile
 from pathlib import Path
 from threading import RLock
+from api.generation_options import validated_reasoning_choice
+from api.serving_endpoint import vllm_base_url
 
 ALLOWED_CRAWL_INTERVAL_HOURS = (1, 6, 12, 24)
-ALLOWED_VLM_PROVIDERS = ("ollama", "lmstudio", "openai", "google", "openai-codex")
-ALLOWED_REFINE_PROVIDERS = ("ollama", "lmstudio", "openai", "google", "openai-codex")
-ALLOWED_SCHOOL_CHAT_PROVIDERS = ("ollama", "lmstudio", "openai", "google")
+ALLOWED_REFINE_PROVIDERS = ("vllm", "ollama", "lmstudio", "openai", "google", "openai-codex")
+ALLOWED_SCHOOL_CHAT_PROVIDERS = ("vllm", "ollama", "lmstudio", "openai", "google")
 ALLOWED_EMBEDDING_PROVIDERS = ("ollama", "lmstudio", "openai", "google")
 ALLOWED_RERANKER_PROVIDERS = ("local",)
 DEFAULT_RERANKER_MODEL = "BAAI/bge-reranker-v2-m3"
@@ -37,9 +38,9 @@ def settings_path() -> Path:
 
 
 def default_settings() -> dict:
-    provider = (os.getenv("VLM_PROVIDER") or "local").strip().lower()
+    provider = (os.getenv("LLM_PROVIDER") or "local").strip().lower()
     provider = {"local": "lmstudio", "openai-api": "openai", "gemini": "google"}.get(provider, provider)
-    if provider not in ALLOWED_VLM_PROVIDERS:
+    if provider not in ALLOWED_REFINE_PROVIDERS:
         provider = "lmstudio"
     key = ""
     if provider == "openai":
@@ -72,14 +73,11 @@ def default_settings() -> dict:
             "start_page": 1,
             "end_page": None,
             "recent_days": 7,
-            "refresh_outdated_extraction": False,
             "source_codes": [],
         },
-        "vlm": {
-            "provider": provider,
-            "model": os.getenv("LLM_MODEL") or "",
-            "base_url": os.getenv("OPENAI_COMPAT_BASE_URL") or "http://127.0.0.1:1234/v1",
-            "api_key": key,
+        "document_analysis": {
+            "enabled": True,
+            "backend": "managed", "base_url": "", "model": "opendatalab/MinerU2.5-Pro-2605-1.2B",
         },
         "refine": {
             "provider": provider if provider != "openai-codex" else "lmstudio",
@@ -114,6 +112,10 @@ def default_settings() -> dict:
 
 def _sanitize(raw: dict) -> dict:
     defaults = default_settings()
+    document_raw = raw.get("document_analysis") if isinstance(raw.get("document_analysis"), dict) else {}
+    document_backend = document_raw.get("backend", "managed")
+    if document_backend not in {"managed", "external"}:
+        document_backend = "managed"
     try:
         interval = int(raw.get("crawl_interval_hours", defaults["crawl_interval_hours"]))
     except (TypeError, ValueError):
@@ -154,10 +156,10 @@ def _sanitize(raw: dict) -> dict:
     ))
 
     vlm_raw = raw.get("vlm") if isinstance(raw.get("vlm"), dict) else {}
-    provider = str(vlm_raw.get("provider", defaults["vlm"]["provider"])).strip().lower()
-    if provider not in ALLOWED_VLM_PROVIDERS:
-        provider = defaults["vlm"]["provider"]
-    base_url = str(vlm_raw.get("base_url", defaults["vlm"]["base_url"])).strip()
+    provider = str(vlm_raw.get("provider", defaults["refine"]["provider"])).strip().lower()
+    if provider not in ALLOWED_REFINE_PROVIDERS:
+        provider = defaults["refine"]["provider"]
+    base_url = str(vlm_raw.get("base_url", defaults["refine"]["base_url"])).strip()
     # Older settings had one VLM selection for both image extraction and notice
     # refinement. Copy it once on migration, then keep the two settings separate.
     legacy_refine = vlm_raw if provider != "openai-codex" else defaults["refine"]
@@ -216,34 +218,37 @@ def _sanitize(raw: dict) -> dict:
         reranker_max_length = defaults["reranker"]["max_length"]
     return {
         "crawl_enabled": crawl_enabled,
+        "document_analysis": {
+            "enabled": document_raw.get("enabled", True) is not False,
+            "backend": document_backend,
+            "base_url": str(document_raw.get("base_url") or "").strip(),
+            "model": str(document_raw.get("model") or defaults["document_analysis"]["model"]).strip(),
+        },
         "crawl_interval_hours": interval,
         "crawl_request": {
             "mode": mode,
             "start_page": start_page,
             "end_page": end_page,
             "recent_days": recent_days,
-            "refresh_outdated_extraction": bool(request_raw.get("refresh_outdated_extraction", False)),
             "source_codes": source_codes,
-        },
-        "vlm": {
-            "provider": provider,
-            "model": str(vlm_raw.get("model", defaults["vlm"]["model"])).strip(),
-            "base_url": base_url,
-            "api_key": str(vlm_raw.get("api_key", defaults["vlm"]["api_key"])),
         },
         "refine": {
             "provider": refine_provider,
             "model": str(refine_raw.get("model", defaults["refine"]["model"])).strip(),
-            "base_url": str(refine_raw.get("base_url", defaults["refine"]["base_url"])).strip(),
+            "reasoning_effort": validated_reasoning_choice(refine_raw.get("reasoning_effort")),
+            "base_url": (vllm_base_url(refine_raw.get("base_url")) if refine_provider == "vllm" else
+                str(refine_raw.get("base_url", defaults["refine"]["base_url"])).strip()),
             "api_key": str(refine_raw.get("api_key") or ""),
         },
         "school_chat": {
             "enabled": school_enabled,
+            "reasoning_effort": validated_reasoning_choice(school_raw.get("reasoning_effort")),
             "provider": school_provider,
             "model": str(school_raw.get("model") or "").strip(),
             "base_url": str(school_raw.get("base_url") or (
                 "http://127.0.0.1:11434/v1" if school_provider == "ollama"
-                else "http://127.0.0.1:1234/v1" if school_provider == "lmstudio" else ""
+                else "http://127.0.0.1:1234/v1" if school_provider == "lmstudio"
+                else "http://127.0.0.1:8000/v1" if school_provider == "vllm" else ""
             )).strip(),
             "api_key": str(school_raw.get("api_key") or ""),
         },
@@ -302,11 +307,17 @@ def save_settings(raw: dict) -> dict:
     return value
 
 
+def update_settings_section(section: str, changes: dict) -> dict:
+    """Merge one model's settings without losing simultaneous toggle updates."""
+    with _LOCK:
+        value = load_settings()
+        value[section] = {**value[section], **changes}
+        return save_settings(value)
+
+
 def public_settings(value: dict | None = None) -> dict:
     result = load_settings() if value is None else value
     safe = json.loads(json.dumps(result))
-    key = safe["vlm"].pop("api_key", "")
-    safe["vlm"]["has_api_key"] = bool(key)
     refine_key = safe["refine"].pop("api_key", "")
     safe["refine"]["has_api_key"] = bool(refine_key)
     school_key = safe["school_chat"].pop("api_key", "")

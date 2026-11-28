@@ -11,6 +11,16 @@
 .login-code span { font-size: 12px; color: #65746b; }
 .login-code strong { font-size: 24px; letter-spacing: .12em; margin-top: 5px; }
 .stored-body { white-space: pre-wrap; word-break: break-word; font: 13px/1.75 ui-monospace, SFMono-Regular, monospace; background: #f7f9f8; padding: 14px; border-radius: 10px; max-height: 440px; overflow: auto; }
+.markdown-content { white-space: normal; overflow-wrap: anywhere; font: 13px/1.75 Inter, -apple-system, BlinkMacSystemFont, sans-serif; }
+.markdown-content > :first-child { margin-top: 0; }
+.markdown-content > :last-child { margin-bottom: 0; }
+.markdown-content table { border-collapse: collapse; display: block; max-width: 100%; overflow-x: auto; }
+.markdown-content th, .markdown-content td { border: 1px solid #dce5df; padding: 7px 10px; vertical-align: top; }
+.markdown-content th { background: #edf3ef; }
+.markdown-content ul, .markdown-content ol { padding-left: 24px; }
+.markdown-content pre { max-width: 100%; overflow-x: auto; white-space: pre; }
+.attachment-markdown { max-height: 560px; overflow: auto; padding: 14px; background: #f7f9f8; border-radius: 10px; }
+.markdown-source { margin-top: 12px; }
 .text-link { display: inline; padding: 0; border: 0; border-radius: 0; background: transparent; color: #24704b; font-weight: 600; text-decoration: underline; vertical-align: baseline; }
 .model-picker { display: grid; grid-template-columns: 1fr auto; gap: 8px; }
 .model-picker select { min-width: 0; }

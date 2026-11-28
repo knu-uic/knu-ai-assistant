@@ -1,0 +1,10 @@
+<!doctype html><html lang="ko"><head><meta charset="utf-8"></head><body>
+<article class="notice-data-panel"><div class="notice-primary-filters"><select id="source"><option value="">전체</option></select><button id="sync">목록 동기화</button></div></article>
+<script type="module">
+import {mountListSync} from '/src/list-sync.ts';
+const kind=new URLSearchParams(location.search).get('kind')||'notice';
+const select=document.querySelector('#source');select.insertAdjacentHTML('beforeend',kind==='notice'?'<option value="n1">본부 공지</option><option value="n2">학과 공지</option>':'<option value="a1">학사정보</option>');
+const control=mountListSync({container:document.querySelector('article'),button:document.querySelector('#sync'),sourceKind:kind,getSource:()=>select.value,
+ api:async(path,init)=>{const r=await fetch('/api/admin'+path,init);if(!r.ok)throw new Error('조회 실패');return r.json()},onProgress:()=>{},onError:message=>{window.lastError=message}});
+select.onchange=()=>control.updateScope();
+</script></body></html>

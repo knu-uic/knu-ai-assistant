@@ -1,12 +1,76 @@
 """Current-user transport schemas."""
 
-from typing import List, Optional
+from typing import Annotated, List, Optional
 
-from pydantic import BaseModel
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator
+
+from db.documents import NOTICE_CATEGORIES
+from notice_metadata import canonical_department_name
 
 
-class InterestsRequest(BaseModel):
-    interests: List[str] = []
+def _normalize_keyword(raw: str) -> str:
+    keyword = " ".join(raw.split())
+    if "\x00" in keyword or not 1 <= len(keyword.encode("utf-16-le")) // 2 <= 40:
+        raise ValueError("관심 키워드는 1~40자로 입력해주세요.")
+    return keyword
+
+
+InterestKeyword = Annotated[str, Field(max_length=40), AfterValidator(_normalize_keyword)]
+MAX_INTERESTS = 15
+
+
+class NoticeAlertFilter(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    # A null selection follows the profile, while an empty list matches every value.
+    departments: list[Annotated[str, Field(min_length=1, max_length=100)]] | None = Field(default=None, max_length=100)
+    grades: list[Annotated[int, Field(strict=True, ge=1, le=4)]] | None = Field(default=None, max_length=4)
+    without_keywords: bool = False
+
+    @field_validator("departments")
+    @classmethod
+    def normalize_departments(cls, departments: list[str] | None) -> list[str] | None:
+        if departments is None:
+            return None
+        if any(not name.strip() or "\x00" in name for name in departments):
+            raise ValueError("학과 이름을 확인해주세요.")
+        return sorted({canonical_department_name(name.strip()) for name in departments})
+
+    @field_validator("grades")
+    @classmethod
+    def sort_grades(cls, grades: list[int] | None) -> list[int] | None:
+        return sorted(set(grades)) if grades is not None else None
+
+
+class InterestSettingsUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    revision: int = Field(ge=0, lt=2**53)
+    keywords: list[InterestKeyword] = Field(max_length=MAX_INTERESTS)
+    categories: list[str] | None = Field(default=None, max_length=len(NOTICE_CATEGORIES))
+    alert_filter: NoticeAlertFilter | None = None
+
+    @field_validator("keywords")
+    @classmethod
+    def deduplicate_keywords(cls, keywords: list[str]) -> list[str]:
+        unique = {}
+        for word in keywords:
+            unique.setdefault(word.lower(), word)
+        return list(unique.values())
+
+    @field_validator("categories")
+    @classmethod
+    def normalize_categories(cls, categories: list[str] | None) -> list[str] | None:
+        if categories is None:
+            return None
+        if any(category not in NOTICE_CATEGORIES for category in categories):
+            raise ValueError("지원하지 않는 공지 카테고리입니다.")
+        return [category for category in NOTICE_CATEGORIES if category in categories]
+
+
+class InterestSettings(BaseModel):
+    revision: int
+    keywords: List[str]
+    categories: list[str] = Field(default_factory=list)
+    alert_filter: NoticeAlertFilter = Field(default_factory=NoticeAlertFilter)
 
 
 class MeProfile(BaseModel):
@@ -14,7 +78,8 @@ class MeProfile(BaseModel):
     name: Optional[str] = None
     major: Optional[str] = None
     year: Optional[int] = None
-    interests: List[str] = []
+    admission_year: Optional[int] = None
+    interest_settings: Optional[InterestSettings] = None
     favorite_courses: List[str] = []
     portal_linked: bool = False
     portal_syncing: bool = False
@@ -67,14 +132,16 @@ class TaskDoneRequest(BaseModel):
     is_done: bool
 
 
-class RecItem(BaseModel):
+class RecommendationCandidate(BaseModel):
     title: str
     url: str
     summary: Optional[str] = None
     category: Optional[str] = None
     d_label: Optional[str] = None
     days_left: Optional[int] = None
-    matched_keywords: List[str] = []
+    search_text: str
+    department: Optional[str] = None
+    target: List[str] = []
 
 
 class DeadlineItem(BaseModel):
@@ -87,5 +154,5 @@ class DeadlineItem(BaseModel):
 
 
 class HomeResponse(BaseModel):
-    recommended: List[RecItem] = []
+    candidates: List[RecommendationCandidate] = []
     deadlines: List[DeadlineItem] = []

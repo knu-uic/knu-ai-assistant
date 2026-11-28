@@ -1,4 +1,5 @@
 import asyncio
+import json
 
 import httpx
 import pytest
@@ -7,6 +8,46 @@ from fastapi.testclient import TestClient
 
 from api.main import app
 from interfaces.http import admin
+
+
+@pytest.mark.parametrize('purpose', ['refine', 'school_chat'])
+def test_codex_connection_test_invokes_selected_model(monkeypatch, purpose):
+    calls = []
+    monkeypatch.setattr(admin, 'discover_models', lambda: {'models':['test-codex'], 'source':'cache'})
+    def probe(prompt, **kwargs):
+        calls.append((prompt, kwargs))
+        return 'OK'
+    monkeypatch.setattr(admin, 'codex_response', probe)
+    result = asyncio.run(admin.test_model(admin.ModelConnectionSettings(
+        provider='openai-codex', model='test-codex', purpose=purpose)))
+    assert result['probe'] == 'text'
+    assert calls[0][1]['model'] == 'test-codex'
+    assert not calls[0][1].get('image_data_url')
+
+
+def test_codex_cached_model_list_does_not_mask_inference_failure(monkeypatch):
+    monkeypatch.setattr(admin, 'discover_models', lambda: {'models':['test-codex'], 'source':'cache'})
+    def fail(*args, **kwargs): raise LookupError('Codex authentication unavailable')
+    monkeypatch.setattr(admin, 'codex_response', fail)
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(admin.test_model(admin.ModelConnectionSettings(provider='openai-codex', model='test-codex')))
+    assert error.value.status_code == 502
+
+
+def test_admin_persists_refine_and_school_chat_independently(tmp_path, monkeypatch):
+    monkeypatch.setenv('KNU_ADMIN_TOKEN', 'manager-secret')
+    monkeypatch.setenv('KNU_MANAGER_SETTINGS_PATH', str(tmp_path/'manager.json'))
+    with TestClient(app) as client:
+        result = client.put('/api/admin/settings', headers={'Authorization':'Bearer manager-secret'}, json={
+            'crawl_enabled':False, 'crawl_interval_hours':6,
+            'school_chat':{'provider':'openai','model':'answer-model'},
+            'refine':{'provider':'openai-codex','model':'refine-codex'},
+        })
+        assert result.status_code == 200, result.text
+        saved = client.get('/api/admin/settings', headers={'Authorization':'Bearer manager-secret'}).json()
+    assert saved['school_chat']['provider']=='openai' and saved['refine']['provider']=='openai-codex'
+    assert saved['school_chat']['model'] == 'answer-model' and saved['refine']['model'] == 'refine-codex'
+    assert 'api_key' not in saved['school_chat'] and 'api_key' not in saved['refine']
 
 
 def test_admin_settings_requires_configured_token(tmp_path, monkeypatch):
@@ -21,7 +62,7 @@ def test_admin_settings_requires_configured_token(tmp_path, monkeypatch):
     assert response.status_code == 200
     assert response.json()["capabilities"]["crawl_intervals"] == [1, 6, 12, 24]
     assert response.json()["capabilities"]["crawl_modes"] == ["all", "recent", "range"]
-    assert response.json()["capabilities"]["current_extraction_version"] == "notice-v5"
+    assert response.json()["capabilities"]["current_extraction_version"] == "notice-v47"
     assert response.json()["reranker"]["provider"] == "local"
     assert response.json()["capabilities"]["reranker_models"] == [
         "BAAI/bge-reranker-v2-m3"
@@ -67,11 +108,22 @@ def test_admin_tool_catalog_comes_from_live_mcp_registry():
     result = response.json()
     assert result["count"] == len(result["items"])
     by_name = {item["name"]: item for item in result["items"]}
-    assert "knu_search_notice_details" in by_name
-    assert by_name["knu_search_notice_details"]["group"] == "knu.notice"
-    assert by_name["knu_search_academic_details"]["group"] == "knu.academic"
-    assert by_name["knu_search_notice_details"]["annotations"]["readOnlyHint"] is True
-    assert "query" in by_name["knu_search_notice_details"]["input_schema"]["properties"]
+    assert len(by_name) == 7
+    assert "spreadsheets_query" not in by_name
+    assert not {"knu_list_notice_attachments", "knu_get_student_profile"} & by_name.keys()
+    for name, field in (
+        ("knu_documents_lookup", "scope"),
+        ("knu_documents_search", "query"),
+    ):
+        assert by_name[name]["group"] == "knu"
+        assert by_name[name]["annotations"]["readOnlyHint"] is True
+        assert field in by_name[name]["input_schema"]["properties"]
+    assert "documents_read" not in by_name
+    assert "knu_list_academic_documents" not in by_name
+    assert {item["name"] for item in result["harness_items"]} == {
+        "documents_read", "documents_get_pages", "images_read", "images_crop_page",
+        "spreadsheets_query", "conversations_search", "conversations_read",
+    }
 
 
 def test_admin_account_portal_data_is_scoped_and_excludes_credentials(monkeypatch):
@@ -91,7 +143,7 @@ def test_admin_account_portal_data_is_scoped_and_excludes_credentials(monkeypatc
         async def execute(self, query, params):
             seen.append((query, params))
             if "FROM users" in query:
-                return Result([("20260001", "학생", "컴퓨터공학", 2, "AI, 보안", "자료구조",
+                return Result([("20260001", "학생", "컴퓨터공학", 2, "자료구조",
                                 {"earned": 30}, [{"course": "자료구조"}], {"A": 3}, {"gpa": 4.0})])
             if "FROM lms_courses" in query:
                 return Result([(123, "자료구조", None)])
@@ -114,7 +166,7 @@ def test_admin_account_portal_data_is_scoped_and_excludes_credentials(monkeypatc
     assert result["graduation_credits"] == {"earned": 30}
     assert result["lms_courses"][0]["course_name"] == "자료구조"
     assert result["lms_tasks"][0]["title"] == "과제"
-    assert result["interests"] == ["AI", "보안"]
+    assert "interests" not in result
     assert all(params == ("20260001",) for _, params in seen)
     assert not {"password", "token", "session", "raw"} & result.keys()
 
@@ -212,7 +264,6 @@ def test_manual_crawl_forwards_url_based_page_scope(monkeypatch):
                 "mode": "range",
                 "start_page": 3,
                 "end_page": 20,
-                "refresh_outdated_extraction": True,
                 "source_codes": ["cse_notice"],
             },
         )
@@ -225,7 +276,6 @@ def test_manual_crawl_forwards_url_based_page_scope(monkeypatch):
     )
     assert captured["request"]["start_page"] == 3
     assert captured["request"]["end_page"] == 20
-    assert captured["request"]["refresh_outdated_extraction"] is True
     assert captured["request"]["source_codes"] == ["cse_notice"]
 
 
@@ -272,6 +322,9 @@ def test_crawl_status_reports_url_registry_counts(monkeypatch):
         async def exists(self, key):
             return int(key == "notice-crawl:active")
 
+        async def lrange(self, *_args):
+            return []
+
         async def get(self, key):
             assert key == "notice-crawl:progress"
             return b'{"status":"running","processed":7,"saved":5}'
@@ -303,7 +356,7 @@ def test_crawl_status_reports_url_registry_counts(monkeypatch):
     }
 
 
-def test_notice_list_sync_runs_all_sources_when_idle(monkeypatch):
+def test_notice_list_sync_starts_only_requested_scope_when_idle(monkeypatch):
     expected = {
         "ok": True,
         "sources": [{"code": "main_notice", "status": "complete"}],
@@ -321,12 +374,14 @@ def test_notice_list_sync_runs_all_sources_when_idle(monkeypatch):
         return Redis()
 
     monkeypatch.setattr(admin, "get_arq_pool", get_pool)
-    monkeypatch.setattr(admin, "sync_notice_lists", lambda: expected)
+    calls=[]
+    monkeypatch.setattr(admin, "start_list_sync", lambda kind,codes,full:(calls.append((kind,codes,full)) or expected))
     with TestClient(app) as client:
-        response = client.post("/api/admin/notices/sync-list")
+        response = client.post("/api/admin/notices/sync-list",json={"source_kind":"notice","source_codes":["main_notice"]})
 
-    assert response.status_code == 200
+    assert response.status_code == 202
     assert response.json() == expected
+    assert calls==[("notice",["main_notice"],False)]
 
 
 def test_notice_list_sync_is_blocked_during_collection(monkeypatch):
@@ -339,7 +394,7 @@ def test_notice_list_sync_is_blocked_during_collection(monkeypatch):
 
     monkeypatch.setattr(admin, "get_arq_pool", get_pool)
     with TestClient(app) as client:
-        response = client.post("/api/admin/notices/sync-list")
+        response = client.post("/api/admin/notices/sync-list",json={"source_kind":"notice","source_codes":["main_notice"]})
 
     assert response.status_code == 409
     assert "수집 중" in response.json()["detail"]
@@ -455,7 +510,7 @@ def test_admin_updates_runtime_settings_without_returning_secret(tmp_path, monke
             json={
                 "crawl_enabled": False,
                 "crawl_interval_hours": 12,
-                "vlm": {
+                "school_chat": {
                     "provider": "openai",
                     "model": "gpt-5-mini",
                     "base_url": "",
@@ -466,8 +521,8 @@ def test_admin_updates_runtime_settings_without_returning_secret(tmp_path, monke
     assert response.status_code == 200
     assert response.json()["crawl_enabled"] is False
     assert response.json()["crawl_interval_hours"] == 12
-    assert response.json()["vlm"]["has_api_key"] is True
-    assert "api_key" not in response.json()["vlm"]
+    assert response.json()["school_chat"]["has_api_key"] is True
+    assert "api_key" not in response.json()["school_chat"]
     assert response.json()["refine"]["model"] == refine_model
     assert "api_key" not in response.json()["refine"]
 
@@ -481,12 +536,12 @@ def test_admin_saves_refine_model_separately(tmp_path, monkeypatch):
             headers={"Authorization": "Bearer manager-secret"},
             json={
                 "crawl_interval_hours": 6,
-                "vlm": {"provider": "lmstudio", "model": "image-model"},
+                "school_chat": {"provider": "lmstudio", "model": "answer-model"},
                 "refine": {"provider": "ollama", "model": "notice-model", "base_url": "http://localhost:11434/v1"},
             },
         )
     assert response.status_code == 200
-    assert response.json()["vlm"]["model"] == "image-model"
+    assert response.json()["school_chat"]["model"] == "answer-model"
     assert response.json()["refine"]["model"] == "notice-model"
 
 
@@ -524,7 +579,10 @@ def test_admin_reports_missing_gemini_environment_key(tmp_path, monkeypatch):
 
 def test_notice_filter_catalog(monkeypatch):
     results = iter([
-        [("main_notice", "공주대학교 학생 공지"), ("cse_notice", "컴퓨터공학과 공지")],
+        [
+            ("main_notice", "공주대학교 학생 공지", "공통"),
+            ("cse_notice", "컴퓨터공학과 공지", "컴퓨터공학과"),
+        ],
         [(2026,), (2025,)],
         [("notice-v5",), ("notice-v4",)],
         [("ollama · bge-m3:latest",)],
@@ -552,7 +610,10 @@ def test_notice_filter_catalog(monkeypatch):
     monkeypatch.setattr(admin, "pool", Pool())
     result = asyncio.run(admin.notice_filters())
 
-    assert result["sources"][1] == {"code": "cse_notice", "name": "컴퓨터공학과 공지"}
+    assert result["sources"] == [
+        {"code": "main_notice", "name": "공주대학교 학생 공지", "department": "공통", "notice_scope": "common"},
+        {"code": "cse_notice", "name": "컴퓨터공학과 공지", "department": "컴퓨터공학과", "notice_scope": "department"},
+    ]
     assert result["years"] == [2026, 2025]
     assert result["extraction_versions"] == ["notice-v5", "notice-v4"]
     assert result["embedding_models"] == ["ollama · bge-m3:latest"]
@@ -578,11 +639,92 @@ def test_lmstudio_models_use_native_catalog_and_filter_embeddings(tmp_path, monk
             ]})
 
     monkeypatch.setattr(admin.httpx, "AsyncClient", lambda **_kwargs: Client())
-    result = asyncio.run(admin._discover_vlm_models(admin.VlmSettings(
+    result = asyncio.run(admin._discover_models(admin.ModelConnectionSettings(
         provider="lmstudio", model="", base_url="http://127.0.0.1:1234/v1"
     )))
     assert requested == ["http://127.0.0.1:1234/api/v1/models"]
     assert result["models"] == ["qwen/qwen3-vl"]
+
+
+@pytest.mark.parametrize(
+    "thinking, expected",
+    [
+        ({"values": [False, "low", "medium", "next-level"], "default": "medium"},
+         {"status": "available", "options": [False, "low", "medium", "next-level"], "default": "medium", "initial": False}),
+        ({"values": [False, True], "default": False},
+         {"status": "available", "options": [False, True], "default": False, "initial": False}),
+        ({"values": [False], "default": False},
+         {"status": "unsupported", "options": [], "default": False}),
+        ({"values": ["low", "medium"], "default": "unknown"},
+         {"status": "available", "options": ["low", "medium"], "default": None, "initial": "low"}),
+        (None, {"status": "unavailable", "options": [], "default": None}),
+    ],
+)
+@pytest.mark.parametrize("purpose", ["school-chat", "refine"])
+def test_reasoning_reads_selected_ollama_model(monkeypatch, thinking, expected, purpose):
+    def handle(request):
+        assert request.method == "POST"
+        assert str(request.url) == "http://127.0.0.1:11434/api/show"
+        assert json.loads(request.content) == {"model": "unfamiliar-model"}
+        return httpx.Response(200, json={"thinking": thinking} if thinking else {})
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(admin.httpx, "AsyncClient",
+                        lambda **kwargs: client(transport=httpx.MockTransport(handle), **kwargs))
+    response = TestClient(app).post(f"/api/admin/settings/{purpose}/reasoning",
+                                    json={"provider": "ollama", "model": "unfamiliar-model"})
+    assert response.status_code == 200
+    assert response.json() == expected
+
+
+@pytest.mark.parametrize("reasoning, expected", [
+    ({"allowed_options": ["off", "on"], "default": "on"},
+     {"status": "available", "options": ["off", "on"], "default": "on", "initial": "off"}),
+    ({"allowed_options": ["off", "low", "medium", "xhigh", "on"], "default": "xhigh"},
+     {"status": "available", "options": ["off", "low", "medium", "xhigh"], "default": "xhigh",
+      "initial": "off", "on_alias": "xhigh"}),
+    ({"allowed_options": ["off", "low", "on"], "default": "off"},
+     {"status": "available", "options": ["off", "low", "on"], "default": "off", "initial": "off"}),
+])
+@pytest.mark.parametrize("purpose", ["school-chat", "refine"])
+def test_reasoning_uses_lm_studio_loaded_model_alias(monkeypatch, reasoning, expected, purpose):
+    def handle(request):
+        assert str(request.url) == "http://127.0.0.1:1234/api/v1/models"
+        return httpx.Response(200, json={"models": [
+            {"key": "different-model", "capabilities": {"reasoning": {"allowed_options": ["low", "high"]}}},
+            {"key": "vendor/model", "variants": ["vendor/model@4bit"], "loaded_instances": [{"id": "local-alias"}],
+             "capabilities": {"reasoning": reasoning}},
+        ]})
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(admin.httpx, "AsyncClient",
+                        lambda **kwargs: client(transport=httpx.MockTransport(handle), **kwargs))
+    response = TestClient(app).post(f"/api/admin/settings/{purpose}/reasoning", json={
+        "provider": "lmstudio", "model": "local-alias", "base_url": "http://127.0.0.1:1234/v1",
+    })
+    assert response.status_code == 200
+    assert response.json() == expected
+
+
+def test_refine_reasoning_uses_codex_catalog_and_saves_false_without_changing_school_chat(monkeypatch):
+    from api.codex_oauth import parse_codex_catalog
+    entries = parse_codex_catalog({"models": [{
+        "slug": "catalog-model", "default_reasoning_level": "low",
+        "supported_reasoning_levels": [{"effort": "none"}, {"effort": "low"}],
+    }]})
+    monkeypatch.setattr(admin, "discover_models", lambda: {"status": "ok", "entries": entries})
+    client = TestClient(app)
+    options = client.post("/api/admin/settings/refine/reasoning", json={
+        "provider": "openai-codex", "model": "catalog-model",
+    })
+    assert options.json() == {"status": "available", "options": ["none", "low"], "default": "low", "initial": "none"}
+    response = client.put("/api/admin/settings", json={
+        "crawl_interval_hours": 6, "refine": {"provider": "ollama", "model": "catalog-model", "reasoning_effort": False},
+    })
+    assert response.status_code == 200
+    settings = admin.load_settings()
+    assert settings["refine"]["reasoning_effort"] is False
+    assert settings["school_chat"]["reasoning_effort"] is None
 
 
 def test_ollama_models_use_installed_model_catalog(tmp_path, monkeypatch):
@@ -612,7 +754,7 @@ def test_ollama_models_use_installed_model_catalog(tmp_path, monkeypatch):
             })
 
     monkeypatch.setattr(admin.httpx, "AsyncClient", lambda **_kwargs: Client())
-    result = asyncio.run(admin._discover_vlm_models(admin.VlmSettings(
+    result = asyncio.run(admin._discover_models(admin.ModelConnectionSettings(
         provider="ollama", model="", base_url="http://127.0.0.1:11434/v1"
     )))
     assert requested == ["http://127.0.0.1:11434/api/tags", "http://127.0.0.1:11434/api/show"]
@@ -766,3 +908,11 @@ def test_notice_list_reports_each_notice_storage_size(tmp_path, monkeypatch):
     assert result["items"][0]["embedding_models"] == ["ollama · bge-m3:latest"]
     assert result["items"][0]["asset_file_bytes"] == 300
     assert result["items"][0]["storage_bytes"] == 1300
+
+
+def test_list_sync_status_is_readable_after_refresh(monkeypatch):
+    expected={"id":"same-job","status":"running","notices":42,"pages_completed":3}
+    monkeypatch.setattr(admin,"list_sync_status",lambda:expected)
+    with TestClient(app) as client:
+        assert client.get("/api/admin/notices/sync-list").json()==expected
+        assert client.get("/api/admin/notices/sync-list").json()==expected

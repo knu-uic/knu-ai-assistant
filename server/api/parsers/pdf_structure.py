@@ -14,6 +14,7 @@ import pymupdf
 FULL_PAGE_RASTER_RATIO = 0.80
 MIN_TEXT_CHARS = 30
 MIN_OUTLINE_PATHS = 20
+VERSION = 3
 
 
 def _painted_area_ratio(page: pymupdf.Page, bbox: tuple[float, float, float, float]) -> float:
@@ -41,7 +42,7 @@ def _page_structure(page: pymupdf.Page, page_number: int) -> dict[str, Any]:
 
     if full_page_raster:
         render_type = "raster_scan"
-    elif text_chars >= MIN_TEXT_CHARS or path_objects or image_boxes:
+    elif text_chars or path_objects or image_boxes:
         render_type = "digital"
     else:
         render_type = "unknown"
@@ -52,6 +53,10 @@ def _page_structure(page: pymupdf.Page, page_number: int) -> dict[str, Any]:
         text_type = "native"
     elif not full_page_raster and path_objects >= MIN_OUTLINE_PATHS:
         text_type = "outlined"
+    elif text_chars and not full_page_raster:
+        # A short native heading is still native text. Character count alone
+        # is not evidence that a page was scanned or needs model OCR.
+        text_type = "native"
     else:
         text_type = "none"
 
@@ -105,14 +110,11 @@ def analyze_pdf_structure(data: bytes) -> dict[str, Any]:
     else:
         text_type = "mixed"
 
-    homogeneous = raster_pages in {0, len(pages)} and unknown_pages == 0
-    confidence = 0.99 if homogeneous else 0.95 if unknown_pages == 0 else 0.75
     return {
-        "analysisVersion": 1,
+        "analysisVersion": VERSION,
         "renderType": render_type,
         "textType": text_type,
         "requiresVisualOcr": any(page["requiresVisualOcr"] for page in pages),
-        "confidence": confidence,
         "pageCount": len(pages),
         "rasterPageCount": raster_pages,
         "digitalPageCount": digital_pages,
