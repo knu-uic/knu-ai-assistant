@@ -14,7 +14,7 @@
 | api | `Dockerfile.api` (슬림) | ❌ 내부 전용 | FastAPI |
 | worker | `Dockerfile` (playwright·문서 구조 파서) | ❌ 내부 전용 | arq — 동기화·공지 수집 |
 | migrate | `Dockerfile.api` | ❌ 내부 전용 | 배포마다 DB migration 적용 |
-| web | `../../client/web/Dockerfile` (node 빌드 → caddy) | ✅ **80/443포트** | TLS·SPA·`/api/*` 프록시 |
+| gateway | `caddy:2-alpine` | ✅ **80/443포트** | TLS 및 `/api/*` 프록시 |
 
 **외부로 열리는 문은 Caddy의 80/443뿐이다.** db·redis·api·worker는 컨테이너
 네트워크 안에서만 통신한다. `/api/admin/*`는 Caddy에서 404로 차단하고,
@@ -57,7 +57,7 @@ curl -fsS "https://${KNU_SITE_ADDRESS}/api/health"
 ```
 
 `migrate` 서비스가 성공한 뒤 API와 worker가 시작되고, API healthcheck가 통과한
-뒤 Caddy가 기동한다. 브라우저에서 `https://<공식 도메인>`을 열어 확인한다.
+뒤 Caddy가 기동한다. `/api/health`가 응답하면 Android 앱에서 이 HTTPS 주소를 사용한다.
 
 ## 외부 MCP 연결
 

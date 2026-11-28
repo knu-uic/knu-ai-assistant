@@ -1,7 +1,7 @@
 # 로컬 개발 서버 실행 가이드
 
 네이티브 개발 기준(맥에서 직접 실행). `.env`는 `RUNTIME_ENV=local`.
-전체 기능(로그인·공지·챗봇·동기화)을 쓰려면 **4개 + 웹 = 5개**가 다 떠 있어야 한다.
+전체 기능(로그인·공지·챗봇·동기화)을 쓰려면 DB, Redis, API와 worker를 실행한다.
 
 채팅 맥락 엔진에는 Node.js 22+가 필요하다. Node는 API가 요청별로 실행하므로 따로
 서버 포트를 열지 않는다. 서버 업그레이드 전 DB를 백업하고 `python -m db.migrate`로
@@ -14,7 +14,6 @@
 | 2 | redis (잡 큐) | `server/api/` | `docker compose up -d redis` |
 | 3 | api (FastAPI) | `server/api/` | `python -m uvicorn api.main:app --port 8000` |
 | 4 | worker (arq — 동기화·공지 수집) | `server/api/` | `arq workers.arq_worker.WorkerSettings` |
-| 5 | web (React 개발 서버) | `client/web/` | `npm run dev` |
 
 ## 순서대로 전부 올리기
 
@@ -32,20 +31,14 @@ python -m uvicorn api.main:app --port 8000
 cd ~/knu-ai-assistant/server/api
 source ../../.venv/bin/activate
 arq workers.arq_worker.WorkerSettings
-
-# 5. web — 새 터미널 (http://localhost:5173, /api는 vite가 8000으로 프록시)
-cd ~/knu-ai-assistant/client/web
-npm run dev
 ```
 
-확인: 브라우저 `http://localhost:5173` 접속 → 로그인 →
-공지/챗봇 동작하면 정상. api 단독 확인은 `curl localhost:8000/api/health`.
+`curl localhost:8000/api/health`로 API 연결을 확인한 뒤 Android 앱을 연결한다.
 
 ## 전부 내리기
 
 ```bash
-# api / worker / web: 각 터미널에서 Ctrl+C
-# (백그라운드로 띄웠으면: pkill -f "uvicorn api.main"; pkill -f "arq workers"; pkill -f vite)
+# api / worker: 각 터미널에서 Ctrl+C
 cd ~/knu-ai-assistant/server/api
 docker compose stop db redis    # 데이터는 pgdata 볼륨에 남는다
 ```
@@ -55,7 +48,7 @@ docker compose stop db redis    # 데이터는 pgdata 볼륨에 남는다
 - **api가 부팅에서 죽음** → db·redis가 먼저 떠 있는지 확인 (`docker ps`).
   `.env`·`.secrets/`가 `server/api/` 바로 아래 있는지도 확인 (다른 위치면 env 누락으로 죽음).
 - **동기화(포털/LMS)가 큐에서 안 빠짐** → worker(4번)가 안 떠 있는 경우. redis도 필요.
-- **웹에서 API 호출 401/실패** → api(3번)가 안 떠 있거나, 토큰 만료(재로그인).
+- **앱에서 API 호출 401/실패** → api(3번)가 안 떠 있거나, 토큰 만료(재로그인).
 - **worker가 Ctrl+C로 안 죽음** → `kill -9` 필요할 때가 있음 (`pgrep -fl "arq workers"`로 PID 확인).
 - 도커로 전체 스택을 한 번에 띄우는 prod 배포는 [prod-run.md](prod-run.md) 참고 — 이 문서는 네이티브 개발용.
 
@@ -92,7 +85,7 @@ API는 `127.0.0.1:8000`, 에뮬레이터는 `http://10.0.2.2:8000`으로 연결�
 별도 SQL dump도 저장한 다음 기존 테이블의 행 수를 비교한다. 이미 존재하는 dump를
 덮어쓰지 않는다. 백업에는 인증 정보가 포함될 수 있으므로 접근 권한을 제한한다.
 
-테스트 종료 시 api/worker/web 터미널을 Ctrl+C로 종료하고, 테스트에 직접 시작한
+테스트 종료 시 api/worker 터미널을 Ctrl+C로 종료하고, 테스트에 직접 시작한
 Redis와 PostgreSQL만 정상 종료한 뒤 설치된 Manager 앱을 다시 연다.
 **설치된 앱 번들은 현재 소스로 자동 교체되지 않는다.** 구버전 번들로는 새 대화 API나
 Node 기반 맥락 엔진을 사용할 수 없으며, 이 테스트가 새 Manager 릴리스 검증을 대신하지 않는다.

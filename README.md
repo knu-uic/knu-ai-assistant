@@ -6,20 +6,14 @@
 
 > 흩어진 대학 공지와 학사 정보를 한곳에 모아, 학생에게 필요한 정보만 찾아주는 공주대학교 맞춤형 AI 어시스턴트
 
-![React](https://img.shields.io/badge/React-20232A?logo=react&logoColor=61DAFB)
 ![FastAPI](https://img.shields.io/badge/FastAPI-009688?logo=fastapi&logoColor=white)
 ![MCP](https://img.shields.io/badge/MCP-Tool%20Calling-1C3C3C)
 ![PostgreSQL](https://img.shields.io/badge/PostgreSQL%20%2B%20pgvector-4169E1?logo=postgresql&logoColor=white)
 
-![KNU PICK Web 홈 화면](docs/images/knu-pick-web.png)
-
 공주대학교 학생이 공지, 학사 정보, 포털과 LMS 데이터를 한곳에서 확인하고
 질문할 수 있도록 만드는 통합 학생지원 서비스입니다.
 
-이 저장소의 중심은 KNU 도메인 데이터와 AI 검색 기능입니다. React 기반의 독립
-KNU PICK 웹이 기본 사용자 화면이며, FastAPI 서버가 공지 수집, 학교 서비스 연동,
-검색·답변 기능을 제공합니다. Codmes 플러그인은 같은 기능을 다른 클라이언트에서도
-사용할 수 있게 하는 별도 선택형 연동 프로젝트입니다.
+이 브랜치의 배포 대상은 Android용 KNU PICK과 macOS용 KNU Server Manager입니다. FastAPI 서버가 공지 수집, 학교 서비스 연동, 검색·답변을 제공합니다. KNU PICK 웹과 Windows·Linux용 매니저는 [dev 브랜치](https://github.com/knu-uic/knu-ai-assistant/tree/dev)에서 개발합니다.
 
 ## 주요 기능
 
@@ -27,9 +21,9 @@ KNU PICK 웹이 기본 사용자 화면이며, FastAPI 서버가 공지 수집, 
 - PostgreSQL·pgvector 기반 공지 검색과 리랭킹, 근거 기반 RAG 답변
 - 공주대 포털 로그인과 학적, 시간표, 학점, 성적 정보 동기화
 - LMS 과목, 과제, 공지와 미완료 학습 항목 동기화
-- 개인화된 공지·학사 정보를 제공하는 KNU PICK 웹
-- 학생별 개인 LLM 계정·모델 선택과 KNU MCP 도구 호출 기반 웹 대화
-- KMP/CMP Android 학생 앱과 웹·앱 공유 서버 대화 기록, Codmes 공통 맥락 엔진
+- 개인화된 공지·학사 정보를 제공하는 KNU PICK Android 앱
+- 학생별 개인 LLM 계정·모델 선택과 KNU MCP 도구 호출 기반 대화
+- KMP/CMP Android 학생 앱과 서버 대화 기록, Codmes 공통 맥락 엔진
 - 외부 AI 클라이언트를 위한 MCP 도구와 Codmes 네이티브 플러그인
 
 ## 처리 흐름
@@ -42,7 +36,6 @@ KNU PICK 웹이 기본 사용자 화면이며, FastAPI 서버가 공지 수집, 
 
 | 영역 | 기술 |
 |---|---|
-| Web | React 18, Vite 7 |
 | Mobile | Kotlin Multiplatform, Compose Multiplatform, Android 우선 |
 | API | FastAPI, Uvicorn, JWT, SSE |
 | AI / RAG | KNU MCP 도구 호출, LangChain, BGE reranker, LLM·Embedding provider 추상화 |
@@ -54,7 +47,6 @@ KNU PICK 웹이 기본 사용자 화면이며, FastAPI 서버가 공지 수집, 
 
 ```text
 client/                      학생용 클라이언트
-├── web/                     KNU PICK React/Vite 웹
 └── mobile/                  Kotlin·Compose Multiplatform 프로젝트
     ├── shared/              공통 화면·상태·API 통신
     └── androidApp/          Android 실행 앱
@@ -64,7 +56,7 @@ server/                      서버와 운영 도구
 docs/                        프로젝트 공통 문서
 ```
 
-웹·모바일과 외부 연동 클라이언트는 `server/api`의 공통 도메인과 저장소를 사용합니다.
+모바일과 외부 연동 클라이언트는 `server/api`의 공통 도메인과 저장소를 사용합니다.
 클라이언트별 화면 코드는 분리하지만 공지, 사용자, 포털, LMS 데이터 처리 로직은
 서버에서 중복 구현하지 않습니다.
 
@@ -76,7 +68,7 @@ Server Manager는 학생용 클라이언트가 아니라 운영자용 도구이�
 
 | 구성 요소 | 역할 |
 |---|---|
-| KNU PICK Web | 공지, AI 챗봇, 포털, LMS와 사용자 설정을 제공하는 기본 웹 제품 |
+| KNU PICK Android | 공지, AI 채팅, 학사 정보, LMS를 제공하는 학생 앱 |
 | FastAPI | 인증, 도메인 API, 검색·답변 요청과 동기화 작업 진입점 |
 | PostgreSQL + pgvector | 사용자·공지·학사 데이터와 검색 벡터 저장 |
 | Redis + ARQ | 포털/LMS 동기화와 공지 수집 작업 처리 |
@@ -96,7 +88,6 @@ Server Manager는 학생용 클라이언트가 아니라 운영자용 도구이�
 - `server/api/.env`가 작성되어 있음
 - PostgreSQL 16과 pgvector를 사용할 수 있음
 - Redis를 실행할 수 있음
-- Node.js 22.12+와 `client/web`의 npm 의존성이 설치되어 있음
 - API 채팅용 Node.js 22+ (Manager 설치본·API Docker 이미지에는 포함)
 
 최초 환경 구성과 환경 변수는
@@ -130,16 +121,7 @@ source ../../.venv/bin/activate
 arq workers.arq_worker.WorkerSettings
 ```
 
-마지막으로 KNU PICK 웹을 실행합니다.
-
-```sh
-cd client/web
-npm install
-npm run dev
-```
-
-브라우저에서 `http://localhost:5173`을 열면 됩니다. 웹의 `/api` 요청은 개발
-프록시를 통해 `http://127.0.0.1:8000`으로 전달됩니다.
+Android Studio에서 `client/mobile`을 열고 앱을 실행합니다. 서버 연결 방법은 [Android 실행 안내](client/mobile/README.md)를 참고합니다.
 
 ## 데이터와 자격 증명
 
