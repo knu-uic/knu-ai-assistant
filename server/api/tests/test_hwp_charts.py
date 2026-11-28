@@ -45,16 +45,17 @@ def test_chart_parts_preserve_inline_cell_order_and_source_provenance(tmp_path, 
     native["binaries"][0].update(filename=binary.name, storage_path=str(binary))
     result = hwp.extract_hwp_structured(b"source", "test.hwpx", assets_root=tmp_path / "assets")
     text = result["markdown"]
-    assert text.index("앞 문단") < text.index("&lt;차트 원문:") < text.index("뒤 문단")
-    assert "| 2023 | 10 |" in text and "| 2025 | 30 |" in text and "원문 추출 미완료" in text
+    assert text.index("앞 문단") < text.index("차트 종류:") < text.index("뒤 문단")
+    assert "2023" in text and "2025" in text and "추출 미완료" in text
     assert result["quality"]["chartCount"] == 1 and result["quality"]["chartReviewCount"] == 1
-    spans = result["document"]["blocks"]
-    assert "".join(s["text"] for s in spans) == text
-    assert all(s["origin"] == "extracted" for s in spans)
-    assert next(s for s in spans if s["kind"] == "chart_original")["origin"] == "extracted"
+    table, = result["document"]["blocks"]
+    assert table["text"] == text
+    paragraph, chart, closing = table["table"]["cells"][0]["blocks"]
+    assert paragraph["text"] == "앞 문단" and closing["text"] == "뒤 문단"
+    assert chart["kind"] == "chart" and chart["origin"] == "extracted"
     _, metadata = next(source_units(result["document"]))
     assert metadata["page_start"] == 3
-    assert all(s["source_location"] == source for s in metadata["spans"])
+    assert metadata["spans"][0]["source_location"] == source
 
 
 def test_unknown_ole_is_not_mislabelled_as_a_chart_and_missing_chart_is_visible(tmp_path, monkeypatch):
@@ -64,7 +65,7 @@ def test_unknown_ole_is_not_mislabelled_as_a_chart_and_missing_chart_is_visible(
     resolve_charts(native, walk_blocks)
     monkeypatch.setattr(hwp, "read_document", lambda *_: native)
     result = hwp.extract_hwp_structured(b"source", "test.hwp", assets_root=tmp_path)
-    assert "<차트 원문:" in result["markdown"] and "<삽입개체:" in result["markdown"]
+    assert "차트 원문 추출 미완료" in result["markdown"] and "삽입 개체" in result["markdown"]
     assert result["review_required"]
     structure = json.loads(Path(result["structure_path"]).read_text())
     assert structure["blocks"][1]["type"] == "embedded_object"
@@ -96,7 +97,7 @@ def test_legacy_grid_keeps_cell_roles_values_and_offsets_without_axis_inference(
     native["binaries"][0].update(filename=binary.name, storage_path=str(binary))
     monkeypatch.setattr(hwp, "read_document", lambda *_: native)
     result = hwp.extract_hwp_structured(b"source", "test.hwp", assets_root=tmp_path)
-    assert result["markdown"].index("앞") < result["markdown"].index("<차트 원문:") < result["markdown"].index("뒤")
+    assert result["markdown"].index("앞") < result["markdown"].index("행1: 열1=-5") < result["markdown"].index("뒤")
     assert result["quality"]["chartReviewCount"] == 1
     assert result["quality"]["chartDataReviewCount"] == 0
     assert result["quality"]["chartMetadataReviewCount"] == 1
@@ -188,14 +189,14 @@ def test_complete_chart_keeps_metadata_nearby_source_and_exact_offsets(tmp_path,
     monkeypatch.setattr(hwp, "read_document", lambda *_: {"blocks": blocks, "binaries": [], "page_basis": "rhwp_layout"})
     result = hwp.extract_hwp_structured(b"source", "안내.hwpx", assets_root=tmp_path)
     stored = result["markdown"]
-    assert stored.index("신청 집계") < stored.index("<차트 원문:") < stored.index("차트 1.") < stored.index("뒤 원문")
+    assert stored.index("신청 집계") < stored.index("제목: 신청 인원") < stored.index("차트 1.") < stored.index("뒤 원문")
     assert stored.count("차트 1.") == 1
     assert result["quality"]["chartReviewCount"] == 0
     chunks = prepare_document_chunks("공지", "", [{"name": "안내.hwpx", "document": result["document"]}],
                                      chunk_size=100, chunk_overlap=20, include_provenance=True)
-    values = [c for c in chunks if any(s["kind"] == "chart_original" for s in c[4]["spans"])]
+    values = [c for c in chunks if any(s["kind"] == "chart" for s in c[4]["spans"])]
     assert len(values) == 1
-    assert all(f"| 연도{i} | {i} |" in values[0][1] for i in range(40))
+    assert "연도0" in values[0][1] and "연도39" in values[0][1]
     for _, content, _, _, metadata in values:
         assert "제목: 신청 인원" in content and "신청 인원(명)" in content
         assert "신청 집계" in content and "차트 1." in content

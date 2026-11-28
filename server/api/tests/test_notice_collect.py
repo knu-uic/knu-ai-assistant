@@ -1,5 +1,6 @@
 """Exact collection must never fall back to a board-wide crawl."""
 import asyncio
+import json
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -19,10 +20,26 @@ def queue(monkeypatch):
         async def fetchall(self): return state.get('rows', [])
     @asynccontextmanager
     async def connection(): yield Conn()
+    pending_batches = []
     class Redis:
         async def exists(self,key): return state['active']
         async def set(self,*args,**kwargs):return state['reserved']
         async def delete(self,*args):calls.append(('delete',args))
+        async def eval(self, script, key_count, *keys_and_args):
+            from workers import notice_download_queue
+            if script == notice_download_queue._ADD:
+                assert key_count == 2
+                batch = json.loads(keys_and_args[-1])
+                pending = {row['url'] for group in pending_batches for row in group['rows']}
+                duplicate = [row['url'] for row in batch['rows'] if row['url'] in pending]
+                batch['rows'] = [row for row in batch['rows'] if row['url'] not in pending]
+                if batch['rows']:
+                    pending_batches.append(batch)
+                return json.dumps({'count':len(batch['rows']),'duplicate':duplicate})
+            assert script == notice_download_queue._RELEASE_PENDING
+            return await self.delete(keys_and_args[0])
+        async def lindex(self, _key, index):
+            return json.dumps(pending_batches[index]) if index < len(pending_batches) else None
         async def enqueue_job(self,*args,**kwargs):
             calls.append(('enqueue',args,kwargs))
             return SimpleNamespace(job_id=kwargs['_job_id']) if state['job'] else None
@@ -45,14 +62,14 @@ def test_registered_notice_queues_only_its_url_and_persists_pending(queue):
     assert args[0]=='poll_notices'
     assert args[1]['notice_urls']==['https://school.test/a']
     assert args[1]['source_codes']==['cse_notice']
-    assert snapshots[0]['job_id']==result['job_id']
-    assert list(snapshots[0]['notices'])==['https://school.test/a']
+    assert args[3]['id']==result['job_id']
+    assert [row['url'] for row in args[3]['rows']]==['https://school.test/a']
+    assert not snapshots
 
-@pytest.mark.parametrize('change,code',[({'row':None},404),({'active':True},409),({'reserved':False},409)])
-def test_invalid_or_busy_request_never_enqueues(queue,change,code):
-    state,calls,_=queue;state.update(change)
+def test_unregistered_request_never_enqueues(queue):
+    state,calls,_=queue;state['row']=None
     with pytest.raises(HTTPException) as error:run()
-    assert error.value.status_code==code
+    assert error.value.status_code==404
     assert not any(c[0]=='enqueue' for c in calls)
 
 def test_existing_stored_notice_does_not_download_again(queue):
@@ -60,11 +77,14 @@ def test_existing_stored_notice_does_not_download_again(queue):
     assert run()['already_stored']
     assert not any(c[0]=='enqueue' for c in calls)
 
-def test_enqueue_failure_restores_previous_snapshot_and_releases_pending(queue):
+def test_enqueue_failure_keeps_the_fifo_request_and_releases_reservation(queue):
     state,calls,snapshots=queue;state['job']=False
-    with pytest.raises(HTTPException):run()
-    assert snapshots[-1]=={'status':'complete'}
+    result=run()
+    assert result['accepted_count']==1
+    assert not snapshots
     assert any(c[0]=='delete' for c in calls)
+    duplicate=run()
+    assert duplicate['accepted_count']==0 and duplicate['already_queued_urls']==['https://school.test/a']
 
 
 @pytest.mark.parametrize("source_code", ["cse_curriculum", "scholarship_info"])
@@ -151,8 +171,8 @@ def test_mixed_boards_form_one_job_and_preserve_selection_order(queue, monkeypat
     assert len(jobs)==1 and result['accepted_count']==2
     assert jobs[0][1][1]['notice_urls']==['https://school.test/a','https://school.test/b']
     assert jobs[0][1][1]['source_codes']==['cse_notice','main_notice']
-    assert [row['title'] for row in snapshots[0]['notices'].values()]==['A','B']
-    assert [row['queue_order'] for row in snapshots[0]['notices'].values()]==[1,2]
+    assert [row['title'] for row in jobs[0][1][3]['rows']]==['A','B']
+    assert not snapshots
 
 
 @pytest.mark.parametrize('stored_flags', [(True,False),(True,True)])
@@ -184,9 +204,10 @@ def test_busy_batches_do_not_create_duplicate_jobs(queue, monkeypatch, change):
     batch_sources(monkeypatch)
     state,calls,_=queue;state.update(change)
     state['rows']=[('https://school.test/a','cse_notice','A','컴공',False)]
-    with pytest.raises(HTTPException) as error:
-        batch([{'url':'https://school.test/a','source_code':'cse_notice'}])
-    assert error.value.status_code==409 and not any(call[0]=='enqueue' for call in calls)
+    result=batch([{'url':'https://school.test/a','source_code':'cse_notice'}])
+    assert result['accepted_count']==1
+    duplicate=batch([{'url':'https://school.test/a','source_code':'cse_notice'}])
+    assert duplicate['accepted_count']==0 and not any(call[0]=='enqueue' for call in calls)
 
 
 def test_batch_rejects_conflicting_sources_for_the_same_url():

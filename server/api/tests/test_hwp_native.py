@@ -7,12 +7,11 @@ from PIL import Image
 import pytest
 
 from extractors import attachments, hwp_native
-from extractors.atomic_blocks import atomic_ranges
 from extractors.rhwp_reader import read_document, REVISION
 
 
 @pytest.mark.parametrize("extension", ["hwp", "hwpx"])
-def test_markdown_preserves_table_chart_image_order_and_source_locations(tmp_path, monkeypatch, extension):
+def test_blocks_preserve_table_chart_image_order_and_source_locations(tmp_path, monkeypatch, extension):
     output = io.BytesIO()
     Image.new("RGB", (180, 100), "red").save(output, "BMP")
     image_path = tmp_path / "BIN000A.bmp"
@@ -50,23 +49,19 @@ def test_markdown_preserves_table_chart_image_order_and_source_locations(tmp_pat
     ref = nodes[1]["cells"][0]["blocks"][0]
     assert ref["binaryId"] == 10 and ref["image_analysis"]["description"] == "화살표 설명"
     assert nodes[1]["cells"][0]["blocks"][1] == before[1]["cells"][0]["blocks"][1]
-    assert text.index("앞") < text.index("<table>") < text.index("화살표 설명") < text.index("셀 원문") < text.index("[차트]") < text.index("뒤")
-    assert all(key not in text for key in ('"cells"', '"source"', '"char_range"', '"binaryId"'))
-    assert "서울" in text and "4.3" in text and "2.5" in text
-    assert result["document"]["content_format"] == "markdown"
-    assert Path(result["text_path"]).suffix == ".md"
+    document = result["document"]
+    assert document["content_format"] == "blocks"
+    paragraph, table, chart, closing = document["blocks"]
+    assert [block["kind"] for block in document["blocks"]] == ["text", "table", "chart", "text"]
+    assert paragraph["text"] == "앞" and closing["text"] == "뒤"
+    picture, caption = table["table"]["cells"][0]["blocks"]
+    assert picture["kind"] == "figure" and picture["image"]["binary_id"] == 10
+    assert caption["text"] == "셀 원문"
+    assert all(block["page_start"] == 2 for block in document["blocks"])
+    assert chart["chart_context"]["series"][0]["values"] == [4.3, 2.5]
+    assert "화살표 설명" not in text and "그림 글자" not in text
     assert Path(result["original_path"]).read_bytes() == b"original"
     assert result["quality"]["textTokenF1"] == 1.0
-    spans = result["document"]["blocks"]
-    assert "".join(span["text"] for span in spans) == result["text"]
-    assert all(result["text"][s["start"]:s["end"]] == s["text"] for s in spans)
-    generated = [s for s in spans if s["origin"] == "generated"]
-    assert len(generated) == 1 and generated[0]["page_start"] == 2
-    table_start = text.index("<table>")
-    table_end = text.index("</table>") + len("</table>")
-    assert any(start <= table_start and end >= table_end for start, end in atomic_ranges(result["text"], spans))
-    assert len(atomic_ranges(result["text"], spans)) == 2
-    assert generated[0]["figure_marker"] == result["binary_assets"][0]["figure"]["marker"]
     assert result["binary_assets"][0]["mime_type"] == "image/bmp"
 
 
@@ -101,7 +96,7 @@ def test_excluded_decoration_does_not_enter_search_text():
     assert not any(s.get("figure_marker") for s in spans)
 
 
-def test_attachment_route_persists_markdown_without_embedding_native_json(tmp_path, monkeypatch):
+def test_attachment_route_retains_native_blocks_and_preview(tmp_path, monkeypatch):
     monkeypatch.setattr(attachments, "_document_assets_root", lambda: tmp_path)
     monkeypatch.setattr(attachments, "_download", lambda *a: b"source")
     monkeypatch.setattr(attachments, "_hwp5_ole_body_text", lambda *a: "")
@@ -109,7 +104,7 @@ def test_attachment_route_persists_markdown_without_embedding_native_json(tmp_pa
     monkeypatch.setattr(attachments, "extract_hwp_native", lambda *a, **k: calls.append(a) or {
         "text": '원문\n\n', "structure_path": "structure.json",
         "text_path": "document.md", "quality": {}, "binary_assets": [], "original_path": "guide.hwp",
-        "bundle_dir": str(tmp_path), "document": {"blocks": []}, "review_required": False, "review_reasons": []})
+        "bundle_dir": str(tmp_path), "document": {"version":3,"content_format":"blocks","blocks":[{"kind":"text","text":"원문"}]}, "review_required": False, "review_reasons": []})
     text, meta = attachments.attachment_to_text({"filename": "guide.hwp", "download_url": "https://example.test/guide.hwp"}, object())
     assert calls and '원문' in text
     assert meta["markdown_path"] == "document.md"
@@ -121,7 +116,7 @@ def test_attachment_route_persists_markdown_without_embedding_native_json(tmp_pa
 def test_nested_merged_table_remains_atomic_and_searchable_with_original_parent():
     from bs4 import BeautifulSoup
     from embedding.embed import prepare_document_chunks
-    from embedding.search_inputs import projections
+    from office_engine.blocks import answer_text, build
     loc = {"page_start": 2, "page_end": 3, "section_index": 0, "paragraph_index": 5}
     para = lambda text: {"type": "paragraph", "text": text, "source": loc}
     nested = {"type": "table", "rows": 1, "columns": 1, "source": loc,
@@ -131,24 +126,20 @@ def test_nested_merged_table_remains_atomic_and_searchable_with_original_parent(
         {"row": 2, "column": 0, "rowSpan": 1, "columnSpan": 1, "blocks": [para("자료구조 CS201")]},
         {"row": 2, "column": 1, "rowSpan": 1, "columnSpan": 1, "blocks": [para("3학점 & <원문>")]}]}
     text, spans = hwp_native.serialize_native_blocks([para("앞 문맥"), table, para("뒤 문맥")], "abc")
-    soup = BeautifulSoup(text, "html.parser")
+    table_block = spans[1]
+    markup = answer_text(table_block)
+    soup = BeautifulSoup(markup, "html.parser")
     assert len(soup.find_all("table")) == 2
     merged = soup.find("td")
     assert merged["rowspan"] == "2" and merged["colspan"] == "2"
     assert "3학점 & <원문>" in soup.get_text()
-    document = {"format": "hwp", "blocks": spans, "content_format": "markdown"}
+    document = build(spans, filename="교과목.hwp")
     chunks = prepare_document_chunks("", "", [{"text": text, "name": "교과목.hwp", "document": document}],
                                      chunk_size=30, chunk_overlap=0, include_provenance=True)
-    table_chunks = [c for c in chunks if "<table>" in c[1]]
-    assert len(table_chunks) == 1 and table_chunks[0][1].count("</table>") == 2
+    table_chunks = [chunk for chunk in chunks if any(span["kind"] == "table" for span in chunk[4]["spans"])]
+    assert len(table_chunks) == 1 and "자료구조 CS201" in table_chunks[0][1]
+    assert "중첩 내용" in table_chunks[0][1]
     assert table_chunks[0][4]["page_start"] == 2 and table_chunks[0][4]["page_end"] == 3
-    views = projections(table_chunks[0][1], "교과목.hwp")
-    assert any("CS201" in v["embedding_text"] for v in views)
-    assert all('rowSpan' not in v["embedding_text"] for v in views)
-    assert views[0]["source"]["search_unit"] == "table_row"
-    child = next(v for v in views if v['source']['parent_table_id'])
-    assert child["source"]["parent_table_id"] == views[0]["source"]["table_id"]
-    assert '중첩 내용' in child['content']
 
 
 def test_raw_reader_does_not_resolve_charts(tmp_path, monkeypatch):

@@ -59,7 +59,9 @@ def test_vectors_are_preserved_without_model_calls_or_false_review_flags(tmp_pat
                                        image_analyzer=lambda *args: calls.append(args) or {})
     assert not calls
     assert Path(result["binary_assets"][0]["storage_path"]).read_bytes() == content
-    assert result["markdown"].index("앞") < result["markdown"].index("[그림 1]") < result["markdown"].index("뒤")
+    before, figure, after = result["document"]["blocks"]
+    assert (before["text"], figure["kind"], after["text"]) == ("앞", "figure", "뒤")
+    assert figure["image"]["binary_id"] == 1
     assert result["quality"]["vectorSkippedReferenceCount"] == int(skipped)
     assert result["quality"]["imageReviewCount"] == int(not skipped)
     if skipped:
@@ -98,14 +100,19 @@ def test_one_backend_keeps_nested_table_picture_original_and_description_order(t
     result = hwp.extract_hwp_structured(b"original", name, assets_root=tmp_path / "assets",
                                        image_analyzer=analyze, secondary_text="앞 문단 셀 앞 셀 뒤 뒤 문단")
     text = result["markdown"]
-    assert text.index("앞 문단") < text.index("셀 앞") < text.index("[그림 1]")
-    assert text.index("[그림 1]") < text.index("[그림 설명]") < text.index("[그림 내 텍스트]") < text.index("셀 뒤") < text.index("뒤 문단")
+    before, table, after = result["document"]["blocks"]
+    assert before["text"] == "앞 문단" and after["text"] == "뒤 문단"
+    children = table["table"]["cells"][0]["blocks"]
+    assert [block["kind"] for block in children] == ["text", "figure", "text"]
+    assert [children[0]["text"], children[-1]["text"]] == ["셀 앞", "셀 뒤"]
+    assert children[1]["image"]["binary_id"] == 10
+    assert "화살표는 다음 단계를 가리킴" not in text
     assert model_calls[0][0] == pixels and "셀 앞" in model_calls[0][1] and "셀 뒤" in model_calls[0][1]
     assert backend_calls == [(b"original", name)]
     assert Path(result["original_path"]).read_bytes() == b"original"
     document = source_document_locations(b"original", name, result["document"])
     assert document["page_basis"] == "rhwp_layout" and document["pagination_status"] == "computed_unverified"
-    assert "".join(b["text"] for b in document["blocks"]) == text
+    assert document["text"] == text
     assert next(source_units(document))[1]["spans"][0]["source_location"]["section_index"] == 2
     chunks = prepare_document_chunks("공지", "본문", [{"name": name, "text": text, "document": document}],
                                      chunk_size=80, chunk_overlap=10, include_provenance=True)
@@ -137,7 +144,9 @@ def test_duplicate_binary_keeps_each_placement_and_unmatched_picture_requires_re
     assert len(calls) == 1
     assert [a["figure"]["number"] for a in result["binary_assets"]] == [1, 2]
     assert result["quality"]["imageReferenceCount"] == 3 and result["quality"]["imageReviewCount"] == 1
-    assert result["review_required"] and "[그림 3]" in result["markdown"]
+    assert result["review_required"]
+    figures = [block for block in result["document"]["blocks"] if block["kind"] == "figure"]
+    assert [block["image"]["binary_id"] for block in figures] == [1, 1, 99]
     assert result["quality"]["textTokenF1"] is None
     assert result["quality"]["validationStatus"] == "structure_only"
 
@@ -157,11 +166,11 @@ def test_partial_region_result_keeps_safe_ocr_and_separates_generated_descriptio
     result = hwp.extract_hwp_structured(b"source", "test.hwp", assets_root=tmp_path,
                                        image_analyzer=lambda *_: analysis)
     text = result["markdown"]
-    assert text.index("앞") < text.index("신청 10월 20일") < text.index("검증된 부분 설명") < text.index("뒤")
+    assert text == "앞\n\n뒤"
     assert result["review_required"]
-    parts = result["document"]["blocks"]
-    assert next(p for p in parts if "신청 10월 20일" in p["text"])["origin"] == "extracted"
-    assert next(p for p in parts if "검증된 부분 설명" in p["text"])["origin"] == "generated"
+    recorded = result["binary_assets"][0]["analysis"]
+    assert {key: recorded[key] for key in analysis} == analysis
+    assert [part["kind"] for part in result["document"]["blocks"]] == ["text", "figure", "text"]
 
 
 def test_page_map_collects_spanning_tables_without_treating_printed_numbers_as_file_pages():
