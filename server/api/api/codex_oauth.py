@@ -20,12 +20,9 @@ import httpx
 CODEX_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
 CODEX_ISSUER = "https://auth.openai.com"
 CODEX_TOKEN_URL = f"{CODEX_ISSUER}/oauth/token"
-CODEX_MODELS_URL = "https://chatgpt.com/backend-api/codex/models?client_version=1.0.0"
+CODEX_CLIENT_VERSION="1.0.0"
+CODEX_MODELS_URL = f"https://chatgpt.com/backend-api/codex/models?client_version={CODEX_CLIENT_VERSION}"
 CODEX_RESPONSES_URL = "https://chatgpt.com/backend-api/codex/responses"
-CODEX_FALLBACK_MODELS = (
-    "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna",
-    "gpt-5.5", "gpt-5.4", "gpt-5.4-mini",
-)
 
 _DEFAULT_PATH = Path(__file__).resolve().parents[1] / "data" / "codex-auth.json"
 _LOCK = RLock()
@@ -267,35 +264,47 @@ def refresh_account(account_id: str, client: httpx.Client | None = None) -> dict
     return account
 
 
+def parse_codex_catalog(payload: dict) -> list[dict]:
+    if not isinstance(payload.get('models'),list):
+        raise ValueError('Invalid Codex model catalog')
+    entries=[]
+    for item in payload['models']:
+        if not isinstance(item,dict) or not isinstance(item.get('slug'),str) or not item['slug'].strip():continue
+        if str(item.get('visibility') or '').lower() in {'hide','hidden'}:continue
+        entry={'slug':item['slug'].strip(),'priority':item.get('priority') if type(item.get('priority')) is int else 10000}
+        for key in ('context_window','max_context_window','effective_context_window_percent','auto_compact_token_limit'):
+            value=item.get(key);entry[key]=value if type(value) is int and value>0 else None
+        if isinstance(levels := item.get('supported_reasoning_levels'), list):
+            entry['reasoning'] = {
+                'values': [level['effort'] for level in levels
+                           if isinstance(level, dict) and isinstance(level.get('effort'), str)],
+                'default': item.get('default_reasoning_level'),
+            }
+        entries.append(entry)
+    entries.sort(key=lambda e:(e['priority'],e['slug']))
+    return list({e['slug']:e for e in entries}.values())
+
+
 def discover_models(client: httpx.Client | None = None) -> dict:
-    account = active_account()
-    owns_client = client is None
-    client = client or httpx.Client(timeout=12)
-    models: list[str] = []
-    source = "fallback"
+    account=active_account()
+    owns_client=client is None
+    client=client or httpx.Client(timeout=12)
     try:
-        response = client.get(CODEX_MODELS_URL, headers=_codex_headers(account))
+        response=client.get(CODEX_MODELS_URL,headers=_codex_headers(account))
         response.raise_for_status()
-        entries = response.json().get("models", [])
-        visible = [item for item in entries if str(item.get("visibility") or "").lower() not in {"hide", "hidden"}]
-        visible.sort(key=lambda item: (int(item.get("priority") or 10000), str(item.get("slug") or "")))
-        models = list(dict.fromkeys(str(item.get("slug") or "").strip() for item in visible if item.get("slug")))
-        if models:
-            source = "live"
-    except httpx.HTTPError:
-        models = [str(item) for item in account.get("model_cache") or []]
-        if models:
-            source = "cache"
+        entries=parse_codex_catalog(response.json())
+    except (httpx.HTTPError,ValueError):
+        return {'source':'live','status':'unavailable','models':[],'entries':[],
+                'message':'Codex 모델 목록을 확인하지 못했습니다. 과거 목록으로 대체하지 않습니다.'}
     finally:
-        if owns_client:
-            client.close()
-    if not models:
-        models = list(CODEX_FALLBACK_MODELS)
-    account["model_cache"] = models
-    store = _read_store()
-    store["accounts"] = [account if item.get("id") == account.get("id") else item for item in store["accounts"]]
+        if owns_client:client.close()
+    models=[e['slug'] for e in entries]
+    account['model_cache']=models
+    account['model_metadata_cache']=entries
+    store=_read_store()
+    store['accounts']=[account if item.get('id')==account.get('id') else item for item in store['accounts']]
     _write_store(store)
-    return {"source": source, "models": models}
+    return {'source':'live','status':'ok' if models else 'no_visible_models','models':models,'entries':entries}
 
 
 def codex_response(
@@ -305,6 +314,9 @@ def codex_response(
     image_data_url: str | None = None,
     instructions: str | None = None,
     client: httpx.Client | None = None,
+    output_schema: dict | None = None,
+    reasoning_effort: str | None = None,
+    prefer_reasoning_off: bool = False,
 ) -> str:
     account = active_account()
     content: list[dict] = [{"type": "input_text", "text": prompt}]
@@ -317,6 +329,22 @@ def codex_response(
         "store": False,
         "stream": True,
     }
+    from api.generation_options import generation_options, reasoning_off_choice
+    metadata = None
+    if prefer_reasoning_off and reasoning_effort is None:
+        metadata = next((entry.get('reasoning') for entry in account.get('model_metadata_cache', [])
+                         if isinstance(entry, dict) and entry.get('slug') == model), None)
+        if not isinstance(metadata, dict) or not isinstance(metadata.get('values'), list):
+            metadata = None
+        if metadata:
+            values = metadata['values']
+            default = metadata.get('default')
+            reasoning_effort = reasoning_off_choice(values) or (default if default in values else None)
+    options = generation_options('openai-codex', model, responses=True, reasoning_effort=reasoning_effort,
+        schema={'name':'knu_extraction','schema':output_schema} if output_schema is not None else None)
+    if metadata and reasoning_effort is None:
+        options.pop('reasoning', None)
+    body.update(options)
     owns_client = client is None
     client = client or httpx.Client(timeout=180)
     try:
@@ -356,7 +384,8 @@ def _codex_headers(account: dict) -> dict:
     headers = {
         "authorization": f"Bearer {account['access_token']}",
         "content-type": "application/json",
-        "user-agent": "codex_cli_rs/0.0.0 (KNU Server Manager)",
+        "user-agent": f"codex_cli_rs/{CODEX_CLIENT_VERSION} (KNU Server Manager)",
+        "version": CODEX_CLIENT_VERSION,
         "originator": "codex_cli_rs",
     }
     account_id = str(account.get("account_id") or "")

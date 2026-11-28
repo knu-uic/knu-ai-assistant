@@ -1,0 +1,14 @@
+/* Compact, independent multi-select cards keep discovery controls above the list. */
+.server-console .notice-card-filters{display:grid;gap:6px;flex-shrink:0;margin:0 0 10px}
+.server-console .notice-card-row{display:flex;align-items:center;gap:12px;padding:7px 10px;background:#f6f9f7;border:1px solid #e2eae5;border-radius:10px}
+.server-console .notice-card-label{flex:0 0 58px;font-size:11px;font-weight:650;color:#627568}
+.server-console .notice-card-choices{display:flex;gap:6px;align-items:center;flex-wrap:wrap;min-width:0}
+.server-console .notice-card-choice{display:inline-flex;align-items:center;gap:6px;min-height:31px;padding:6px 11px;border:1px solid #dce6df;border-radius:7px;background:#fff;color:#53665a;font-size:12px;font-weight:550;line-height:1.3;cursor:pointer;transition:background .15s,border-color .15s,color .15s,box-shadow .15s}
+.server-console .notice-card-choice:hover{background:#edf4ef;border-color:#a8c2b0}
+.server-console .notice-card-choice[aria-pressed=true]{background:#e6f2e9;border-color:#73a587;color:#245d3d;box-shadow:inset 0 0 0 1px #73a5871a}
+.server-console .notice-card-choice:focus-visible{outline:2px solid #39865a;outline-offset:2px}
+.notice-card-dot{width:6px;height:6px;flex:0 0 6px;border:1px solid #c1cec5;border-radius:50%;background:transparent}
+.notice-card-choice[aria-pressed=true] .notice-card-dot{background:#39865a;border-color:#39865a}
+.notice-card-divider{width:1px;height:19px;background:#dbe5de;margin:0 2px}
+@media(prefers-reduced-motion:reduce){.server-console .notice-card-choice{transition:none}}
+@media(max-width:1000px){.server-console .notice-card-row{gap:8px}.server-console .notice-card-choice{font-size:11px;padding:6px 9px}.server-console .notice-card-label{flex-basis:52px}}

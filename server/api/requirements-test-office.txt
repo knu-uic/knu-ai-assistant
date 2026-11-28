@@ -1,0 +1,3 @@
+# Test fixture creation only; production Office extraction uses LibreOffice UNO.
+openpyxl==3.1.5
+python-pptx==1.0.2

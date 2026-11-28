@@ -23,6 +23,10 @@ tempCodeRunnerFile.py
 .streamlit/secrets.toml
 
 # Project local/generated files
+/tmp/
+/output/
+server/api/office_engine/build/
+server/api/third_party/hwp2hwpx/build/
 .secrets/
 AGENTS.md
 data/
@@ -48,6 +52,7 @@ docs/superpowers/
 
 # KNU Server Manager generated output / local secrets
 server/manager/node_modules/
+server/manager/.dev/
 server/manager/dist/
 server/manager/runtime/
 !server/manager/runtime/
@@ -56,6 +61,8 @@ server/manager/runtime/*
 server/manager/native-runtime/
 server/manager/src-tauri/target/
 server/manager/src-tauri/gen/schemas/
+server/api/third_party/rhwp/build/
+server/api/third_party/rhwp/target/
 server/api/data/server-manager.json
 server/api/data/codex-auth.json
 
@@ -64,6 +71,7 @@ client/mobile/.gradle/
 client/mobile/.kotlin/
 client/mobile/**/build/
 client/mobile/local.properties
+client/mobile/androidApp/**/google-services.json
 client/mobile/iosApp/Pods/
 client/mobile/iosApp/*.xcworkspace/
 # Kotlin's source package is named data; it is not a generated data directory.

@@ -1,4 +1,5 @@
-from crawlers.methods.static_page import StaticPageConfig, StaticPageCrawler
+from crawlers.methods.static_page import StaticPageConfig, StaticPageCrawler, static_page_document
+from office_engine.blocks import render
 
 
 class _Response:
@@ -71,3 +72,8 @@ def test_static_page_preserves_table_rows_and_spans(monkeypatch):
     assert table["rows"][1]["장학금종류 (1)"] == "성적우수"
     assert table["source_cells"][0]["column_span"] == 2
     assert table["source_cells"][3]["row_span"] == 2
+    html = render(item["extra"]["document"])
+    assert html.index("학부 교내장학금") < html.index("<table")
+    assert '<th colspan="2">장학금종류</th>' in html
+    assert '<td rowspan="2">성적우수</td>' in html
+    assert render(static_page_document(item["body_content"], [table])) == html

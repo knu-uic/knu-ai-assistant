@@ -1,0 +1,24 @@
+<!doctype html><html lang="ko"><meta charset="utf-8"><body><main style="max-width:900px;margin:24px"><output id="count"></output><div id="notice-list"></div><dialog id="detail" class="notice-dialog" style="padding:24px"><article id="body" class="detail"></article></dialog></main><script type="module">
+import {documentMarkdown} from '/src/markdown.ts';
+import '/src/styles.css';import '/src/crawl.css';
+import {loadAcademicPage,academicGroupMarkup,bindAcademicDetails,bindAcademicDeletes,loadCurriculumDetail,curriculumDetailMarkup,bindCurriculumYear} from '/src/academic-list.ts';
+import {storedNoticeActions,noticeDeleteButton,bindNoticeDeletes,bindNoticeDownloads,noticeAction} from '/src/notice-action.ts';
+const root=document.querySelector('#notice-list');let result;
+const api=async path=>(await fetch(path)).json();
+const h=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const stored=n=>`<article class="notice-feed-item stored"><div class="notice-feed-title"><button data-notice="${n.id}" class="text-link"><strong>${h(n.title)}</strong></button>${storedNoticeActions(n.id,n.title)}</div></article>`;
+const registry=n=>`<article class="notice-feed-item"><div class="notice-feed-title"><strong>${h(n.title)}</strong><span data-collect-url="${h(n.url)}" data-collect-source="${h(n.source_code)}" data-collect-scope="source">${noticeAction('download')}</span></div></article>`;
+const show=(id,detail)=>{const item=detail.documents.find(n=>n.id===id),body=document.querySelector('#body');window.openedDocument=id;
+ body.innerHTML=`<h2>${h(detail.title)}</h2>${curriculumDetailMarkup(detail,id)}<div class="stored-body">${documentMarkdown(item.body_content||'')}</div><button id="edit">수정</button>${noticeDeleteButton(id,item.title)}`;
+ bindCurriculumYear(body,id=>show(id,detail));body.querySelector('#edit').onclick=()=>window.editedDocument=id;
+ bindNoticeDeletes(body,{confirm:async()=>true,remove:async id=>{window.deletedDocument=id},changed:async()=>{},error:console.error});
+ if(!document.querySelector('#detail').open)document.querySelector('#detail').show();};
+const render=()=>{document.querySelector('#count').textContent=`자료 ${result.total}개 · 저장 문서 ${result.stored_total}개`;
+ root.innerHTML=result.groups.map(g=>academicGroupMarkup(g,stored,registry)).join('');
+ bindAcademicDeletes(root,{confirm:async()=>window.confirmDelete!==false,remove:async code=>{window.deletedSource=code},changed:async()=>{},error:console.error});
+ bindAcademicDetails(root,async(code,title)=>{const detail=await loadCurriculumDetail(api,code,title);window.curriculum=detail;show(detail.documents[0].id,detail);});
+ root.querySelectorAll('[data-notice]').forEach(b=>b.onclick=()=>window.openedDocument=Number(b.dataset.notice));
+ bindNoticeDownloads(root,{pending:new Set(),changed:()=>{},collect:async(url,source,scope)=>window.collected={url,source,scope},error:console.error});};
+window.loadList=async(query='',page=1,size=10)=>{result=await loadAcademicPage(api,new URLSearchParams(query),page,size);window.feed=result;render();};
+window.ready=true;
+</script></body></html>

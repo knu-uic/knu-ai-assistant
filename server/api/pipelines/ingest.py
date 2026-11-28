@@ -7,6 +7,7 @@ from typing import Callable
 
 from crawlers import CRAWLERS
 from crawlers.methods.board_notice import CrawlPageScope
+from crawlers.registry import manual_collection_scope
 from pipelines.refine import refine
 from db import (
     init_db,
@@ -62,8 +63,8 @@ class CrawlOptions:
     start_page: int = 1
     end_page: int | None = None
     recent_days: int = 7
-    refresh_outdated_extraction: bool = False
     source_codes: tuple[str, ...] = ()
+    notice_urls: tuple[str, ...] = ()  # Internal durable-job resume, independent of list-page movement.
 
     @classmethod
     def from_value(cls, value: dict | None) -> "CrawlOptions":
@@ -78,9 +79,34 @@ class CrawlOptions:
                 else None
             ),
             recent_days=max(0, int(value.get("recent_days") or 7)),
-            refresh_outdated_extraction=bool(value.get("refresh_outdated_extraction", False)),
             source_codes=tuple(str(code) for code in value.get("source_codes") or ()),
+            notice_urls=tuple(str(url) for url in value.get("notice_urls") or ()),
         )
+
+
+def _resume_detail_urls(crawler, urls, checkpoints, persist, *, on_progress=None, pinned_urls=(), registered=None):
+    """Resume known URLs even if a long analysis moved them off the list page."""
+    from db.document_jobs import DocumentPending, resume_notice
+    for url in urls:
+        if url not in checkpoints and url not in (registered or {}):
+            continue  # Never send an arbitrary URL to a different source crawler.
+        try:
+            resume_notice(url)
+            mark_crawl_url_stage(url, "collecting", "본문·첨부파일 수집 중")
+            if on_progress:
+                on_progress({"event": "notice_status", "source_code": crawler.SOURCE_CODE,
+                    "url": url, "title": (registered or {}).get(url, {}).get("title"),
+                    "status": "processing", "stage": "본문·첨부파일 수집 중"})
+            item = crawler.crawl_detail(url, is_pinned=url in pinned_urls,
+                detail_checkpoint=checkpoints.get(url), on_attachment_checkpoint=save_crawl_attachment_checkpoint,
+                on_progress=on_progress)
+        except DocumentPending:
+            continue
+        except Exception as error:
+            mark_crawl_url_failed(url, f"{type(error).__name__}: {error}")
+            continue
+        persist(item)
+        yield item
 
 
 def run_ingest(
@@ -99,16 +125,19 @@ def run_ingest(
         if not options.source_codes or crawler.SOURCE_CODE in options.source_codes
     ]
     total = {"crawled": 0, "inserted": 0, "skipped": 0, "dropped": 0, "review": 0}
+    has_embedding_changes = False
     pinned_urls: set[str] = set()
-    for crawler in selected_crawlers:
-        collect_pinned_urls = getattr(crawler, "collect_pinned_urls", None)
-        if collect_pinned_urls:
-            try:
-                pinned_urls.update(collect_pinned_urls())
-            except Exception as e:
-                print(f"  ⚠️ 고정 공지 수집 실패 [{crawler.SOURCE_CODE}] — {type(e).__name__}: {e}")
-    sync_pinned_urls(pinned_urls)
-    archive_documents(retention_months=24, protected_urls=pinned_urls)
+    notice_crawlers = [crawler for crawler in selected_crawlers if crawler.KIND == "notice"] if not options.notice_urls else []
+    if notice_crawlers:
+        for crawler in notice_crawlers:
+            collect_pinned_urls = getattr(crawler, "collect_pinned_urls", None)
+            if collect_pinned_urls:
+                try:
+                    pinned_urls.update(collect_pinned_urls())
+                except Exception as e:
+                    print(f"  ⚠️ 고정 공지 수집 실패 [{crawler.SOURCE_CODE}] — {type(e).__name__}: {e}")
+        sync_pinned_urls(pinned_urls)
+        archive_documents(protected_urls=pinned_urls)
 
     for mod in selected_crawlers:
         if on_progress:
@@ -137,11 +166,29 @@ def run_ingest(
         review_count = 0
 
         uses_url_registry = hasattr(mod, "detect_total_pages")
+        if options.notice_urls and not uses_url_registry:
+            raise ValueError("개별 수집은 상세 URL을 지원하는 게시판에서만 가능합니다.")
         crawl_kwargs = {}
         resumed_items: list[dict] = []
         if uses_url_registry:
-            resumed_items = load_crawl_checkpoints(source_id)
-            detail_checkpoints = load_crawl_detail_checkpoints(source_id)
+            resumed_items = load_crawl_checkpoints(source_id, options.notice_urls) if options.notice_urls else load_crawl_checkpoints(source_id)
+            detail_checkpoints = load_crawl_detail_checkpoints(source_id, options.notice_urls) if options.notice_urls else load_crawl_detail_checkpoints(source_id)
+            registered = None
+            if options.notice_urls:
+                from db.documents import registered_detail_urls
+                registered = registered_detail_urls(source_id, options.notice_urls)
+                completed = [url for url, value in registered.items() if value.get('stored')]
+                for url in completed:
+                    skipped_count += 1
+                    if on_progress:
+                        on_progress({'event': 'notice_status', 'source_code': mod.SOURCE_CODE,
+                            'url': url, 'title': registered[url].get('title'), 'status': 'skipped', 'stage': '이미 저장됨'})
+                registered = {url: value for url, value in registered.items() if not value.get('stored')}
+                resumed_items = [item for item in resumed_items if item["url"] in registered]
+                detail_checkpoints = {url: value for url, value in detail_checkpoints.items() if url in registered}
+                # Completed detail checkpoints are refined without downloading them again.
+                remaining_urls = [url for url in options.notice_urls if url in registered
+                    and url not in {item["url"] for item in resumed_items}]
 
             def persist_collected_notice(item: dict) -> None:
                 """Checkpoint one completed detail before slow local inference."""
@@ -150,7 +197,6 @@ def run_ingest(
                     on_progress({
                         "event": "notice_status",
                         "source_code": mod.SOURCE_CODE,
-                        "page": item.get("_crawl_page"),
                         "url": item["url"],
                         "title": item.get("title"),
                         "status": "ready",
@@ -171,7 +217,6 @@ def run_ingest(
                     sid,
                     records,
                     recent_days=options.recent_days,
-                    refresh_outdated_extraction=options.refresh_outdated_extraction,
                 ),
                 "on_detail_failure": mark_crawl_url_failed,
                 "on_detail_ready": persist_collected_notice,
@@ -180,7 +225,8 @@ def run_ingest(
                 "on_progress": on_progress,
             }
 
-        crawled_iterator = (
+        crawled_iterator = _resume_detail_urls(mod, remaining_urls, detail_checkpoints, persist_collected_notice,
+            on_progress=on_progress, pinned_urls=pinned_urls, registered=registered) if options.notice_urls and uses_url_registry else (
             mod.crawling(**crawl_kwargs)
             if uses_url_registry
             else mod.crawling(should_skip=document_is_current)
@@ -199,7 +245,6 @@ def run_ingest(
                 on_progress({
                     "event": "notice_status",
                     "source_code": mod.SOURCE_CODE,
-                    "page": item.get("_crawl_page"),
                     "url": item["url"],
                     "title": item.get("title"),
                     "status": "refining",
@@ -218,10 +263,19 @@ def run_ingest(
             if (
                 not uses_url_registry
                 and not replace_by_source
+                and not item.get("refresh_existing")
                 and document_is_current(item["url"])
             ):
                 skipped_count += 1
                 print(f"   ↳ 이미 적재됨: {item['url']}")
+                continue
+
+            # Administrator drafts and publications are never overwritten by a crawl.
+            from db.documents import is_editorial_protected
+            protected = is_editorial_protected(item["url"])
+            if protected:
+                skipped_count += 1
+                print(f"   ↳ 관리자 편집본 보존: {item['url']}")
                 continue
 
             if item.get("review_required"):
@@ -243,7 +297,6 @@ def run_ingest(
                     on_progress({
                         "event": "notice_status",
                         "source_code": mod.SOURCE_CODE,
-                        "page": item.get("_crawl_page"),
                         "url": item["url"],
                         "title": item.get("title"),
                         "status": "failed",
@@ -270,41 +323,37 @@ def run_ingest(
             )
 
             merged_body_content = base_body_content
-            # 새 crawler는 OCR/설명을 원래 [본문 그림 N] 위치에 이미 삽입한다.
-            # 이전 crawler가 만든 위치 정보 없는 asset만 끝에 보강해 호환한다.
-            if "[본문 그림 " not in merged_body_content:
-                legacy_inline_texts = [
-                    str(asset.get("extracted_text") or asset.get("ocr_text") or asset.get("text") or "").strip()
-                    for asset in assets
-                    if asset.get("kind") == "inline_image"
-                ]
-                legacy_inline_texts = [value for value in legacy_inline_texts if value]
-                if legacy_inline_texts:
-                    merged_body_content += "\n\n" + "\n\n".join(
-                        f"[본문 이미지 OCR]\n{value}" for value in legacy_inline_texts
-                    )
-
             if uses_url_registry:
                 mark_crawl_url_stage(item["url"], "refining", "임베딩 생성 중")
             if on_progress:
                 on_progress({
                     "event": "notice_status",
                     "source_code": mod.SOURCE_CODE,
-                    "page": item.get("_crawl_page"),
                     "url": item["url"],
                     "title": doc.title,
                     "status": "refining",
                     "stage": "임베딩 생성 중",
                 })
 
-            chunks = embed_document_chunks(
+            chunks = [] if (extra or {}).get('retrieval_mode') == 'curriculum_sql' else embed_document_chunks(
                 title=doc.title,
-                body_content=merged_body_content,
+                body_content=(extra or {}).get("document") or merged_body_content,
                 attachment_contents=(
                     item.get("attachment_contents")
                     or []
                 ),
             )
+
+            embedding_failures = [part.get('error') for chunk in chunks if len(chunk) > 5
+                                  for part in chunk[5].get('_search_segments', []) if part.get('error')]
+            if embedding_failures:
+                if not item.get('review_required'):
+                    review_count += 1
+                item['review_required'] = True
+                item['review_reason'] = '; '.join(filter(None, [item.get('review_reason'),
+                    f'검색 입력 {len(embedding_failures)}개 임베딩 실패. 원문·성공 벡터 보존']))
+                extra = {**(extra or {}), 'embedding_review': {'failed_inputs':len(embedding_failures)}}
+                upsert_extraction_review(source_id, item)
 
             if uses_url_registry:
                 mark_crawl_url_stage(item["url"], "refining", "DB 저장 중")
@@ -313,7 +362,6 @@ def run_ingest(
                     "event": "notice_status",
                     "phase": "saved",
                     "source_code": mod.SOURCE_CODE,
-                    "page": item.get("_crawl_page"),
                     "url": item["url"],
                     "title": doc.title,
                     "status": "refining",
@@ -330,34 +378,42 @@ def run_ingest(
                 summary=doc.summary,
                 periods=doc.periods,
                 audiences=doc.audiences,
-                application=doc.application,
+                audience=doc.audience,
                 extra=extra,
                 posted_at=posted_at,
                 is_pinned=bool(item.get("is_pinned")),
             )
             insert_assets(document_id, assets)
-            insert_chunks(document_id, chunks)
+            if (extra or {}).get('retrieval_mode') != 'curriculum_sql':
+                insert_chunks(document_id, chunks)
+                has_embedding_changes = True
             if not item.get("review_required"):
                 clear_extraction_review(doc.url)
             if uses_url_registry:
                 mark_crawl_url_completed(item["url"], posted_at=posted_at)
+            from api.asset_workspaces import dispose_working_cache
+            dispose_working_cache(item)
             inserted_count += 1
             if on_progress:
                 progress_update = {
                     "event": "notice_status",
                     "phase": "saved",
                     "source_code": mod.SOURCE_CODE,
-                    "page": item.get("_crawl_page"),
                     "url": item["url"],
                     "title": doc.title,
                     "status": "complete",
-                    "stage": "저장 완료",
+                    "stage": "원문 저장 완료 · 일부 검색 입력 임베딩 실패" if embedding_failures else "저장 완료",
+                    "embedding_failed_inputs": len(embedding_failures),
                     "document_id": document_id,
                     "current_url": item["url"],
                     "current_title": doc.title,
                 }
                 progress_update["saved_increment"] = 1
                 on_progress(progress_update)
+
+        if manual_collection_scope(mod) == "source" and (inserted_count or skipped_count) and not (dropped_count or review_count):
+            # The source page is the registry row, including when saved documents use different URLs.
+            mark_crawl_url_completed(mod.config.page_url)
 
         print(
             f"2. 크롤링/적재 완료: 수집 {crawled_count}개, "
@@ -388,7 +444,7 @@ def run_ingest(
                 "status": "complete",
             })
 
-    if total["inserted"]:
+    if total["inserted"] and has_embedding_changes:
         # Keep retained embedding datasets current after the active model has
         # ingested new notices. Failures never affect the active search model.
         from embedding.rebuild import sync_stale_datasets

@@ -1,6 +1,6 @@
 from interfaces.http.codmes import plugin_data
 from interfaces.http.shared import auth, health, me, notices
-from interfaces.http.web import chat, lms, portal, search
+from interfaces.http.client import chat, conversations, llm_accounts, lms, portal, search
 
 
 def _paths(*modules) -> set[str]:
@@ -13,7 +13,7 @@ def _paths(*modules) -> set[str]:
 
 def test_http_routes_are_owned_by_explicit_client_boundaries():
     shared_paths = _paths(auth, health, me, notices)
-    web_paths = _paths(chat, lms, portal, search)
+    client_paths = _paths(chat, conversations, llm_accounts, lms, portal, search)
     codmes_paths = _paths(plugin_data)
 
     assert "/health" in shared_paths
@@ -21,12 +21,15 @@ def test_http_routes_are_owned_by_explicit_client_boundaries():
     assert "/notices" in shared_paths
     assert "/me" in shared_paths
 
-    assert "/chat" in web_paths
-    assert "/search" in web_paths
-    assert "/portal/sync/start" in web_paths
-    assert "/lms/sync/start" in web_paths
+    assert "/chat" in client_paths
+    assert "/chat/stream" in client_paths
+    assert "/me/conversations" in client_paths
+    assert "/me/llm/accounts" in client_paths
+    assert "/search" in client_paths
+    assert "/portal/sync/start" in client_paths
+    assert "/lms/sync/start" in client_paths
 
     assert codmes_paths == {"/codmes/data/portal"}
-    assert not (shared_paths & web_paths)
+    assert not (shared_paths & client_paths)
     assert not (shared_paths & codmes_paths)
-    assert not (web_paths & codmes_paths)
+    assert not (client_paths & codmes_paths)

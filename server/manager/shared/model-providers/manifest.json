@@ -1,0 +1,13 @@
+{
+  "source": "Codmes/packages/model-providers",
+  "files": {
+    "runtime.mjs": "9a0b7bb1f6663a5a0b3abe6e01d5f0c5100cebe51e300f6bf966be114f868ec1",
+    "installation.mjs": "ced07bcde3d72bd475c377f665b1bd567964242413b4c2298e46dc56f388a03e",
+    "native.rs": "c1312d165aa331e9193142eaa6eb26e793134755062e778007dc363dc2bf8ab0",
+    "providers.ts": "69a011c0657376819cee8f81061b08efdd3ba2d01a5835b73eb0a5dde3f117ac",
+    "providers.css": "e25dcfcf50e70dbdd6d3caa4f221cc62ada7a7e36b010da8e19fe6dd69856409",
+    "connections.ts": "9abad6f62635ba0ccafd96add02bc9437100d6251128ab39b616535edcf84340",
+    "settings.mjs": "de1761b05a4731a10044b7aee75453e39764950b57eaa821391f4b13df8ffc0d",
+    "settings.d.mts": "8fe91e3ec6a257a52b0ed230d2f6c1d790580a8dd014ccae65ca27e8cc77458d"
+  }
+}

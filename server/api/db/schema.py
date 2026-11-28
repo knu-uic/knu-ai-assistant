@@ -75,7 +75,7 @@ def reset_db():
         conn.commit()
 
 
-def init_db():
+def init_db(*, migrate_legacy_assets=True):
     """마이그레이션과 모델별 임베딩 데이터셋을 준비한다."""
     from db.migrate import migrate
 
@@ -134,6 +134,8 @@ def init_db():
                     content TEXT NOT NULL,
                     chunk_type VARCHAR(20) NOT NULL DEFAULT 'body',
                     attachment_name VARCHAR(500),
+                    source_asset_id BIGINT REFERENCES content_asset(asset_id) ON DELETE SET NULL,
+                    provenance JSONB NOT NULL DEFAULT '{{}}'::jsonb,
                     embedding vector NOT NULL,
                     embedding_provider VARCHAR(40) NOT NULL DEFAULT 'ollama',
                     embedding_model VARCHAR(255) NOT NULL DEFAULT 'bge-m3:latest',
@@ -150,14 +152,24 @@ def init_db():
                 dataset_id=sql.SQL(str(dataset_id)),
             )
         )
+        from pathlib import Path
+        conn.execute((Path(__file__).resolve().parents[1] / 'migrations/025_chunk_search_segments.sql').read_text())
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_content_chunk_content ON content_chunk(content_id)"
         )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_content_chunk_source_asset ON content_chunk(source_asset_id)")
+        from db.keyword_search import CHUNK_INDEX, NORMALIZED_CHUNK_INDEX, NORMALIZED_SEGMENT_INDEX
+        conn.execute(CHUNK_INDEX)
+        conn.execute(NORMALIZED_CHUNK_INDEX)
+        conn.execute(NORMALIZED_SEGMENT_INDEX)
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_content_chunk_dataset_content "
             "ON content_chunk(embedding_dataset_id, content_id)"
         )
         conn.commit()
+    if migrate_legacy_assets:
+        from tools.migrate_asset_blobs import ensure_database_assets
+        ensure_database_assets(DB_URL)
     print("✅ 정규화 content v4 스키마 준비 완료")
 
 

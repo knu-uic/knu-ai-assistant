@@ -1,0 +1,3 @@
+.disclosure-content{display:flow-root;min-height:0}
+.disclosure-content[hidden]{display:none!important}
+@media(prefers-reduced-motion:reduce){.source-tree-toggle svg{transition:none}}

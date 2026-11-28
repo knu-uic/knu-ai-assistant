@@ -1,0 +1,89 @@
+[
+  {
+    "file": "testMSChart-govdocs-428996.ppt",
+    "source": "https://raw.githubusercontent.com/apache/tika/831969db79962fae6eebf9a578d33209568b4ba5/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-microsoft-module/src/test/resources/test-documents/testMSChart-govdocs-428996.ppt",
+    "sha256": "6c44c2fad90688a99d45f806db9c34fb04dfe60368bfd966656f0f7cf18c10cc",
+    "purpose": "Unmodified upstream regression fixture"
+  },
+  {
+    "file": "word_with_embeded.doc",
+    "source": "https://raw.githubusercontent.com/apache/poi/ae62bb5116b9aee19ebd5834e3a82066132c9f7f/test-data/document/word_with_embeded.doc",
+    "sha256": "206acf1f7eb7b7d7d2075e04015d005ae9bb56f025560f2583ad3878257bc4c7",
+    "purpose": "Unmodified upstream regression fixture"
+  },
+  {
+    "file": "ppt_with_embeded.ppt",
+    "source": "https://raw.githubusercontent.com/apache/poi/ae62bb5116b9aee19ebd5834e3a82066132c9f7f/test-data/slideshow/ppt_with_embeded.ppt",
+    "sha256": "afa1dd5adc36765e6e40725a133b0330e5ad1febd1506ca93ceae8c5c5400b53",
+    "purpose": "Unmodified upstream regression fixture"
+  },
+  {
+    "file": "native-graph-carrier.doc",
+    "source_files": [
+      "word_with_embeded.doc",
+      "testMSChart-govdocs-428996.ppt"
+    ],
+    "purpose": "Constructed DOC carrier: one original Excel OLE storage replaced with the unchanged upstream MSGraph OLE storage. Not an independent Word-authored chart sample. No conversion.",
+    "sha256": "66d730a183118bffec3384879e06018939f69ffdcab504a7dee85076a98cae8e"
+  },
+  {
+    "file": "testMSChart-govdocs-428996.xls",
+    "source": "https://raw.githubusercontent.com/apache/tika/831969db79962fae6eebf9a578d33209568b4ba5/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-microsoft-module/src/test/resources/test-documents/testMSChart-govdocs-428996.xls",
+    "sha256": "bcdb4ffbdb49c67a4c53ce6e0588bf4fad0f03ff4432e5146ae92ac08c695ed5",
+    "purpose": "Unmodified upstream regression fixture"
+  },
+  {
+    "file": "testPPT_oleWorkbook.ppt",
+    "source": "https://raw.githubusercontent.com/apache/poi/ae62bb5116b9aee19ebd5834e3a82066132c9f7f/test-data/slideshow/testPPT_oleWorkbook.ppt",
+    "sha256": "b5c19872ad7b0417c4c601f97bc0f8ee855fd7bbe9c196ab9dbad8316a71f44c",
+    "purpose": "Unmodified upstream regression fixture"
+  },
+  {
+    "file": "word_with_embeded_ooxml.doc",
+    "source": "https://raw.githubusercontent.com/apache/poi/ae62bb5116b9aee19ebd5834e3a82066132c9f7f/test-data/document/word_with_embeded_ooxml.doc",
+    "sha256": "032d225f3437e8c3f126b45869056b603292cbb9d077ead55b312293e8e829c5",
+    "purpose": "Unmodified upstream regression fixture"
+  },
+  {
+    "sha256": "06b4d4ea1ad7dfb75024ccd956ebc316d8d32361e3e5c7617678a0b4a9343f72",
+    "purpose": "Independent native Excel.Chart.8 DOC; chart-sheet drawing patriarch is absent.",
+    "file": "testWORD_2006ml.doc",
+    "source": "https://raw.githubusercontent.com/apache/tika/831969db79962fae6eebf9a578d33209568b4ba5/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-microsoft-module/src/test/resources/test-documents/testWORD_2006ml.doc"
+  },
+  {
+    "sha256": "676554e0ed9503673ecd3800f6a8e9509949dd02553d2e3c847e5c917e5b4510",
+    "purpose": "Independent PPT with eight native MS-OGRAPH charts of several kinds.",
+    "file": "37625.ppt",
+    "source": "https://raw.githubusercontent.com/apache/poi/ae62bb5116b9aee19ebd5834e3a82066132c9f7f/test-data/slideshow/37625.ppt"
+  },
+  {
+    "sha256": "98f11a4b9f123738d4393fb9d5eeb10cb3234b77b93aff0a491d67eb2196f485",
+    "purpose": "Independent ODF chart package in DOC; inaccessible HWPF anchor must trigger review.",
+    "file": "odf-chart.doc",
+    "source": "https://raw.githubusercontent.com/LibreOffice/core/bb57ac2409a0f8a88fcfdd1173ac04c255e03847/chart2/qa/extras/data/doc/chart.doc"
+  },
+  {
+    "file": "42474-2.ppt",
+    "source": "https://raw.githubusercontent.com/apache/poi/ae62bb5116b9aee19ebd5834e3a82066132c9f7f/test-data/slideshow/42474-2.ppt",
+    "sha256": "f94dd796fbef6c48019b91ec09070ab492d6910bcdabea25a3b75a0d5c8e5d60",
+    "purpose": "Unmodified upstream regression fixture: saved chart cache / embedded view / preview fallback"
+  },
+  {
+    "file": "bug60345_suba.ppt",
+    "source": "https://raw.githubusercontent.com/apache/poi/ae62bb5116b9aee19ebd5834e3a82066132c9f7f/test-data/slideshow/bug60345_suba.ppt",
+    "sha256": "57150740d7f79363a21dedc4384cbf016caa647ec8537af60a07c9ad7400059c",
+    "purpose": "Unmodified upstream regression fixture: saved chart cache / embedded view / preview fallback"
+  },
+  {
+    "file": "42520.ppt",
+    "source": "https://raw.githubusercontent.com/apache/poi/ae62bb5116b9aee19ebd5834e3a82066132c9f7f/test-data/slideshow/42520.ppt",
+    "sha256": "96b485b11ea966d17df68712c34a19507d25d7667c47d94a328742b90e7e53a1",
+    "purpose": "Unmodified upstream regression fixture: saved chart cache / embedded view / preview fallback"
+  },
+  {
+    "file": "odf-chart.ppt",
+    "source": "https://raw.githubusercontent.com/LibreOffice/core/bb57ac2409a0f8a88fcfdd1173ac04c255e03847/chart2/qa/extras/data/ppt/chart.ppt",
+    "sha256": "93535af76baf75c1fd6946f2cf1091207f152f705411b29e1ab2715791e352e7",
+    "purpose": "Unmodified upstream regression fixture: saved chart cache / embedded view / preview fallback"
+  }
+]

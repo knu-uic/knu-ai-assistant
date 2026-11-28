@@ -1,0 +1,7 @@
+<!doctype html><html lang="ko"><meta charset="utf-8"><body><div id="notice-list"></div><div id="attachment"></div>
+<script type="module">
+import '/src/styles.css';import '/src/crawl.css';import '/src/auth.css';
+import {storedNoticeActions} from '/src/notice-action.ts';import {attachmentTextMarkup} from '/src/markdown.ts';
+document.querySelector('#notice-list').innerHTML=`<article class="notice-feed-item stored"><div class="notice-feed-title"><div><strong>2026학년도 동계 계절학기 학점교류 수학 안내</strong><span>공주대학교 · 저장 데이터</span></div>${storedNoticeActions(1,'테스트 공지')}</div></article>`;
+window.renderAttachment=asset=>document.querySelector('#attachment').innerHTML=attachmentTextMarkup(asset);
+</script></body></html>

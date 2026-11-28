@@ -1,171 +1,163 @@
-# KNU AI Assistant
+<h1 align="center">KNU PICK · KNU AI Assistant</h1>
 
-> 서버를 GUI로 실행·관리하려면 [KNU Server Manager](server/manager/README.md)를 사용하세요.
-> Android 앱은 [KNU PICK 모바일](client/mobile/README.md), 공유 대화와 맥락 관리는
-> [대화 저장·공통 엔진 안내](docs/chat-context.md)를 참고하세요.
+<p align="center"><strong>국립공주대학교의 공지, 시간표, 강의와 과제를 한곳에서.</strong></p>
 
-> 흩어진 대학 공지와 학사 정보를 한곳에 모아, 학생에게 필요한 정보만 찾아주는 공주대학교 맞춤형 AI 어시스턴트
+<p align="center">
+  <a href="#실행-화면">실행 화면</a> ·
+  <a href="#주요-기능">주요 기능</a> ·
+  <a href="#구현-흐름">구현 흐름</a> ·
+  <a href="#개발-상태">개발 상태</a> ·
+  <a href="#로컬에서-실행하기">로컬 실행</a>
+</p>
 
-![FastAPI](https://img.shields.io/badge/FastAPI-009688?logo=fastapi&logoColor=white)
-![MCP](https://img.shields.io/badge/MCP-Tool%20Calling-1C3C3C)
-![PostgreSQL](https://img.shields.io/badge/PostgreSQL%20%2B%20pgvector-4169E1?logo=postgresql&logoColor=white)
+학교 홈페이지와 학과 사이트에서는 공지를, 통합정보시스템에서는 시간표와 성적을, LearningX에서는 강의와 과제를 확인해야 합니다. KNU PICK은 이 자료를 한 앱에 모아 마감이 가까운 할 일을 보여주고, 공지나 교과과정에 관한 질문에는 확인할 수 있는 원본을 함께 제공합니다.
 
-공주대학교 학생이 공지, 학사 정보, 포털과 LMS 데이터를 한곳에서 확인하고
-질문할 수 있도록 만드는 통합 학생지원 서비스입니다.
+**KNU PICK**은 학생이 사용하는 Android 앱입니다. **KNU Server Manager**는 운영자가 서버, 공지 수집, 검색 모델과 저장 데이터를 관리하는 데스크톱 앱입니다.
 
-이 브랜치의 배포 대상은 Android용 KNU PICK과 macOS용 KNU Server Manager입니다. FastAPI 서버가 공지 수집, 학교 서비스 연동, 검색·답변을 제공합니다. KNU PICK 웹과 Windows·Linux용 매니저는 [dev 브랜치](https://github.com/knu-uic/knu-ai-assistant/tree/dev)에서 개발합니다.
+## 실행 화면
+
+### KNU PICK · Android
+
+<table>
+  <tr>
+    <td align="center"><strong>홈 · 맞춤 공지와 할 일</strong></td>
+    <td align="center"><strong>메뉴 · 시간표부터 상담까지</strong></td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/readme-media/knu-pick-home.webp" width="300" alt="KNU PICK 홈의 AI 열기, 맞춤 공지, 과제와 강의 마감"></td>
+    <td align="center"><img src="docs/readme-media/knu-pick-menu.webp" width="300" alt="KNU PICK의 공지, 대학생활, 시간표, 강의, 성적, 취득학점, 상담 메뉴"></td>
+  </tr>
+</table>
+
+[▶ Android 앱 시연 영상 · MP4](docs/readme-media/knu-pick-demo.mp4) · 장학 공지를 골라 상세 화면을 엽니다.
+
+<details>
+<summary>영상 미리보기</summary>
+
+<img src="docs/readme-media/knu-pick-preview.gif" width="290" alt="장학 카테고리로 공지 목록을 좁히고 신청 안내를 여는 영상">
+
+</details>
+
+### KNU Server Manager · macOS
+
+<table>
+  <tr>
+    <td align="center"><strong>서버 대시보드</strong></td>
+    <td align="center"><strong>MCP 및 하네스 도구 카탈로그</strong></td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/readme-media/server-manager-dashboard.webp" width="430" alt="API, Worker, PostgreSQL, Redis 실행 상태를 보여주는 서버 대시보드"></td>
+    <td align="center"><img src="docs/readme-media/server-manager-tools.webp" width="430" alt="KNU MCP와 KNU PICK 하네스 도구 목록 및 문서 검색 도구의 입력 스키마"></td>
+  </tr>
+</table>
+
+[▶ 서버매니저 시연 영상 · MP4](docs/readme-media/server-manager-demo.mp4) · 서버 상태를 확인하고 문서 검색 도구의 입력 스키마를 엽니다.
+
+<details>
+<summary>영상 미리보기</summary>
+
+<img src="docs/readme-media/server-manager-preview.gif" width="700" alt="서버 대시보드에서 도구 카탈로그로 이동해 문서 검색의 JSON 입력 스키마를 여는 영상">
+
+</details>
 
 ## 주요 기능
 
-- 공주대 및 학과 공지 수집, 첨부파일 텍스트 추출, 카테고리 분류와 요약
-- PostgreSQL·pgvector 기반 공지 검색과 리랭킹, 근거 기반 RAG 답변
-- 공주대 포털 로그인과 학적, 시간표, 학점, 성적 정보 동기화
-- LMS 과목, 과제, 공지와 미완료 학습 항목 동기화
-- 개인화된 공지·학사 정보를 제공하는 KNU PICK Android 앱
-- 학생별 개인 LLM 계정·모델 선택과 KNU MCP 도구 호출 기반 대화
-- KMP/CMP Android 학생 앱과 서버 대화 기록, Codmes 공통 맥락 엔진
-- 외부 AI 클라이언트를 위한 MCP 도구와 Codmes 네이티브 플러그인
+| 화면 | 할 수 있는 일 |
+| --- | --- |
+| **홈과 공지** | 학교·학과 공지를 검색하고 장학, 수강, 취업, 공모전 등으로 좁혀 봅니다. 관심 키워드와 학과·학년에 맞는 공지를 모아 보고, 마감일과 원문·첨부파일을 확인합니다. 관심 공지 알림도 설정할 수 있습니다. |
+| **할 일과 강의** | LMS 과제와 미수강 강의, 포털 리포트를 마감일과 함께 확인합니다. 과목별 주차 자료를 열고, 학교 설정이 허용하는 경우 강의 영상에서 10초 이동·누르는 동안 2배속·가로 전체화면을 사용합니다. |
+| **학사 정보** | 통합정보시스템에 연결해 시간표, 성적, 취득학점을 확인합니다. 대학생활 메뉴에서 교과과정과 학사 안내의 원본 자료도 열 수 있습니다. |
+| **상담** | 학과·지도/멘토 교수 목록을 보고, 그 외 교수는 이름으로 검색합니다. 신청은 백그라운드에서 전송되고 접수 결과는 알림으로 확인합니다. 기간별 포털 상담 내역에서 신청 내용과 답변을 읽습니다. |
+| **AI 채팅** | 서버에서 제공하는 학교 모델이나 개인 Codex 계정, OpenAI·Gemini API 키로 질문합니다. 공지·과제·강의 제목을 누르면 해당 상세 화면으로 이동할 수 있습니다. 답변이 완성되면 도구 사용 기록은 접혀서 표시되며, 대화를 다시 열어도 조회 과정과 답변을 확인할 수 있습니다. |
+| **서버 운영** | macOS 매니저에서 API와 작업 워커를 실행하고, 게시판별 수집 범위·주기와 처리 모델을 설정합니다. 공지 본문·첨부 추출 결과·저장 용량을 검수하고, 로그와 도구 입력 스키마를 확인합니다. |
 
-## 처리 흐름
+AI 채팅에서는 **“장학금 신청에 필요한 서류가 뭐야?”**, **“이번 주에 남은 과제랑 강의 알려줘”**, **“내 입학년도 기준 전공필수 과목이 뭐야?”**처럼 물어볼 수 있습니다.
 
-1. 학교와 학과 게시판의 공지 및 첨부파일을 수집한다.
-2. 문서를 구조화하고 PostgreSQL·pgvector에 검색 가능한 형태로 저장한다.
-3. 학생의 학과, 학년과 관심사를 바탕으로 공지 범위를 개인화한다.
-4. 질문에 관련된 원문 근거를 검색·재정렬한 뒤 출처와 함께 답한다.
-5. LMS와 학사 포털 데이터를 동기화해 할 일, 시간표와 성적 정보를 제공한다.
+## 구현 흐름
 
-| 영역 | 기술 |
-|---|---|
-| Mobile | Kotlin Multiplatform, Compose Multiplatform, Android 우선 |
-| API | FastAPI, Uvicorn, JWT, SSE |
-| AI / RAG | KNU MCP 도구 호출, LangChain, BGE reranker, LLM·Embedding provider 추상화 |
-| Data | PostgreSQL 16, pgvector, HNSW, Redis |
-| Background | ARQ Worker |
-| Crawling / Sync | Playwright, BeautifulSoup, OCR, 문서 포맷별 extractor |
+### 공지와 첨부파일을 수집하고 검색합니다
+
+1. **수집** — Python의 Playwright와 Beautiful Soup으로 학교·학과 게시판에서 공지 본문과 첨부를 가져옵니다. Redis와 ARQ가 예약 및 수동 수집 작업을 워커에 전달합니다.
+2. **구조화** — HWP/HWPX는 rhwp, PDF는 PyMuPDF, Office 문서는 LibreOffice UNO 등을 사용해 본문·표를 추출합니다. 공지 메타데이터와 원문 근거, 의미 검색용 벡터를 PostgreSQL과 pgvector에 저장합니다.
+3. **제공** — FastAPI가 필터와 마감일을 적용해 목록을 제공합니다. 조건에 맞는 새 관심 공지는 Firebase Cloud Messaging(FCM)으로 Android에 알립니다.
+
+[수집 구조와 문서 처리 상세](server/api/docs/architecture.md)
+
+### 포털과 LMS를 연결하고 마지막 조회 결과를 보여줍니다
+
+Android 화면은 Kotlin과 Compose Multiplatform으로 만들었습니다. 앱을 열면 저장된 홈을 먼저 보여주고, 통합정보시스템은 백그라운드 WebView에서 연결을 준비합니다. 시간표·성적·상담처럼 포털을 사용하는 메뉴는 같은 로그인 세션의 Webcrea 탭을 필요한 시점에 재사용합니다.
+
+LMS는 Canvas 읽기 API와 LearningX를 사용합니다. Android WorkManager는 과제와 공지 갱신을 15분 간격으로 예약하며 실제 실행 시점은 기기의 네트워크와 절전 상태에 따라 달라집니다. 상담 내역은 사용자가 조회할 때 가져오며, 마지막 조회 결과와 상담 내용을 학생별 기기 캐시에 저장합니다.
+
+기기에서 자동 재연결에 쓰는 인증 정보와 학사 캐시는 Android Keystore 키로 암호화합니다. 웹·앱 채팅의 서버 재인증에는 학번별로 암호화하고 보관 기한을 둔 별도의 학교 자격 증명을 사용할 수 있습니다.
+
+[Android 실행 및 학교 연동 상세](client/mobile/README.md)
+
+### AI가 질문에 필요한 자료를 찾습니다
+
+| 질문 | 조회 방식 |
+| --- | --- |
+| 최근 공지, 장학 공지 건수, 교과과정 원본 | `knu_documents_lookup`에서 공지는 날짜·분류·상태로 좁히고, 교과과정은 학과·입학연도로 조회합니다. |
+| 장학 신청 서류, 전공필수·학점 요건 | `knu_documents_search`에서 키워드와 벡터 검색으로 후보를 찾고 리랭커로 관련성 순서를 조정합니다. 첨부의 원본 페이지나 표가 필요하면 공통 `documents_read` 도구를 사용합니다. |
+| 남은 과제·강의, 이번 학기 수강 정보 | `knu_tasks_list`와 `knu_student_data_get`에서 로그인한 학생의 할 일과 학사 자료를 조회합니다. 할 일 조회는 LMS와 포털 리포트의 갱신 시각을 따로 확인하고, 필요한 출처를 갱신합니다. |
+
+학교 전용 기능은 FastMCP를 통해 공개합니다. KNU PICK의 채팅 엔진은 MCP 도구와 범용 문서·이미지 도구를 함께 사용할 수 있습니다. FastAPI는 진행 상태와 답변을 SSE로 전달하고, 도구 시작·완료와 답변을 발생한 순서대로 저장합니다. 답변에 연결된 공지·과제·강의는 Android 내부 상세 화면에서 열 수 있습니다.
+
+[대화 저장과 컨텍스트 관리](docs/chat-context.md) · [외부 MCP 연결](server/api/docs/prod-run.md#외부-mcp-연결)
+
+### 서버매니저에서 실행과 수집을 관리합니다
+
+Tauri·Rust와 TypeScript로 만든 데스크톱 앱이 PostgreSQL·Redis·FastAPI·ARQ Worker의 실행 상태를 관리합니다. **도구** 화면에는 서버가 공개한 **KNU MCP**와 KNU PICK 채팅 엔진이 사용하는 **하네스 전용 도구**가 각각 표시됩니다. 도구를 선택하면 설명과 JSON 입력 스키마를 확인할 수 있습니다.
+
+[서버매니저 개발 및 운영 안내](server/manager/README.md)
+
+## 개발 상태
+
+| 대상 | 상태 |
+| --- | --- |
+| **KNU PICK Android** | 실기기에서 실행 중 · Android 8.0(API 26) 이상 |
+| **KNU Server Manager macOS** | macOS에서 실행 중 |
+| **KNU Server Manager Windows** | **개발 중** · 네이티브 실행과 패키징 작업 진행 |
+| **KNU Server Manager Linux** | **개발 중** |
+| **KNU PICK 웹** | **개발 중** · React/Vite 기반 개발 화면 |
+
+웹과 Windows·Linux 개발 소스는 [dev 브랜치](https://github.com/knu-uic/knu-ai-assistant/tree/dev)에 있습니다.
+
+외부 데스크톱 클라이언트에서는 [Codmes KNU 플러그인](https://github.com/knu-uic/codmes-plugin-knu)으로 같은 KNU MCP에 연결할 수 있습니다.
+
+## 로컬에서 실행하기
+
+### 1. 서버매니저 · macOS
+
+Node.js 22 이상, Rust/Cargo, Xcode Command Line Tools가 필요합니다. 첨부 문서 처리에는 LibreOffice를 사용합니다. 저장소 루트에서 아래 명령을 실행한 뒤, 매니저 대시보드에서 **서버 실행**을 누릅니다.
+
+```sh
+cd server/manager
+npm run setup:dev
+npm run tauri dev
+```
+
+API와 워커를 별도로 실행하려면 [서버 개발 가이드](server/api/docs/dev-run.md)를 참고하세요. 운영 환경은 [서버 배포 가이드](server/api/docs/prod-run.md)에 설명되어 있습니다.
+
+### 2. KNU PICK · Android
+
+Android Studio에서 `client/mobile`을 열고 `androidApp`을 기기 또는 에뮬레이터에서 실행합니다. 앱 설정에서 기기에서 접근 가능한 KNU 서버 주소를 지정합니다. 디버그 APK만 빌드할 수도 있습니다.
+
+```sh
+cd client/mobile
+./gradlew :androidApp:assembleDebug
+```
+
+[Android 상세 설정과 서버 연결](client/mobile/README.md#실행)
 
 ## 저장소 구조
 
 ```text
-client/                      학생용 클라이언트
-└── mobile/                  Kotlin·Compose Multiplatform 프로젝트
-    ├── shared/              공통 화면·상태·API 통신
-    └── androidApp/          Android 실행 앱
-server/                      서버와 운영 도구
-├── api/                     FastAPI·수집·검색·포털/LMS 동기화·MCP
-└── manager/                 서버를 실행·관리하는 Tauri 데스크톱 앱
-docs/                        프로젝트 공통 문서
+client/
+└── mobile/        KNU PICK Android 앱과 Kotlin·Compose 공유 코드
+server/
+├── api/           인증, API·MCP, 공지 수집·검색, 포털·LMS 연동
+├── manager/       KNU Server Manager 데스크톱 앱과 실행 환경
+└── deploy/        서버 배포 설정
+docs/              프로젝트 문서와 README 시연 자료
 ```
-
-모바일과 외부 연동 클라이언트는 `server/api`의 공통 도메인과 저장소를 사용합니다.
-클라이언트별 화면 코드는 분리하지만 공지, 사용자, 포털, LMS 데이터 처리 로직은
-서버에서 중복 구현하지 않습니다.
-
-Server Manager는 학생용 클라이언트가 아니라 운영자용 도구이므로 `server/manager`에
-배치합니다. Android Studio에서는 `client/mobile` 폴더를 엽니다. iOS 실행 앱은 아직
-구현하지 않았으며 추후 같은 모바일 프로젝트에 추가합니다.
-
-## 구성 요소
-
-| 구성 요소 | 역할 |
-|---|---|
-| KNU PICK Android | 공지, AI 채팅, 학사 정보, LMS를 제공하는 학생 앱 |
-| FastAPI | 인증, 도메인 API, 검색·답변 요청과 동기화 작업 진입점 |
-| PostgreSQL + pgvector | 사용자·공지·학사 데이터와 검색 벡터 저장 |
-| Redis + ARQ | 포털/LMS 동기화와 공지 수집 작업 처리 |
-| 수집·검색 파이프라인 | 공지 수집, 첨부 추출, 분류·요약, 임베딩과 리랭킹 |
-| MCP | 외부 AI가 공지 검색과 상세 근거 조회를 호출하는 도구 인터페이스 |
-| KNU Server Manager | 서버·worker 실행, 수집 설정, 저장 데이터·용량·도구·계정 점검을 제공하는 로컬 운영 UI |
-| [Codmes KNU plugin](https://github.com/knu-uic/codmes-plugin-knu) | KNU 데이터를 Codmes 네이티브 화면과 AI 도구로 연결하는 별도 선택형 어댑터 |
-
-구체적인 서버 내부 경계는
-[API 아키텍처 문서](server/api/docs/architecture.md)를 참고합니다.
-
-## 로컬 개발 조건
-
-각 개발 서버 컴퓨터에는 다음 조건이 충족되어 있어야 합니다.
-
-- Python 3.12 가상환경이 저장소 루트의 `.venv`에 준비되어 있음
-- `server/api/.env`가 작성되어 있음
-- PostgreSQL 16과 pgvector를 사용할 수 있음
-- Redis를 실행할 수 있음
-- API 채팅용 Node.js 22+ (Manager 설치본·API Docker 이미지에는 포함)
-
-최초 환경 구성과 환경 변수는
-[API 개발 실행 문서](server/api/docs/dev-run.md)와
-[`server/api/.env.example`](server/api/.env.example)을 참고합니다.
-
-## 로컬 실행
-
-DB와 Redis를 먼저 실행합니다. 다음 예시는 Docker Compose를 사용하지만 로컬에
-직접 설치한 PostgreSQL과 Redis를 사용해도 됩니다.
-
-```sh
-cd server/api
-docker compose up -d db redis
-```
-
-API 서버를 실행합니다.
-
-```sh
-cd server/api
-source ../../.venv/bin/activate
-python -m uvicorn api.main:app --host 127.0.0.1 --port 8000
-```
-
-포털/LMS 동기화와 주기적인 공지 수집을 사용하려면 별도 터미널에서 worker를
-실행합니다.
-
-```sh
-cd server/api
-source ../../.venv/bin/activate
-arq workers.arq_worker.WorkerSettings
-```
-
-Android Studio에서 `client/mobile`을 열고 앱을 실행합니다. 서버 연결 방법은 [Android 실행 안내](client/mobile/README.md)를 참고합니다.
-
-## 데이터와 자격 증명
-
-- 공지, 학적, 시간표, 성적과 LMS 데이터는 KNU 서버의 PostgreSQL에 저장됩니다.
-- 포털 비밀번호는 인증과 동기화 요청에만 사용하며 영속 저장하지 않습니다.
-- 브라우저 세션과 작업 상태처럼 수명이 짧은 정보는 Redis 또는 임시 저장소를
-  사용합니다.
-- 운영 환경의 비밀값은 `server/api/.env`에서 관리하며 Git에 커밋하지 않습니다.
-- KNU Server Manager에서 등록한 Codex OAuth 계정은 Codmes와 공유하지 않고
-  `server/api/data/codex-auth.json`에 비밀 정보로 별도 보관합니다.
-- Server Manager의 데이터 화면은 공지별 추출 버전과 용량, 전체 DB·첨부
-  파일 용량을 구분해 보여줍니다. 수집 결과 파일은 Git 소스에 포함하지
-  않습니다.
-
-## 선택형 연동
-
-### MCP
-
-`server/api`는 외부 AI 클라이언트가 공지 검색과 상세 근거 조회를 사용할 수
-있도록 `/api/mcp`를 제공합니다. 도구 호출과 인증 구조는
-[운영 실행 문서](server/api/docs/prod-run.md)를 참고합니다.
-
-### Codmes
-
-Codmes 연동은 별도
-[knu-uic/codmes-plugin-knu](https://github.com/knu-uic/codmes-plugin-knu)
-저장소에서 개발하고 배포합니다. 플러그인은 KNU 웹을 WebView로 열지 않으며,
-KNU API의 JSON 데이터를 네이티브 화면으로 표현할 Surface 규약과 MCP 연결·인증
-설정만 포함합니다. 도구 설명·입력 schema·계층 그룹은 이 서버의 MCP `tools/list`가
-직접 제공하므로 플러그인에 복사본을 두지 않습니다. 단, 검토받지 않은 원격 도구
-추가를 막기 위한 최소 이름 허용목록은 서명된 plugin manifest가 소유합니다.
-
-플러그인을 개발 중인 Codmes Workspace에 로컬 설치하려면 다음 명령을 사용합니다.
-
-```sh
-cd /path/to/Codmes
-node bin/codmes.mjs plugin install \
-  /path/to/codmes-plugin-knu \
-  --root /path/to/CodmesWorkspace
-```
-
-운영 배포에서는 KNU API와 MCP를 공식 HTTPS 도메인에서 호스팅하고, 일반 사용자는
-로컬 서버를 실행하지 않고 Marketplace의 KNU 플러그인만 설치합니다. 플러그인은
-서명된 manifest의 공식 서버 주소로 자동 연결합니다.
-
-개발자는 로컬 경로를 사용할 수 있지만 일반 사용자는 Codmes Marketplace에서 KNU 플러그인을 설치합니다.
-플러그인 개발, 서명과 Release 절차는 플러그인 저장소에서 관리합니다.

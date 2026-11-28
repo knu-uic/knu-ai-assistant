@@ -1,26 +1,19 @@
-"""HWP 5.x를 렌더러 없이 구조화하는 추출기.
-
-원본 HWP, 구조 JSON, 검색용 Markdown, BinData 원본을 한 번에
-보관한다. syhwp 구조 파서와 독립적인 문단 파서 결과를 비교해
-자동 적재 여부를 판정한다.
-"""
+"""HWP/HWPX 원본을 rhwp 단일 코어로 읽고 원문 순서와 위치를 보존한다."""
 from __future__ import annotations
 
 import hashlib
 import io
 import json
 import re
-import struct
-import tempfile
-import zlib
 from collections import Counter
 from pathlib import Path
 from typing import Callable
 
 import olefile
-import syhwp
-from PIL import Image, ImageOps
-from extractors.hwp2hwpx import convert_hwp_to_hwpx
+from PIL import Image
+from extractors.hwp_bindata import binary_type as _binary_type, decompress_bindata as _decompress_bindata
+from extractors.image_analysis import analysis_text
+from extractors.rhwp_reader import read_document, walk_blocks, original_text, REVISION
 
 
 ImageAnalyzer = Callable[[bytes, str, str, str], dict]
@@ -85,54 +78,15 @@ def _counter_f1(primary: str, secondary: str) -> float:
     return 2 * precision * recall / (precision + recall) if precision + recall else 0.0
 
 
-def _block_dict(block) -> dict:
-    if isinstance(block, syhwp.Paragraph):
-        return {"type": "paragraph", "text": _unicode_scalar_text(block.text)}
-    if isinstance(block, syhwp.Table):
-        return {
-            "type": "table",
-            "rows": block.n_rows,
-            "columns": block.n_cols,
-            "cells": [
-                {
-                    "row": cell.row,
-                    "column": cell.col,
-                    "rowSpan": cell.row_span,
-                    "columnSpan": cell.col_span,
-                    "text": _unicode_scalar_text(cell.text),
-                }
-                for cell in block.cells
-            ],
-        }
-    if isinstance(block, syhwp.Equation):
-        return {
-            "type": "equation",
-            "script": _unicode_scalar_text(block.script),
-            "text": _unicode_scalar_text(block.text),
-        }
-    if isinstance(block, syhwp.Image):
-        return {"type": "image_reference", "alt": _unicode_scalar_text(block.alt)}
-    return {"type": "unknown", "text": _unicode_scalar_text(getattr(block, "text", ""))}
+def _bindata_id(stream_name: str) -> int | None:
+    """HWP BinData names encode the 16-bit BinItem reference in hexadecimal.
 
-
-def _picture_bindata_ids(path: str) -> list[int]:
-    """Return BinData ids in actual picture placement order.
-
-    HWP's picture record stores the BinItem reference at byte offset 71. Using
-    this reference is essential: BinData stream order is not placement order.
+    Parse the entire name: a decimal digit prefix aliases BIN000A to zero and
+    BIN0043 to 43, binding pictures to unrelated text/table placements.
+    Unknown names stay unbound rather than receiving a guessed reference.
     """
-    from syhwp._hwp5 import _read_hwp5
-
-    _, sections = _read_hwp5(path)
-    picture_tag = 16 + 69  # HWPTAG_SHAPE_COMPONENT_PICTURE
-    result: list[int] = []
-    for records in sections:
-        for tag, _level, payload in records:
-            if tag == picture_tag and len(payload) >= 73:
-                binary_id = struct.unpack_from("<H", payload, 71)[0]
-                if binary_id:
-                    result.append(binary_id)
-    return result
+    match = re.fullmatch(r"BIN([0-9A-F]{4})", Path(stream_name).stem, re.I)
+    return (int(match.group(1), 16) or None) if match else None
 
 
 def _block_context_text(block: dict) -> str:
@@ -259,6 +213,9 @@ def _figure_appendix(figures: list[dict]) -> str:
 def _figure_inline_text(figure: dict, *, html_breaks: bool = False) -> str:
     """검수를 통과한 그림 설명을 원래 배치 표시 직후에 넣는다."""
     analysis = figure.get("analysis") if isinstance(figure.get("analysis"), dict) else {}
+    if analysis.get("engine") == "regions" and analysis.get("safePartial"):
+        value = str(analysis.get("searchText") or "")
+        return value.replace("\n", "<br>") if html_breaks else value
     if analysis.get("requiresReview"):
         return ""
     description = str(analysis.get("description") or "").strip()
@@ -303,48 +260,12 @@ def _figure_search_contents(figures: list[dict]) -> list[dict]:
             "number": figure["number"],
             "filename": figure.get("filename"),
             "text": (
-                f"[그림 {figure['number']}]\n"
+                f"[그림 {figure['number']}]\n{figure.get('marker') or ''}\n"
                 f"{figure.get('context', '').strip()}\n"
                 f"[그림 설명] {search_text}"
             ).strip(),
         })
     return contents
-
-
-def _decompress_bindata(raw: bytes) -> bytes:
-    try:
-        return zlib.decompress(raw, -15)
-    except zlib.error:
-        return raw
-
-
-def _binary_type(name: str, data: bytes) -> tuple[str, str, bool]:
-    suffix = Path(name).suffix.lower()
-    if data.startswith(b"\x89PNG\r\n\x1a\n"):
-        return ".png", "image/png", True
-    if data.startswith(b"\xff\xd8\xff"):
-        return ".jpg", "image/jpeg", True
-    if data.startswith(b"BM"):
-        return ".bmp", "image/bmp", True
-    if data.startswith((b"GIF87a", b"GIF89a")):
-        return ".gif", "image/gif", True
-    if data.startswith(b"\xd7\xcd\xc6\x9a"):
-        return ".wmf", "image/wmf", False
-    if data.startswith(b"%!PS-Adobe"):
-        return suffix or ".eps", "application/postscript", False
-    if data.startswith(b"\xd0\xcf\x11\xe0") or data[4:12] == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1":
-        return ".ole", "application/x-ole-storage", False
-    return suffix or ".bin", "application/octet-stream", False
-
-
-def _analysis_preview(data: bytes) -> tuple[bytes, str, int, int]:
-    with Image.open(io.BytesIO(data)) as opened:
-        image = ImageOps.exif_transpose(opened).convert("RGB")
-        width, height = image.size
-        image.thumbnail((2048, 2048), Image.Resampling.LANCZOS)
-        output = io.BytesIO()
-        image.save(output, "JPEG", quality=92, optimize=True)
-        return output.getvalue(), "image/jpeg", width, height
 
 
 def _extract_binaries(
@@ -354,6 +275,7 @@ def _extract_binaries(
     validation_text: str,
     figures_by_binary_id: dict[int, dict] | None = None,
     progress_callback: ProgressCallback | None = None,
+    native_binaries: list[dict] | None = None,
 ) -> tuple[list[dict], dict]:
     binary_dir = bundle_dir / "images"
     binary_dir.mkdir(parents=True, exist_ok=True)
@@ -363,178 +285,180 @@ def _extract_binaries(
     analyzed_count = 0
     music_count = 0
 
-    with olefile.OleFileIO(io.BytesIO(data)) as document:
-        names = sorted(
-            "/".join(parts)
-            for parts in document.listdir()
-            if parts and parts[0] == "BinData"
-        )
-        binaries = [
-            (stream_name, _decompress_bindata(document.openstream(stream_name).read()))
-            for stream_name in names
-        ]
-        raster_total = sum(1 for stream_name, binary in binaries if _binary_type(stream_name, binary)[2])
-        if progress_callback:
-            progress_callback({"step": "internal_images", "status": "processing", "completed": 0, "total": raster_total})
-        extracted_rasters = 0
-        analyzable_total = 0
-        prepared: list[tuple] = []
-        for stream_name, binary in binaries:
-            suffix, mime, is_raster = _binary_type(stream_name, binary)
-            preview_info = None
-            if is_raster:
-                try:
-                    preview_info = _analysis_preview(binary)
-                    width, height = preview_info[2], preview_info[3]
-                    if image_analyzer and width >= 96 and height >= 40 and width * height >= 12_000:
-                        analyzable_total += 1
-                except Exception:
-                    preview_info = None
-            prepared.append((stream_name, binary, suffix, mime, is_raster, preview_info))
-        if progress_callback:
-            progress_callback({"step": "image_analysis", "status": "pending" if analyzable_total else "complete", "completed": 0, "total": analyzable_total})
+    if native_binaries is None:
+        # Retained for low-level asset callers/tests; production uses rhwp bytes.
+        with olefile.OleFileIO(io.BytesIO(data)) as document:
+            binaries = [("/".join(parts), _decompress_bindata(document.openstream("/".join(parts)).read()), _bindata_id("/".join(parts)))
+                        for parts in sorted(document.listdir()) if parts and parts[0] == "BinData"]
+    else:
+        binaries = [(binary["filename"], Path(binary["storage_path"]), binary.get("binaryId", _bindata_id(binary["filename"])))
+                    for binary in native_binaries]
+    raster_total = 0
+    extracted_rasters = 0
+    analyzable_total = 0
+    prepared: list[tuple] = []
+    for stream_name, binary, binary_id in binaries:
+        if isinstance(binary, Path):
+            with binary.open("rb") as source:
+                header = source.read(512)
+        else:
+            header = binary[:512]
+        suffix, mime, is_raster = _binary_type(stream_name, header)
+        raster_total += int(is_raster)
+        preview_info = None
+        if is_raster:
+            try:
+                # Only dimensions are needed here. The shared recognizer reads
+                # the original pixels; decoding/resizing a second preview wastes RAM.
+                with Image.open(binary if isinstance(binary, Path) else io.BytesIO(binary)) as image:
+                    width, height = image.size
+                preview_info = (width, height)
+                if image_analyzer and (figures_by_binary_id or {}).get(binary_id) and width >= 96 and height >= 40 and width * height >= 12_000:
+                    analyzable_total += 1
+            except Exception:
+                preview_info = None
+        prepared.append((stream_name, binary, suffix, mime, is_raster, preview_info, binary_id))
+    if progress_callback:
+        progress_callback({"step": "internal_images", "status": "processing", "completed": 0, "total": raster_total})
+        progress_callback({"step": "image_analysis", "status": "pending" if analyzable_total else "complete", "completed": 0, "total": analyzable_total})
 
-        for order, (stream_name, binary, suffix, mime, is_raster, preview_info) in enumerate(prepared):
-            digest = hashlib.sha256(binary).hexdigest()
-            output_name = f"{Path(stream_name).stem}_{digest[:12]}{suffix}"
-            output_path = binary_dir / output_name
-            if not output_path.exists():
-                output_path.write_bytes(binary)
+    for order, (stream_name, binary, suffix, mime, is_raster, preview_info, binary_id) in enumerate(prepared):
+        if isinstance(binary, Path):
+            binary = binary.read_bytes()
+        digest = hashlib.sha256(binary).hexdigest()
+        output_name = f"{Path(stream_name).stem}_{digest[:12]}{suffix}"
+        output_path = binary_dir / output_name
+        if not output_path.exists():
+            output_path.write_bytes(binary)
 
-            analysis: dict = {}
-            binary_match = re.search(r"BIN(\d+)", Path(stream_name).stem, re.I)
-            binary_id = int(binary_match.group(1)) if binary_match else None
-            figure = (figures_by_binary_id or {}).get(binary_id) if binary_id is not None else None
-            width = height = None
-            if is_raster:
-                raster_count += 1
-                extracted_rasters += 1
-                if progress_callback:
-                    progress_callback({"step": "internal_images", "status": "complete" if extracted_rasters >= raster_total else "processing", "completed": extracted_rasters, "total": raster_total})
-                try:
-                    if preview_info is None:
-                        raise RuntimeError("이미지 미리보기를 생성하지 못함")
-                    preview, preview_mime, width, height = preview_info
-                    # 아이콘/선 조각은 원본만 보존하고 VLM 노이즈를 만들지 않는다.
-                    should_analyze = width >= 96 and height >= 40 and width * height >= 12_000
-                    if image_analyzer and should_analyze:
-                        if progress_callback:
-                            progress_callback({"step": "image_analysis", "status": "processing", "completed": analyzed_count, "total": analyzable_total, "current": Path(stream_name).name})
-                        analysis_path = output_path.with_suffix(output_path.suffix + ".analysis.json")
+        analysis: dict = {}
+        figure = (figures_by_binary_id or {}).get(binary_id) if binary_id is not None else None
+        if figure and not is_raster:
+            if mime in {"image/wmf", "image/emf", "image/svg+xml", "application/postscript"}:
+                analysis = {"status": "skipped", "skipReason": "vector_analysis_disabled"}
+            else:
+                analysis = {"requiresReview": True, "reviewReason": "unsupported_image_format"}
+        width = height = None
+        if is_raster:
+            raster_count += 1
+            extracted_rasters += 1
+            if progress_callback:
+                progress_callback({"step": "internal_images", "status": "complete" if extracted_rasters >= raster_total else "processing", "completed": extracted_rasters, "total": raster_total})
+            try:
+                if preview_info is None:
+                    raise RuntimeError("이미지 미리보기를 생성하지 못함")
+                width, height = preview_info
+                # 아이콘/선 조각은 원본만 보존하고 VLM 노이즈를 만들지 않는다.
+                should_analyze = bool(figure) and width >= 96 and height >= 40 and width * height >= 12_000
+                if image_analyzer and should_analyze:
+                    if progress_callback:
+                        progress_callback({"step": "image_analysis", "status": "processing", "completed": analyzed_count, "total": analyzable_total, "current": Path(stream_name).name})
+                    analysis_path = output_path.with_suffix(output_path.suffix + ".analysis.json")
+                    if digest not in analysis_cache:
+                        # Disk results depend on model settings, context and
+                        # nested crop availability. Reuse only within this
+                        # extraction, never a stale disabled/failed cache.
                         if digest not in analysis_cache:
-                            if analysis_path.exists():
-                                try:
-                                    cached_analysis = json.loads(analysis_path.read_text(encoding="utf-8"))
-                                    if isinstance(cached_analysis, dict):
-                                        analysis_cache[digest] = cached_analysis
-                                except (OSError, json.JSONDecodeError):
-                                    pass
-                            if digest not in analysis_cache:
-                                analysis_cache[digest] = image_analyzer(
-                                    preview,
-                                    preview_mime,
-                                    Path(stream_name).name,
-                                    str((figure or {}).get("context") or ""),
-                                )
-                                analysis_path.write_text(
-                                    json.dumps(analysis_cache[digest], ensure_ascii=False),
-                                    encoding="utf-8",
-                                )
-                        analysis = analysis_cache[digest]
-                        if analysis.get("kind") == "music_score":
-                            music = analysis.get("music") if isinstance(analysis.get("music"), dict) else {}
-                            candidates = re.findall(
-                                r"([가-힣 ]{2,12})\s*작사\s+([가-힣 ]{2,12})\s*작곡",
-                                validation_text,
+                            analysis_cache[digest] = _json_safe(image_analyzer(
+                                binary,
+                                mime,
+                                Path(stream_name).name,
+                                str((figure or {}).get("context") or ""),
+                            ))
+                            analysis_path.write_text(
+                                json.dumps(analysis_cache[digest], ensure_ascii=False),
+                                encoding="utf-8",
                             )
-                            if len(candidates) == 1:
-                                lyricist, composer = (
-                                    re.sub(r"\s+", "", value) for value in candidates[0]
-                                )
-                                raw_lyricist = re.sub(r"\s+", "", str(music.get("lyricist") or ""))
-                                raw_composer = re.sub(r"\s+", "", str(music.get("composer") or ""))
-                                contradictions = []
-                                if raw_lyricist and raw_lyricist != lyricist:
-                                    contradictions.append("lyricist")
-                                if raw_composer and raw_composer != composer:
-                                    contradictions.append("composer")
-                                music.update({
-                                    "lyricist": lyricist,
-                                    "composer": composer,
-                                    "notationStatus": "preserved_as_image",
+                    analysis = analysis_cache[digest]
+                    if analysis.get("kind") == "music_score":
+                        music = analysis.get("music") if isinstance(analysis.get("music"), dict) else {}
+                        candidates = re.findall(
+                            r"([가-힣 ]{2,12})\s*작사\s+([가-힣 ]{2,12})\s*작곡",
+                            validation_text,
+                        )
+                        if len(candidates) == 1:
+                            lyricist, composer = (
+                                re.sub(r"\s+", "", value) for value in candidates[0]
+                            )
+                            raw_lyricist = re.sub(r"\s+", "", str(music.get("lyricist") or ""))
+                            raw_composer = re.sub(r"\s+", "", str(music.get("composer") or ""))
+                            contradictions = []
+                            if raw_lyricist and raw_lyricist != lyricist:
+                                contradictions.append("lyricist")
+                            if raw_composer and raw_composer != composer:
+                                contradictions.append("composer")
+                            music.update({
+                                "lyricist": lyricist,
+                                "composer": composer,
+                                "notationStatus": "preserved_as_image",
+                            })
+                            analysis["music"] = music
+                            analysis["searchText"] = " ".join(
+                                value for value in (
+                                    str(music.get("title") or ""), lyricist, composer
+                                ) if value
+                            )
+                            if contradictions:
+                                analysis.update({
+                                    "requiresReview": True,
+                                    "reviewReason": "vlm_conflicts_with_hwp_text",
+                                    "contradictingFields": contradictions,
+                                    "correctedFromDocumentText": True,
                                 })
-                                analysis["music"] = music
-                                analysis["searchText"] = " ".join(
-                                    value for value in (
-                                        str(music.get("title") or ""), lyricist, composer
-                                    ) if value
-                                )
-                                if contradictions:
-                                    analysis.update({
-                                        "requiresReview": True,
-                                        "reviewReason": "vlm_conflicts_with_hwp_text",
-                                        "contradictingFields": contradictions,
-                                        "correctedFromDocumentText": True,
-                                    })
-                            else:
-                                analysis["searchText"] = ""
-                                analysis["requiresReview"] = True
-                                analysis["reviewReason"] = "music_context_not_unique"
                         else:
-                            analysis["searchText"] = "\n".join(
-                                value.strip()
-                                for value in (
-                                    str(analysis.get("ocrText") or ""),
-                                    str(analysis.get("description") or ""),
-                                )
-                                if value.strip()
-                            )
-                        if figure:
-                            analysis["figureNumber"] = figure["number"]
-                            analysis["documentContext"] = figure.get("context", "")
-                        analyzed_count += 1
-                        if progress_callback:
-                            progress_callback({"step": "image_analysis", "status": "complete" if analyzed_count >= analyzable_total else "processing", "completed": analyzed_count, "total": analyzable_total, "current": Path(stream_name).name})
-                        if analysis.get("kind") == "music_score":
-                            music_count += 1
-                except Exception as error:
-                    analysis = {"status": "failed", "error": f"{type(error).__name__}: {error}"}
+                            analysis["searchText"] = ""
+                            analysis["requiresReview"] = True
+                            analysis["reviewReason"] = "music_context_not_unique"
+                    else:
+                        analysis["searchText"] = analysis_text(analysis)
+                    if figure:
+                        analysis["figureNumber"] = figure["number"]
+                        analysis["documentContext"] = figure.get("context", "")
+                    analyzed_count += 1
+                    if progress_callback:
+                        progress_callback({"step": "image_analysis", "status": "complete" if analyzed_count >= analyzable_total else "processing", "completed": analyzed_count, "total": analyzable_total, "current": Path(stream_name).name})
+                    if analysis.get("kind") == "music_score":
+                        music_count += 1
+            except Exception as error:
+                analysis = {"status": "failed", "requiresReview": True, "error": f"{type(error).__name__}: {error}"}
+                if getattr(error, "diagnostics", None):
+                    analysis["failure"] = error.diagnostics
 
-            asset = {
-                "kind": "attachment_hwp_image" if is_raster else "attachment_hwp_binary",
-                "filename": Path(stream_name).name,
-                "storage_path": str(output_path),
-                "mime_type": mime,
-                "sha256": digest,
+        asset = {
+            "kind": "attachment_hwp_image" if is_raster else "attachment_hwp_binary",
+            "filename": Path(stream_name).name,
+            "storage_path": str(output_path),
+            "mime_type": mime,
+            "sha256": digest,
+            "width": width,
+            "height": height,
+            "analysis": analysis,
+            "binaryId": binary_id,
+            "figure": (
+                {
+                    "number": figure["number"],
+                    "label": figure["label"],
+                    "blockIndex": figure["blockIndex"],
+                    "cell": figure.get("cell"),
+                    "context": figure.get("context", ""),
+                    "matchMethod": figure["matchMethod"],
+                    "matchConfidence": figure["matchConfidence"],
+                }
+                if figure else None
+            ),
+            "order_idx": order,
+        }
+        assets.append(asset)
+        if figure:
+            figure.update({
+                "filename": asset["filename"],
+                "storagePath": asset["storage_path"],
+                "mimeType": asset["mime_type"],
+                "sha256": asset["sha256"],
                 "width": width,
                 "height": height,
                 "analysis": analysis,
-                "binaryId": binary_id,
-                "figure": (
-                    {
-                        "number": figure["number"],
-                        "label": figure["label"],
-                        "blockIndex": figure["blockIndex"],
-                        "cell": figure.get("cell"),
-                        "context": figure.get("context", ""),
-                        "matchMethod": figure["matchMethod"],
-                        "matchConfidence": figure["matchConfidence"],
-                    }
-                    if figure else None
-                ),
-                "order_idx": order,
-            }
-            assets.append(asset)
-            if figure:
-                figure.update({
-                    "filename": asset["filename"],
-                    "storagePath": asset["storage_path"],
-                    "mimeType": asset["mime_type"],
-                    "sha256": asset["sha256"],
-                    "width": width,
-                    "height": height,
-                    "analysis": analysis,
-                })
+            })
 
     stats = {
         "binaryCount": len(assets),
@@ -547,171 +471,148 @@ def _extract_binaries(
     return assets, stats
 
 
-def extract_hwp_structured(
-    data: bytes,
-    filename: str,
-    *,
-    secondary_text: str,
-    assets_root: Path,
-    image_analyzer: ImageAnalyzer | None = None,
-    acceptance_threshold: float = 0.94,
-    progress_callback: ProgressCallback | None = None,
-) -> dict:
-    """HWP를 구조화하고 재현 가능한 artifact bundle로 보관한다."""
+def _prepare_figures(blocks: list[dict], source_digest: str | None = None) -> list[dict]:
+    leaves = [b for b in walk_blocks(blocks) if b.get("type") != "table"]
+    figures = []
+    for index, block in enumerate(leaves):
+        if block.get("type") != "image_reference":
+            continue
+        number = len(figures) + 1
+        block["text"] = f"[그림 {number}]"
+        before = _nearest_context(leaves, index, -1)
+        after = _nearest_context(leaves, index, 1)
+        source = block.get("source") or {}
+        cells = [p for p in source.get("path") or [] if p.get("kind") == "cell"]
+        marker = f"[그림 {number} · {source_digest[:12]}]" if source_digest else block["text"]
+        figure = {"number": number, "label": f"그림 {number}", "marker": marker,
+                  "binaryId": block.get("binaryId"), "blockIndex": index,
+                  "cell": cells[-1] if cells else None, "source": source,
+                  "crop": block.get("crop"), "matchMethod": "rhwp_bin_data_id", "matchConfidence": 1.0,
+                  "context": "\n".join(part for part in (
+                      f"[앞 문맥] {before}" if before else "", f"[뒤 문맥] {after}" if after else "") if part)}
+        figures.append(figure)
+    return figures
+
+
+def _render_document(blocks, figures, filename, digest, native):
+    from office_engine.blocks import from_native_hwp,build
+    from extractors.hwp_charts import chart_metadata_text,chart_data_text
+    document=build(from_native_hwp(blocks,digest,figures,chart_text=lambda n:chart_metadata_text(n)+'\n'+chart_data_text(n)),filename=filename,source_digest=digest,
+        page_count=native.get('page_count'),page_basis=native.get('page_basis'),pagination_status='computed_unverified',page_mapping_version=REVISION)
+    return document['text'],document
+
+
+def extract_hwp_structured(data: bytes, filename: str, *, secondary_text: str | None = None,
+                           assets_root: Path, image_analyzer: ImageAnalyzer | None = None,
+                           acceptance_threshold: float = 0.94,
+                           progress_callback: ProgressCallback | None = None) -> dict:
+    """Common HWP/HWPX path; original facts and generated descriptions stay ordered."""
     digest = hashlib.sha256(data).hexdigest()
-    bundle_dir = assets_root / "hwp" / digest
-    bundle_dir.mkdir(parents=True, exist_ok=True)
-    original_path = bundle_dir / _safe_name(filename)
+    bundle = assets_root / "hwp" / digest
+    bundle.mkdir(parents=True, exist_ok=True)
+    original_path = bundle / _safe_name(filename)
     original_path.write_bytes(data)
-
-    with tempfile.NamedTemporaryFile(suffix=".hwp") as source:
-        source.write(data)
-        source.flush()
-        document = syhwp.open(source.name)
-        picture_ids = _picture_bindata_ids(source.name)
-
-    blocks = [_block_dict(block) for block in document.blocks]
-    figures = _number_figure_placements(blocks, picture_ids)
-    figures_by_binary_id = {
-        int(figure["binaryId"]): figure
-        for figure in figures
-        if figure.get("binaryId") is not None
-    }
-    markdown = _number_markdown_figures(
-        _unicode_scalar_text(document.markdown.strip()), len(figures)
-    )
-    source_primary_text = _unicode_scalar_text(document.text.strip())
-    primary_text = _number_markdown_figures(
-        source_primary_text, len(figures)
-    )
+    native = read_document(data, filename, bundle / "native")
+    blocks = native["blocks"]
+    from extractors.hwp_charts import prepare_chart_contexts
+    prepare_chart_contexts(blocks, digest)
+    source_text = original_text(blocks)
+    figures = _prepare_figures(blocks, digest)
     if progress_callback:
         progress_callback({"step": "document_structure", "status": "complete"})
-    binary_assets, binary_stats = _extract_binaries(
-        data,
-        bundle_dir,
-        image_analyzer,
-        source_primary_text,
-        figures_by_binary_id,
-        progress_callback,
-    )
-    # 이미지 분석이 끝난 뒤에만 원래 그림 위치에 검수된 설명을 삽입한다.
-    # 그림별 독립 검색 청크는 _figure_search_contents에서 별도로 유지한다.
-    markdown = _insert_figure_descriptions(markdown, figures, markdown=True)
-    primary_text = _insert_figure_descriptions(primary_text, figures, markdown=False)
-    figure_contents = _figure_search_contents(figures)
-    conversion = convert_hwp_to_hwpx(data)
-    converted_path: Path | None = None
-    hwpx_validation = {
-        "status": conversion["status"],
-        "reason": conversion.get("reason"),
-    }
-    if conversion["status"] == "converted":
-        converted_data = conversion["data"]
-        converted_path = bundle_dir / "validation.hwpx"
-        converted_path.write_bytes(converted_data)
-        with tempfile.NamedTemporaryFile(suffix=".hwpx") as converted_source:
-            converted_source.write(converted_data)
-            converted_source.flush()
-            converted_document = syhwp.open(converted_source.name)
-        converted_text = _unicode_scalar_text(converted_document.text.strip())
-        hwpx_validation.update({
-            "bytes": len(converted_data),
-            "textTokenF1": round(_counter_f1(source_primary_text, converted_text), 6),
-            "textCharacters": len(converted_text),
-            "paragraphCount": len(converted_document.paragraphs),
-            "tableCount": len(converted_document.tables),
-            "imageReferenceCount": sum(
-                isinstance(block, syhwp.Image) for block in converted_document.blocks
-            ),
-        })
-
-    table_blocks = [block for block in blocks if block["type"] == "table"]
-    cells = [cell for table in table_blocks for cell in table["cells"]]
-    valid_cells = sum(
-        1
-        for table in table_blocks
-        for cell in table["cells"]
-        if (
-            0 <= cell["row"] < table["rows"]
-            and 0 <= cell["column"] < table["columns"]
-            and cell["rowSpan"] >= 1
-            and cell["columnSpan"] >= 1
-        )
-    )
-    # 셀이 없는 표도 정상이므로, 파싱된 셀의 좌표 범위만 검증한다.
-    table_integrity = valid_cells / len(cells) if cells else 1.0
-    text_agreement = _counter_f1(source_primary_text, secondary_text)
-    length_ratio = (
-        min(len(source_primary_text), len(secondary_text))
-        / max(1, max(len(source_primary_text), len(secondary_text)))
-    )
-    quality_score = (
-        text_agreement * 0.65
-        + length_ratio * 0.15
-        + table_integrity * 0.10
-        + binary_stats["binaryExtractionRatio"] * 0.10
-    )
-    if conversion["status"] == "converted":
-        quality_score = quality_score * 0.8 + hwpx_validation["textTokenF1"] * 0.2
-    conversion_discrepancy = (
-        conversion["status"] == "failed"
-        or (
-            conversion["status"] == "converted"
-            and hwpx_validation["textTokenF1"] < acceptance_threshold
-        )
-    )
-    review_required = quality_score < acceptance_threshold or conversion_discrepancy
-
-    quality = {
-        "status": "review_required" if review_required else "accepted",
-        "score": round(quality_score, 6),
-        "acceptanceThreshold": acceptance_threshold,
-        "textTokenF1": round(text_agreement, 6),
-        "textLengthRatio": round(length_ratio, 6),
-        "tableIntegrity": round(table_integrity, 6),
-        "primaryTextCharacters": len(source_primary_text),
-        "secondaryTextCharacters": len(secondary_text),
-        "paragraphCount": sum(block["type"] == "paragraph" for block in blocks),
-        "tableCount": len(table_blocks),
-        "tableCellCount": len(cells),
-        "equationCount": sum(block["type"] == "equation" for block in blocks),
-        "imageReferenceCount": sum(block["type"] == "image_reference" for block in blocks),
-        **binary_stats,
-        "hwpToHwpx": hwpx_validation,
-    }
-
-    structure = _json_safe({
-        "schemaVersion": "codmes-hwp-1",
-        "source": {
-            "filename": filename,
-            "sha256": digest,
-            "bytes": len(data),
-            "format": document.format,
-            "formatVersion": document.version,
-        },
-        "quality": quality,
-        "blocks": blocks,
-        "binaries": binary_assets,
-        "figures": figures,
-    })
-    markdown_path = bundle_dir / "document.md"
-    structure_path = bundle_dir / "document.json"
+    grouped = {}
+    for figure in figures:
+        grouped.setdefault(figure.get("binaryId"), []).append(figure)
+    representatives = {}
+    for binary_id, placements in grouped.items():
+        representatives[binary_id] = {**placements[0], "context": "\n".join(
+            dict.fromkeys(f["context"] for f in placements if f.get("context")))[:1800]}
+    assets, stats = _extract_binaries(data, bundle, image_analyzer, source_text,
+                                    representatives, progress_callback, native.get("binaries") or [])
+    by_id = {a.get("binaryId"): a for a in assets}
+    expanded = []
+    for asset in assets:
+        placements = grouped.get(asset.get("binaryId")) or []
+        if not placements:
+            expanded.append(asset)
+        for figure in placements:
+            analysis = asset.get("analysis") or {}
+            figure.update(filename=asset["filename"], storagePath=asset["storage_path"],
+                          mimeType=asset["mime_type"], sha256=asset["sha256"],
+                          width=asset["width"], height=asset["height"], analysis=analysis)
+            expanded.append({**asset, "figure": {k: v for k, v in figure.items() if k != "analysis"},
+                             "order_idx": len(expanded)})
+    external = {item["binaryId"]: item for item in native.get("external_references") or []}
+    for figure in figures:
+        if figure.get("binaryId") not in by_id:
+            reference = external.get(figure.get("binaryId"))
+            figure["analysis"] = {"requiresReview": True, "reviewReason": "external_image_not_embedded" if reference else "missing_image_binary"}
+            if reference:
+                figure["externalReference"] = reference
+    for parent in list(expanded):
+        for child in (parent.get("analysis") or {}).get("derived_assets") or []:
+            expanded.append({**child, "figure": {**(child.get("figure") or {}),
+                            "parentBinaryId": parent.get("binaryId")}})
+    markdown, document = _render_document(blocks, figures, filename, digest, native)
+    table_blocks = [b for b in walk_blocks(blocks) if b.get("type") == "table"]
+    cells = [c for b in table_blocks for c in b.get("cells") or []]
+    valid = sum(0 <= c["row"] < b["rows"] and 0 <= c["column"] < b["columns"]
+                and 1 <= c["rowSpan"] <= b["rows"] - c["row"]
+                and 1 <= c["columnSpan"] <= b["columns"] - c["column"]
+                for b in table_blocks for c in b.get("cells") or [])
+    integrity = valid / len(cells) if cells else 1.0
+    agreement = _counter_f1(source_text, secondary_text) if secondary_text is not None else None
+    failed_images = [f for f in figures if (f.get("analysis") or {}).get("requiresReview")
+                     or (f.get("analysis") or {}).get("status") in {"failed", "partial", "blocked"}]
+    unsupported = [b for b in walk_blocks(blocks) if b.get("type") == "unsupported_control"]
+    charts = [b for b in walk_blocks(blocks) if b.get("type") == "chart"]
+    failed_chart_data = [b for b in charts if b.get("dataStatus") != "parsed"]
+    failed_chart_metadata = [b for b in charts if b.get("metadataStatus") != "parsed"]
+    context_charts = [b for b in charts if b.get("contextStatus") == "requires_context"]
+    failed_charts = [b for b in charts if b.get("dataStatus") != "parsed" or b.get("metadataStatus") != "parsed" or b.get("contextStatus") == "requires_context"]
+    embedded_objects = [b for b in walk_blocks(blocks) if b.get("type") == "embedded_object"]
+    reasons = []
+    if agreement is not None and agreement < acceptance_threshold:
+        reasons.append("hwp_cross_validation_below_threshold")
+    if integrity < 1.0 or unsupported:
+        reasons.append("hwp_structure_requires_review")
+    if failed_images:
+        reasons.append("image_analysis_requires_review")
+    if failed_chart_data:
+        reasons.append("chart_data_requires_review")
+    if failed_chart_metadata:
+        reasons.append("chart_metadata_requires_review")
+    if context_charts:
+        reasons.append("chart_context_requires_review")
+    if embedded_objects:
+        reasons.append("embedded_object_requires_review")
+    quality = {"engine": "rhwp", "coreVersion": native.get("core_version"), "revision": REVISION,
+               "status": "review_required" if reasons else "accepted", "score": agreement,
+               "acceptanceThreshold": acceptance_threshold, "textTokenF1": agreement,
+               "validationStatus": "raw_text_compared" if agreement is not None else "structure_only",
+               "primaryTextCharacters": len(source_text), "tableIntegrity": integrity,
+               "tableCount": len(table_blocks), "tableCellCount": len(cells),
+               "paragraphCount": sum(b.get("type") == "paragraph" for b in walk_blocks(blocks)),
+               "imageReferenceCount": len(figures), "imageReviewCount": len(failed_images),
+               "vectorSkippedReferenceCount": sum((f.get("analysis") or {}).get("skipReason") == "vector_analysis_disabled" for f in figures),
+               "chartCount": len(charts), "chartReviewCount": len(failed_charts),
+               "chartDataReviewCount": len(failed_chart_data), "chartMetadataReviewCount": len(failed_chart_metadata),
+               "chartContextReviewCount": len(context_charts),
+               "embeddedObjectReviewCount": len(embedded_objects),
+               "unsupportedControlCount": len(unsupported), "reviewReasons": reasons, **stats}
+    structure = {"schemaVersion": "codmes-hwp-2", "source": {"filename": filename, "sha256": digest,
+                 "bytes": len(data), "format": document["format"], "formatVersion": native.get("format_version")},
+                 "quality": quality, "blocks": blocks, "figures": figures, "binaries": expanded,
+                 "document": document}
+    structure_path, markdown_path = bundle / "document.json", bundle / "document.md"
+    with structure_path.open("w", encoding="utf-8") as output:
+        json.dump(structure, output, ensure_ascii=False)
     markdown_path.write_text(markdown, encoding="utf-8")
-    structure_path.write_text(
-        json.dumps(structure, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
-
-    return {
-        "markdown": markdown,
-        "primary_text": primary_text,
-        "quality": quality,
-        "review_required": review_required,
-        "bundle_dir": str(bundle_dir),
-        "original_path": str(original_path),
-        "markdown_path": str(markdown_path),
-        "structure_path": str(structure_path),
-        "converted_hwpx_path": str(converted_path) if converted_path else None,
-        "binary_assets": binary_assets,
-        "figure_contents": figure_contents,
-    }
+    return {"markdown": markdown, "primary_text": source_text, "quality": quality,
+            "review_required": bool(reasons), "review_reasons": reasons, "bundle_dir": str(bundle),
+            "original_path": str(original_path), "structure_path": str(structure_path),
+            "markdown_path": str(markdown_path), "binary_assets": expanded, "document": document,
+            "figure_contents": _figure_search_contents(figures) + [fragment for figure in figures
+                                if not (figure.get("analysis") or {}).get("requiresReview")
+                                   or (figure.get("analysis") or {}).get("safePartial")
+                                for fragment in (figure.get("analysis") or {}).get("figure_contents") or []]}

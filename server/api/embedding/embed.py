@@ -2,6 +2,7 @@ import re
 from typing import Any
 from api.runtime_settings import load_settings
 from model import get_embeddings, local_inference_slot
+from extractors.atomic_blocks import atomic_ranges, chunk_ranges
 
 
 # Server Manager 설정이 없을 때 사용하는 기본값. 실제 실행값은
@@ -10,96 +11,36 @@ CHUNK_SIZE = 280
 CHUNK_OVERLAP = 80
 
 
-def _line_at(content: str, pos: int) -> str:
-    line_start = content.rfind("\n", 0, pos)
-    line_end = content.find("\n", pos)
-    if line_end == -1:
-        line_end = len(content)
-    return content[line_start + 1:line_end].strip()
-
-
-def _last_marker_line(content: str, marker: str, before: int) -> tuple[int, str]:
-    pos = content.rfind(marker, 0, before)
-    if pos == -1:
-        return -1, ""
-    return pos, _line_at(content, pos)
-
-
-def _table_context_prefix(content: str, start: int, end: int, chunk: str) -> str:
-    """청킹 경계로 잘린 엑셀/PDF 표 조각 앞에 출처와 헤더를 보강."""
-    table_header_marker = "[표 헤더]"
-    table_row_marker = "[행]"
-    sheet_marker = "[Sheet:"
-    sheet_end_marker = "[End Sheet:"
-    if table_header_marker in chunk:
-        return ""
-
-    header_pos, header_line = _last_marker_line(content, table_header_marker, start)
-    if header_pos == -1:
-        return ""
-
-    end_pos = content.rfind(sheet_end_marker, 0, start)
-    if end_pos > header_pos:
-        return ""
-
-    # 지금 chunk가 표 데이터 근처일 때만 보강한다. 문서 뒤쪽 일반 본문에
-    # 마지막 표 헤더가 계속 붙는 것을 막기 위한 방어 조건.
-    last_row_pos = content.rfind(table_row_marker, 0, end)
-    if last_row_pos < header_pos:
-        return ""
-
-    _, sheet_line = _last_marker_line(content, sheet_marker, start)
-    lines = []
-    if sheet_line:
-        lines.append(sheet_line)
-    pdf_pos, pdf_line = _last_marker_line(content, "[PDF ", start)
-    if pdf_pos != -1 and " 표 " in pdf_line and pdf_pos <= header_pos:
-        lines.append(pdf_line)
-    lines.append(header_line)
-    return "\n".join(lines) + "\n"
-
-
-def _figure_context_prefix(content: str, start: int, chunk: str) -> str:
-    """그림 설명이 청킹 경계에서 번호와 갈라지면 해당 번호를 복원한다."""
-    marker_pattern = r"\[(?:본문\s+)?그림\s+\d+\]"
-    if "[그림 설명]" not in chunk or re.search(marker_pattern, chunk):
-        return ""
-    matches = list(re.finditer(marker_pattern, content[:start]))
-    if not matches:
-        return ""
-    marker = matches[-1]
-    # 다른 문단의 오래된 그림 번호가 잘못 전파되지 않게 경계 근처만 복원한다.
-    if start - marker.start() > 700:
-        return ""
-    return marker.group(0) + "\n"
-
-
-def _choose_chunk_end(content: str, start: int, target_end: int, n: int, chunk_size: int) -> int:
-    """가능하면 줄 끝에서 청크를 끊어 표 행이 반으로 갈리는 일을 줄인다."""
-    if target_end >= n:
-        return n
-
-    min_end = start + int(chunk_size * 0.6)
-    newline = content.rfind("\n", start + 1, target_end)
-    if newline >= min_end:
-        return newline + 1
-    return target_end
-
-
-def _choose_chunk_start(content: str, proposed_start: int, n: int, overlap: int) -> int:
-    """overlap 지점이 줄 중간이면 다음 줄 시작으로 이동한다."""
-    if proposed_start <= 0 or proposed_start >= n:
-        return max(0, min(proposed_start, n))
-    if content[proposed_start - 1] == "\n":
-        return proposed_start
-    newline = content.find("\n", proposed_start, min(n, proposed_start + overlap + 1))
-    if newline != -1:
-        return newline + 1
-    return proposed_start
+def _chart_context_prefix(spans: list[dict], chunk: str) -> str:
+    """Attach source captions and surrounding context to a complete chart."""
+    contexts = {}
+    for span in spans:
+        context = span.get("chart_context") or {}
+        # Native HWP retains the complete chart along with its nearby source context.
+        context = context.get("chartContext") or context
+        if context.get("id"):
+            contexts.setdefault(context["id"], context)
+    parts = []
+    for identity, context in contexts.items():
+        lines = []
+        metadata = str(context.get("metadataText") or "")
+        if metadata and metadata not in chunk:
+            lines.append(metadata)
+        for key, label in [("before", "앞 원문"), ("after", "뒤 원문")]:
+            text = str((context.get(key) or {}).get("text") or "")
+            if text and text not in chunk:
+                lines.append(f"[{label}] {text}")
+        for caption in context.get("captions") or []:
+            text = str(caption.get("text") or "")
+            if text and text not in chunk:
+                lines.append(f"[차트 캡션 원문] {text}")
+        if lines:
+            parts.append(f"[차트 원문 문맥 · {identity}]\n" + "\n".join(lines) + "\n")
+    return "".join(parts)
 
 
 def chunk_text(content: str, chunk_size: int = CHUNK_SIZE, overlap: int = CHUNK_OVERLAP) -> list[str]:
-    """줄 경계와 표 문맥을 고려해 텍스트를 청킹."""
+    """Split prose while keeping each table and figure intact, even above size."""
     if not content:
         return []
 
@@ -107,20 +48,13 @@ def chunk_text(content: str, chunk_size: int = CHUNK_SIZE, overlap: int = CHUNK_
 
     if not content:
         return []
+    if chunk_size < 1 or overlap < 0 or overlap >= chunk_size:
+        raise ValueError("청크 크기는 양수이고 overlap은 청크 크기보다 작아야 합니다.")
     chunks: list[str] = []
-    start = 0
-    n = len(content)
-    while start < n:
-        end = _choose_chunk_end(content, start, start + chunk_size, n, chunk_size)
+    protected = atomic_ranges(content)
+    for start, end in chunk_ranges(content, chunk_size, overlap, protected=protected):
         chunk = content[start:end]
-        prefixes = (
-            _table_context_prefix(content, start, min(end, n), chunk)
-            + _figure_context_prefix(content, start, chunk)
-        )
-        chunks.append(prefixes + chunk if prefixes else chunk)
-        if end >= n:
-            break
-        start = _choose_chunk_start(content, max(0, end - overlap), n, overlap)
+        chunks.append(chunk)
     return chunks
 
 
@@ -150,18 +84,21 @@ def embed_chunks(content: str) -> list[tuple[int, str, list[float]]]:
 
 def prepare_document_chunks(
     title: str,
-    body_content: str,
+    body_content: str | dict,
     attachment_contents: list[dict] | None = None,
     *,
     chunk_size: int = CHUNK_SIZE,
     chunk_overlap: int = CHUNK_OVERLAP,
+    include_provenance: bool = False,
 ) -> list[tuple[int, str, str, str | None]]:
     """문서 전체를 body/attachment 단위로 분리해 임베딩 입력을 만든다."""
 
+    if include_provenance:
+        return _prepare_source_chunks(title, body_content, attachment_contents or [], chunk_size, chunk_overlap)
     attachment_contents = attachment_contents or []
 
     title = (title or "").strip()
-    body_content = (body_content or "").strip()
+    body_content = (body_content.get("text","") if isinstance(body_content,dict) else body_content or "").strip()
 
     chunk_inputs: list[dict[str, Any]] = []
 
@@ -182,7 +119,7 @@ def prepare_document_chunks(
 
         figure_match = re.search(r"\[(?:본문\s+)?그림\s+\d+\]", text)
         is_figure = att.get("type") in {
-            "attachment_hwp_figure", "attachment_figure", "body_figure",
+            "attachment_hwp_figure", "attachment_figure", "body_figure", "attachment_image",
         }
         chunk_inputs.append({
             "chunk_type": "body_figure" if att.get("type") == "body_figure" else "attachment",
@@ -193,6 +130,7 @@ def prepare_document_chunks(
                 if is_figure and figure_match
                 else None
             ),
+            "independent_figure": is_figure,
         })
 
     results: list[tuple[int, str, str, str | None]] = []
@@ -207,6 +145,8 @@ def prepare_document_chunks(
 
         # 꼬리표를 합치지 않은 순수한 본문 텍스트 기준 분할
         chunks = chunk_text(text, chunk_size=chunk_size, overlap=chunk_overlap)
+        if item.get("independent_figure"):
+            chunks = [text]
         if figure_marker:
             chunks = [
                 chunk if figure_marker in chunk else f"{figure_marker}\n{chunk}"
@@ -237,12 +177,59 @@ def prepare_document_chunks(
     return results
 
 
+def _prepare_source_chunks(title, body, attachments, size, overlap):
+    from extractors.source_document import build_document, source_units
+    if size < 1 or overlap < 0 or overlap >= size:
+        raise ValueError("청크 크기는 양수이고 overlap은 청크 크기보다 작아야 합니다.")
+    body_document=body if isinstance(body,dict) else build_document(body or "", format_name="html")
+    body=body_document["text"]
+    inputs = [("body", None, body_document)]
+    for att in attachments:
+        text = str(att.get("text") or "")
+        # Inline figures already live in the ordered body. Do not duplicate
+        # them as unrelated attachments after that body.
+        if att.get("type") == "body_figure" and text and any(marker in (body or "") for marker in re.findall(r"\[(?:본문\s+)?그림\s+\d+(?:\s*·[^\]]+)?\]", text)):
+            continue
+        document = att.get("document") or build_document(text, filename=att.get("name") or "")
+        if att.get("type") in {"attachment_figure", "attachment_hwp_figure", "body_figure", "attachment_image"}:
+            document = {**document, "independent_figure": True}
+        inputs.append(("body_figure" if att.get("type") == "body_figure" else "attachment", att.get("name"), document))
+    result = []
+    for kind, name, document in inputs:
+        for text, source in source_units(document):
+            protected = atomic_ranges(text, source["spans"], whole=document.get("independent_figure", False))
+            for start, end in chunk_ranges(text, size, overlap, protected=protected):
+                value = text[start:end]
+                if value.strip():
+                    spans = []
+                    for span in source["spans"]:
+                        a, b = max(start, span["start"]), min(end, span["end"])
+                        if b > a:
+                            spans.append({**{k:v for k,v in span.items() if k not in {"start", "end", "source_start"}},
+                                          "start": a-start, "end": b-start,
+                                          "source_start": span["source_start"]+a-span["start"],
+                                          "source_end": span["source_start"]+b-span["start"]})
+                    prefixes = _chart_context_prefix(spans, value)
+                    if document.get("independent_figure"):
+                        marker = next((s.get("figure_marker") for s in source["spans"] if s.get("figure_marker")), None)
+                        if marker and marker not in value and marker not in prefixes:
+                            prefixes += marker + "\n"
+                    prefix = (f"[공지 제목: {title.strip()}]\n" if title and title.strip() else "") + prefixes
+                    metadata = {**source, "spans": spans, "content_offset": len(prefix), "content_length": len(value)}
+                    starts = [s["page_start"] for s in spans if s.get("page_start") is not None]
+                    ends = [s.get("page_end") or s["page_start"] for s in spans if s.get("page_start") is not None]
+                    if document.get("format") not in {"ppt", "pptx"}:
+                        metadata.update(page_start=min(starts) if starts else None, page_end=max(ends) if ends else None)
+                    result.append((len(result), prefix + value, kind, name, metadata))
+    return result
+
+
 def embed_document_chunks(
     title: str,
-    body_content: str,
+    body_content: str | dict,
     attachment_contents: list[dict] | None = None,
-) -> list[tuple[int, str, list[float], str, str | None]]:
-    """현재 런타임 설정으로 문서를 청킹하고 각 청크를 임베딩한다."""
+) -> list[tuple]:
+    """원문 청크를 보존하고 런타임 모델로 검색용 입력을 임베딩한다."""
     settings = load_settings().get("embedding", {})
     prepared = prepare_document_chunks(
         title,
@@ -250,18 +237,15 @@ def embed_document_chunks(
         attachment_contents,
         chunk_size=int(settings.get("chunk_size", CHUNK_SIZE)),
         chunk_overlap=int(settings.get("chunk_overlap", CHUNK_OVERLAP)),
+        include_provenance=True,
     )
     if not prepared:
         return []
-    texts = [chunk[1] for chunk in prepared]
+    from embedding.search_inputs import embed_prepared
     embedder = get_embeddings(settings)
     with local_inference_slot(str(settings.get("provider") or "")):
-        vectors = embedder.embed_documents(texts)
-    return [
-        (idx, text, vector, chunk_type, attachment_name)
-        for (idx, text, chunk_type, attachment_name), vector
-        in zip(prepared, vectors)
-    ]
+        return embed_prepared(prepared, embedder, dimension=int(settings["dimension"]))
+
 
 
 def embed_query(query: str) -> list[float]:

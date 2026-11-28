@@ -1,0 +1,8 @@
+<!doctype html><meta charset="utf-8"><style>body{min-width:0!important;min-height:0!important}#app{display:block!important}</style><div id="app"></div><p id="notice"></p><script type="module">
+import '/src/styles.css';
+import {mountNetworkSettings} from '/src/network-settings.ts';
+window.saved=[];
+let snapshot={settings:{port:8000},localUrl:'http://127.0.0.1:8000',clientUrls:['https://100.88.1.2:8443'],mcpUrls:['https://100.88.1.2:8443/api/mcp/'],apiRunning:true,gatewayRunning:true,certificatePath:"/test/caddy/pki/authorities/local/root.crt"};
+window.setNetworkState=changes=>Object.assign(snapshot,changes);
+await mountNetworkSettings(document.querySelector('#app'),{load:async()=>snapshot,save:async settings=>{window.saved.push(settings);if(window.fail)throw Error('포트 사용 중');snapshot={settings,localUrl:`http://127.0.0.1:${settings.port}`,clientUrls:['https://100.88.1.2:8443'],mcpUrls:[('https://100.88.1.2:8443')+'/api/mcp/'],apiRunning:true,gatewayRunning:true,certificatePath:"/test/caddy/pki/authorities/local/root.crt"};return snapshot},changed:async()=>{window.changed=true},notify:(message)=>document.querySelector('#notice').textContent=message});window.ready=true;
+</script>

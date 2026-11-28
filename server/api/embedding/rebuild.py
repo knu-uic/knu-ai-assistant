@@ -1,6 +1,8 @@
 """Blue-green builds for persistent, model-specific embedding datasets."""
 from __future__ import annotations
 
+import json
+
 from threading import Lock, Thread
 
 from db.pool import sync_pool
@@ -208,6 +210,8 @@ def _run_rebuild_body(
                 """
                 SELECT content_id, title, COALESCE(body_content, content, '')
                 FROM content
+                WHERE COALESCE(extra->>'retrieval_mode', '') <> 'curriculum_sql'
+                  AND NOT COALESCE(extra ? 'curriculum', false)
                 ORDER BY content_id
                 """
             ).fetchall()
@@ -216,14 +220,14 @@ def _run_rebuild_body(
             dataset_id, status="building", total_notices=len(notices),
             completed_notices=0, error=None,
         )
-        embedder = get_embeddings(target)
+        embedder = get_embeddings(target) if notices else None
 
         for completed, (notice_id, title, body_content) in enumerate(notices, start=1):
             with sync_pool.connection() as conn:
                 asset_rows = conn.execute(
                     """
-                    SELECT kind, filename, extracted_text, extra
-                    FROM content_asset
+                    SELECT a.kind, a.filename, a.extracted_text, a.extra, a.asset_id, b.sha256, a.source_url
+                    FROM content_asset a LEFT JOIN content_asset_blob b USING(asset_id)
                     WHERE content_id=%s AND COALESCE(extracted_text, '') <> ''
                     ORDER BY order_idx, asset_id
                     """,
@@ -236,31 +240,49 @@ def _run_rebuild_body(
                 attachment_contents,
                 chunk_size=int(target.get("chunk_size", 280)),
                 chunk_overlap=int(target.get("chunk_overlap", 80)),
+                include_provenance=True,
             )
-            texts = [row[1] for row in chunks]
-            vectors = embedder.embed_documents(texts) if texts else []
-            if any(len(vector) != int(target["dimension"]) for vector in vectors):
-                raise RuntimeError("선택한 출력 차원과 실제 임베딩 차원이 다릅니다.")
+            from db.documents import bind_chunk_source
+            assets = [(row[4], row[0], row[1], row[3], row[6], row[5])
+                      for row in asset_rows if len(row) > 6]
+            chunks = [(*row[:4], bind_chunk_source(row[4], assets)[0]) for row in chunks]
+            from embedding.search_inputs import embed_prepared
+            from model import local_inference_slot
+            with local_inference_slot(target['provider']):
+                indexed = embed_prepared(chunks, embedder, dimension=int(target['dimension']))
             with sync_pool.connection() as conn:
+                current = conn.execute("SELECT title,COALESCE(body_content,content,'') FROM content WHERE content_id=%s FOR UPDATE", (notice_id,)).fetchone()
+                current_assets = conn.execute("""SELECT a.kind,a.filename,a.extracted_text,a.extra,a.asset_id,b.sha256,a.source_url
+                    FROM content_asset a LEFT JOIN content_asset_blob b USING(asset_id)
+                    WHERE content_id=%s AND COALESCE(extracted_text,'')<>'' ORDER BY order_idx,asset_id""", (notice_id,)).fetchall()
+                if current != (title, body_content) or current_assets != asset_rows:
+                    raise RuntimeError('임베딩 준비 중 문서가 수정됐습니다. 데이터셋을 다시 생성하세요.')
                 conn.execute(
                     "DELETE FROM content_chunk WHERE content_id=%s AND embedding_dataset_id=%s",
                     (notice_id, dataset_id),
                 )
-                for row, vector in zip(chunks, vectors):
-                    conn.execute(
+                for row in indexed:
+                    vector = row[2]
+                    provenance = dict(row[5])
+                    segments = provenance.pop('_search_segments', [])
+                    parent = conn.execute(
                         """
                         INSERT INTO content_chunk
                             (content_id, chunk_idx, content, chunk_type,
                              attachment_name, embedding, embedding_provider,
-                             embedding_model, embedding_dimension, embedding_dataset_id)
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                             embedding_model, embedding_dimension, embedding_dataset_id, source_asset_id, provenance)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING chunk_id
                         """,
                         (
-                            notice_id, row[0], row[1], row[2], row[3], vector,
+                            notice_id, row[0], row[1], row[3], row[4], vector,
                             target["provider"], target["model"], target["dimension"],
                             dataset_id,
+                            provenance.get("asset_id"),
+                            json.dumps(provenance, ensure_ascii=False),
                         ),
-                    )
+                    ).fetchone()[0]
+                    from db.documents import insert_search_segments
+                    insert_search_segments(conn, parent, dataset_id, segments)
                 conn.execute(
                     """
                     UPDATE embedding_dataset
@@ -276,20 +298,23 @@ def _run_rebuild_body(
 
         with sync_pool.connection() as conn:
             total_chunks = conn.execute(
-                "SELECT count(*) FROM content_chunk WHERE embedding_dataset_id=%s",
-                (dataset_id,),
+                "SELECT count(*) FROM content_chunk WHERE embedding_dataset_id=%s", (dataset_id,)
             ).fetchone()[0]
+            failures = conn.execute(
+                "SELECT count(*) FROM content_chunk_search WHERE embedding_dataset_id=%s AND error IS NOT NULL", (dataset_id,)
+            ).fetchone()[0]
+            failure_message = f"검색 입력 {failures}개 임베딩 실패. 원문과 성공 벡터는 보존되었으며 기존 데이터셋을 유지합니다." if failures else None
             conn.execute(
-                """
-                UPDATE embedding_dataset
-                SET status='ready', completed_notices=%s, total_notices=%s,
-                    total_chunks=%s, error=NULL, completed_at=now(),
+                """UPDATE embedding_dataset
+                SET status=%s, completed_notices=%s, total_notices=%s,
+                    total_chunks=%s, error=%s, completed_at=now(),
                     last_synced_at=now(), updated_at=now()
-                WHERE embedding_dataset_id=%s
-                """,
-                (len(notices), len(notices), total_chunks, dataset_id),
+                WHERE embedding_dataset_id=%s""",
+                ('failed' if failures else 'ready', len(notices), len(notices), total_chunks, failure_message, dataset_id),
             )
             conn.commit()
+        if failures:
+            raise RuntimeError(failure_message)
         ensure_search_index(dataset_id, int(target["dimension"]))
         if activate_when_ready:
             activate_dataset(dataset_id, api_key=target.get("api_key", ""))
@@ -308,14 +333,21 @@ def _stored_attachment_contents(rows: list[tuple]) -> list[dict]:
     audit_kinds = {
         "attachment_hwp_structure", "attachment_hwp_markdown",
         "attachment_hwp_validation", "attachment_hwp_binary",
+        "attachment_page_view",
     }
     figure_kinds = {"attachment_hwp_image", "attachment_document_image"}
     result: list[dict] = []
-    for kind, filename, extracted_text, extra in rows:
+    documents = {row[1]: (row[3] or {}).get("document") for row in rows if isinstance(row[3], dict) and (row[3] or {}).get("document")}
+    for row in rows:
+        kind, filename, extracted_text, extra = row[:4]
         text = str(extracted_text or "").strip()
         if not text or kind in audit_kinds:
             continue
         metadata = extra if isinstance(extra, dict) else {}
+        if kind in figure_kinds and documents.get(metadata.get("parentAttachment")):
+            marker = (metadata.get("figure") or {}).get("marker")
+            if marker and any(b.get("figure_marker") == marker for b in documents[metadata["parentAttachment"]].get("blocks", [])):
+                continue
         if kind == "inline_image":
             result.append({
                 "name": f"__body__ · {filename or '본문 그림'}",
@@ -330,9 +362,15 @@ def _stored_attachment_contents(rows: list[tuple]) -> list[dict]:
                 "type": "attachment_figure",
             })
         else:
+            document = metadata.get("document")
+            if len(row) > 4:
+                from extractors.source_document import build_document
+                document = dict(document or build_document(text, filename=filename or ""))
+                document.update(asset_id=row[4], sha256=str(row[5]) if row[5] else document.get("sha256"), filename=filename)
             result.append({
                 "name": filename or "첨부파일",
                 "text": text,
                 "type": kind or "attachment",
+                **({"document": document} if document else {}),
             })
     return result

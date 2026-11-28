@@ -15,6 +15,9 @@ def test_related_figures_matches_document_reference_number():
         "filename": None,
         "description": None,
         "context": None,
+        "page_number": None,
+        "page_span": None,
+        "slide_number": None,
         "url": "/two",
     }]
 

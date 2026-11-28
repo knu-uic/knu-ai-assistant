@@ -1,5 +1,10 @@
 # 로컬 개발 서버 실행 가이드
 
+Server Manager로 최신 소스를 개발하려면 [독립 개발 환경](../../manager/README.md#개발-실행)의
+`npm run setup:dev` → `npm run tauri dev`를 우선 사용한다. 이 경로는 배포용 네이티브
+실행 도구와 별도 개발 DB를 쓰며 Docker/루트 `.venv`가 필요하지 않다.
+아래는 API/worker를 직접 띄우는 기존 `.venv`·Docker DB 개발 방식이다.
+
 네이티브 개발 기준(맥에서 직접 실행). `.env`는 `RUNTIME_ENV=local`.
 전체 기능(로그인·공지·챗봇·동기화)을 쓰려면 DB, Redis, API와 worker를 실행한다.
 
@@ -19,16 +24,16 @@
 
 ```bash
 # 1+2. db, redis (도커)
-cd ~/knu-ai-assistant/server/api
+cd server/api
 docker compose up -d db redis
 
 # 3. api — 새 터미널 (venv는 저장소 루트 .venv)
-cd ~/knu-ai-assistant/server/api
+cd server/api
 source ../../.venv/bin/activate
 python -m uvicorn api.main:app --port 8000
 
 # 4. worker — 새 터미널 (포털/LMS 동기화, 공지 크론 수집 담당)
-cd ~/knu-ai-assistant/server/api
+cd server/api
 source ../../.venv/bin/activate
 arq workers.arq_worker.WorkerSettings
 ```
@@ -39,7 +44,7 @@ arq workers.arq_worker.WorkerSettings
 
 ```bash
 # api / worker: 각 터미널에서 Ctrl+C
-cd ~/knu-ai-assistant/server/api
+cd server/api
 docker compose stop db redis    # 데이터는 pgdata 볼륨에 남는다
 ```
 
@@ -63,15 +68,15 @@ docker compose stop db redis    # 데이터는 pgdata 볼륨에 남는다
 ```sh
 # server/api에서 실행. DB와 Redis는 Manager의 기존 런타임으로 먼저 시작한다.
 ../../.venv/bin/python dev_manager.py inspect \
-  --data-root '/Users/user/Library/Application Support/kr.ac.kongju.knu-server-manager' \
+  --data-root "$HOME/Library/Application Support/kr.ac.kongju.knu-server-manager" \
   --runtime-root '/Applications/KNU Server Manager.app/Contents/Resources/runtime'
 
 # 새 터미널에서 각각 api, worker를 실행한다. Node.js 22+도 필요하다.
 ../../.venv/bin/python dev_manager.py api \
-  --data-root '/Users/user/Library/Application Support/kr.ac.kongju.knu-server-manager' \
+  --data-root "$HOME/Library/Application Support/kr.ac.kongju.knu-server-manager" \
   --runtime-root '/Applications/KNU Server Manager.app/Contents/Resources/runtime'
 ../../.venv/bin/python dev_manager.py worker \
-  --data-root '/Users/user/Library/Application Support/kr.ac.kongju.knu-server-manager' \
+  --data-root "$HOME/Library/Application Support/kr.ac.kongju.knu-server-manager" \
   --runtime-root '/Applications/KNU Server Manager.app/Contents/Resources/runtime'
 ```
 

@@ -1,0 +1,50 @@
+name: KNU native development verification
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'server/manager/**'
+      - 'server/api/**'
+      - '.github/workflows/knu-native-development.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  native-development:
+    runs-on: macos-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        working-directory: server/manager
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.23.1'
+      - name: Install LibreOffice
+        run: brew install --cask libreoffice
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: server/manager/src-tauri
+          cache-on-failure: true
+
+      - name: Prepare project-local native environment
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: npm run setup:dev
+
+      - name: Python inference lock and native recognizer ownership
+        run: npm run check:python-native
+      - name: Native Office structure, chart data and picture overlays
+        run: npm run check:office-native
+      - name: HWP/HWPX native reader, original order and chunk provenance
+        run: npm run check:hwp-native
+
+      - name: Unit and TypeScript tests
+        run: npm run check
+      - name: Fresh database, live source, packaged tools, clean shutdown
+        run: cargo test --manifest-path src-tauri/Cargo.toml native_development_smoke -- --ignored --nocapture
