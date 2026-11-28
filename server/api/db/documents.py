@@ -653,7 +653,6 @@ def insert_document(
         raise ValueError(f"Unknown category: {category!r}")
     posted_at = _clean_date(posted_at)
     from notice_metadata import NormalizedAudience, audience_rows, legacy_audience, with_source_department
-    provided_audience = NormalizedAudience.model_validate(_plain(audience)) if audience is not None else None
     content_sha256 = hashlib.sha256(content.encode("utf-8")).hexdigest()
     with sync_pool.connection() as conn:
         existing = conn.execute("SELECT n.content_id,e.content_id FROM content n LEFT JOIN content_editorial e USING(content_id) WHERE n.url=%s FOR UPDATE OF n", (url,)).fetchone()
@@ -661,7 +660,7 @@ def insert_document(
             return existing[0]
         source = conn.execute('SELECT department,name,kind FROM source WHERE source_id=%s',(source_id,)).fetchone()
         if source[2]=='notice':
-            normalized = provided_audience or legacy_audience(audiences)
+            normalized = NormalizedAudience.model_validate(_plain(audience)) if audience is not None else legacy_audience(audiences)
             normalized = with_source_department(normalized,source[0],source[1])
             extra = {**(extra or {}), 'notice_audience':normalized.model_dump(mode='json')}
             audiences = audience_rows(normalized)
