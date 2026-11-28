@@ -91,13 +91,33 @@ def test_strict_provider_schema_contains_no_open_ended_objects():
 
 
 
-def test_storage_boundary_rejects_invalid_canonical_grades_before_connecting(monkeypatch):
+def test_storage_boundary_rejects_invalid_canonical_grades_before_writing(monkeypatch):
+    from contextlib import contextmanager
     from db import documents
-    def unexpected():raise AssertionError('invalid model data reached DB')
-    monkeypatch.setattr(documents.sync_pool,'connection',unexpected)
-    with pytest.raises(ValidationError):
-        documents.insert_document(1,'https://test','공지','원문','수강',audience={**empty_audience(),'grade_scope':'specified','grades':['3학년']})
 
+    class Connection:
+        result = None
+
+        def execute(self, sql, _params):
+            if "SELECT n.content_id" in sql:
+                self.result = None
+            elif "SELECT department,name,kind" in sql:
+                self.result = ("공통", "학교 공지", "notice")
+            else:
+                pytest.fail("Invalid audience must not reach a write")
+            return self
+
+        def fetchone(self):
+            return self.result
+
+    @contextmanager
+    def connection():
+        yield Connection()
+
+    monkeypatch.setattr(documents.sync_pool, "connection", connection)
+    with pytest.raises(ValidationError):
+        documents.insert_document(1, "https://test", "공지", "원문", "수강",
+            audience={**empty_audience(), "grade_scope":"specified", "grades":["3학년"]})
 
 
 def test_free_text_qualifications_are_not_classification_fields():
