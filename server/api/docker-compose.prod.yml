@@ -92,9 +92,8 @@ services:
     networks:
       - bot_network
 
-  web:
-    build:
-      context: ../../client/web    # client/web/Dockerfile (node 빌드 → caddy 2-stage)
+  gateway:
+    image: caddy:2-alpine
     restart: always
     environment:
       KNU_SITE_ADDRESS: ${KNU_SITE_ADDRESS:?KNU_SITE_ADDRESS is required}
@@ -103,6 +102,7 @@ services:
       - "443:443"
       - "443:443/udp"
     volumes:
+      - ../deploy/Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data
       - caddy_config:/config
     depends_on:

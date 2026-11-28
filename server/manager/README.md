@@ -22,7 +22,7 @@ KNU plugin/server 운영자가 따로 배포하고 관리합니다.
 - `Tool` 메뉴에서 FastMCP 런타임이 실제 공개하는 도구, 그룹, 입력 JSON Schema와
   읽기/쓰기·파괴적 작업 여부 조회
 - API/worker 로그 조회
-- 창을 닫아도 메뉴 막대(macOS) 또는 system tray(Windows/Linux)에서 서버 계속 실행
+- 창을 닫아도 메뉴 막대(macOS)에서 서버 계속 실행
 - tray에서 Manager 열기, 서버 실행·종료, 앱 완전 종료 및 macOS Dock icon 선택 표시
 
 공주대 공식 포털 비밀번호는 저장하지 않으며, Manager는 공식 포털 계정을 수정·삭제하지 않습니다.
@@ -92,7 +92,7 @@ KNU_PYTHON_PATH=/path/to/python npm run tauri dev
 번들 빌드 머신에는 Node.js, Rust/Tauri, `uv`, JDK 21, C toolchain이
 필요하지만 완성된 설치본 사용자에게는 필요하지 않다.
 
-macOS·Linux에서 전용 native runtime을 먼저 빌드한다. 이 스크립트는
+macOS에서 전용 native runtime을 먼저 빌드한다. 이 스크립트는
 PostgreSQL 16.15, pgvector 0.8.6, Redis 7.2.15를 검증된 버전과
 체크섬/commit으로 고정하고, 현재 CPU에 종속되는 pgvector 최적화는
 비활성화한다.

@@ -1,0 +1,15 @@
+{$KNU_SITE_ADDRESS} {
+	encode gzip
+
+	handle /api/admin* {
+		respond "Not Found" 404
+	}
+
+	handle /api/* {
+		reverse_proxy api:8000
+	}
+
+	handle {
+		respond "Not Found" 404
+	}
+}

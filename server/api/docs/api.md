@@ -2,8 +2,7 @@
 
 공주대학교 공지와 학과 자료를 크롤링해 PostgreSQL/pgvector에 저장하고, 학생별 개인 모델이 KNU MCP 검색 도구를 호출하는 맞춤형 안내 서비스입니다.
 
-학생용 웹은 `client/web/`의 React/Vite 클라이언트이며 모바일 앱은 `client/mobile/`의
-Kotlin·Compose Multiplatform 프로젝트입니다. Codmes 플러그인은 별도 네이티브 Surface와
+학생용 Android 앱은 `client/mobile/`의 Kotlin·Compose Multiplatform 프로젝트입니다. Codmes 플러그인은 별도 네이티브 Surface와
 MCP를 사용합니다. `server/api/`는 이 클라이언트들이 공유하는 FastAPI 백엔드와
 Redis/ARQ 백그라운드 작업을 제공합니다. 운영 도구는 `server/manager/`에 있습니다.
 자세한 경계는 [architecture.md](architecture.md)를 참고합니다.
@@ -98,11 +97,11 @@ Redis/ARQ 백그라운드 작업을 제공합니다. 운영 도구는 `server/ma
 
 ## 실행 시작점과 실제 흐름
 
-로컬 개발은 DB·Redis를 Compose로 실행한 뒤 FastAPI, ARQ 워커, client/web/Vite를 각각 시작합니다.
+로컬 개발은 DB·Redis를 Compose로 실행한 뒤 FastAPI와 ARQ 워커를 시작합니다.
 
 ```text
-client/web/Vite
-  → /api 프록시
+KNU PICK Android
+  → Caddy HTTPS 게이트웨이
   → api/main.py (FastAPI)
      → db/retrieval
      → Redis → workers/arq_worker.py (ARQ: LMS·포털 동기화, 공지 폴링)
@@ -489,7 +488,7 @@ lms ps
 
 ## 로컬 실행
 
-DB·Redis만 Docker로 띄우고 FastAPI, ARQ 워커, client/web/Vite는 로컬에서 실행하는 방식입니다.
+DB·Redis만 Docker로 띄우고 FastAPI와 ARQ 워커는 로컬에서 실행합니다.
 
 ```bash
 docker compose up -d db redis
@@ -504,9 +503,6 @@ python3 -m uvicorn api.main:app --port 8000
 
 # 별도 터미널: Redis 잡 처리와 공지 폴링
 arq workers.arq_worker.WorkerSettings
-
-# 별도 터미널: client/web/Vite
-cd ../../client/web && npm run dev
 
 # LMS 동기화 (Canvas 계정 필요)
 python3 -m sync.lms_login --auto           # 세션 저장
@@ -543,7 +539,7 @@ Homebrew의 `openjdk@21`이 시스템 기본 Java보다 뒤에 잡히는 환경�
 docker compose up -d db redis
 ```
 
-제품 컨테이너 구성은 별도의 프로덕션 Compose를 사용합니다. API는 `Dockerfile.api`, 워커는 `Dockerfile`, 웹은 `client/web/`의 Caddy 이미지를 사용합니다.
+제품 컨테이너 구성은 별도의 프로덕션 Compose를 사용합니다. API는 `Dockerfile.api`, 워커는 `Dockerfile`, HTTPS 게이트웨이는 `server/deploy/Caddyfile`을 사용하는 Caddy 컨테이너입니다.
 
 ```bash
 docker compose -f docker-compose.prod.yml up --build
@@ -688,7 +684,6 @@ python3 -m pip install --dry-run -r requirements.txt
 - Docker에서 LM Studio를 쓰려면 호스트 LM Studio 서버가 켜져 있어야 합니다.
 - FastAPI 실행은 `python3 -m uvicorn api.main:app --port 8000`
 - ARQ 워커 실행은 `arq workers.arq_worker.WorkerSettings`
-- 웹 개발 서버 실행은 `cd ../../client/web && npm run dev`
 - 크롤링/적재 실행은 `python3 -m pipelines.ingest`
 - LMS 동기화 실행은 `python3 -m sync.lms_sync`
 - KNUIS 동기화 실행은 `python3 -m sync.knuis_sync`
