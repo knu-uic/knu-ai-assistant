@@ -76,8 +76,9 @@ def atomic_ranges(text, spans=(), *, whole=False):
 
     for pattern in (
         r"^(?:\[표 행 \d+\][^\n]*(?:\n|$))+",
+        r"^(?:\[PDF \d+페이지 표 \d+\]\n)?\[표 헤더\][^\n]*(?:\n\[행\][^\n]*)+",
         r"^\[(?P<label>(?:본문 )?그림 \d+)\][\s\S]*?^\[(?P=label) 끝\]",
-        r"^\[(?:본문 )?그림 \d+\]\n(?:[^\n]+\n)*?\[그림 설명\][^\n]*",
+        r"\[(?:본문 )?그림 \d+\]\n(?:[^\n]+\n)*?\[그림 설명\][^\n]*",
     ):
         ranges.extend((match.start(), match.end()) for match in re.finditer(pattern, text, re.MULTILINE))
     # An unfinished source table is kept intact to EOF, not split into rows.

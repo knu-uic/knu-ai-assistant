@@ -1,14 +1,11 @@
 """MinerU OCR is independent of the semantic figure VLM toggle."""
 import io
 import json
-import hashlib
 from pathlib import Path
-from unittest.mock import Mock
 
 import pymupdf
 import pytest
-from bs4 import BeautifulSoup
-from extractors import attachments, pdf_document
+from extractors import pdf_document
 from parsers import pdf_engine
 
 
@@ -26,10 +23,6 @@ def pdf_bytes(*, scan=False, stale_ocr=False, pages=1):
                 return output.tobytes()
         for _ in range(pages-1):source.new_page()
         return source.tobytes()
-
-
-def forbid_vlm(*args,**kwargs):
-    pytest.fail('Text/table extraction must never call a VLM')
 
 
 @pytest.fixture(autouse=True)
@@ -56,27 +49,18 @@ def content_with_picture():
             {'kind':'picture','bbox':[250,100,450,240]}]}
 
 
-def test_only_picture_crop_reaches_vlm_and_html_spans_survive(monkeypatch,tmp_path):
-    from embedding.search_inputs import projections
-    monkeypatch.setattr(pdf_engine,'extract_page',lambda *a,**k:content_with_picture())
-    seen=[]
-    def vlm(data,mime,prompt,**kwargs):
-        with __import__('PIL.Image',fromlist=['open']).open(io.BytesIO(data)) as image:seen.append(image.size)
-        assert '2026 3 4' not in prompt
-        assert kwargs['output_schema']['additionalProperties'] is False
-        return json.dumps({'kind':'diagram','include':True,'ocrText':'','description':'generated relationship','contextMatch':'supports'})
-    result=pdf_document.analyze_pdf(pdf_bytes(),'source.pdf',assets_root=tmp_path,vlm=vlm,visual_enabled=True)
-    soup=BeautifulSoup(result['text'],'html.parser')
-    assert seen==[(400,280)]
-    assert soup.select_one('[rowspan]')['rowspan']=='2'
-    assert soup.select_one('[colspan]')['colspan']=='2'
-    assert soup.description.get_text()=='generated relationship'
-    assert len(result['derived_assets'])==1
-    assert Path(result['derived_assets'][0]['storage_path']).is_file()
-    embedding='\n'.join(p['embedding_text'] for p in projections(result['text']))
-    assert '<ocr>' not in embedding and '<table>' not in embedding
-    assert "'quote'" in embedding and '<stdio.h>' in embedding
-
+def test_native_pdf_keeps_original_text_merged_cells_and_picture(monkeypatch, tmp_path):
+    monkeypatch.setattr(pdf_engine, 'extract_page', lambda *a, **k: content_with_picture())
+    result = pdf_document.analyze_pdf(pdf_bytes(), 'source.pdf', assets_root=tmp_path)
+    paragraph, table, picture = result['document']['blocks']
+    assert paragraph['text'] == "source 'quote' & <stdio.h>"
+    assert any(cell['rowspan'] == 2 for cell in table['table']['cells'])
+    assert any(cell['colspan'] == 2 for cell in table['table']['cells'])
+    assert picture['kind'] == 'figure' and picture['page_start'] == 1
+    asset, = result['derived_assets']
+    assert Path(asset['storage_path']).is_file()
+    assert (asset['width'], asset['height']) == (400, 280)
+    assert asset['analysis']['engine'] == 'source_image'
 
 def test_layout_table_overlap_and_full_page_picture_never_reach_vlm(monkeypatch):
     boxes=[{'boxclass':'table','x0':10,'y0':10,'x1':490,'y1':290,
@@ -92,43 +76,46 @@ def test_layout_table_overlap_and_full_page_picture_never_reach_vlm(monkeypatch)
 
 
 
-def test_picture_is_saved_without_generation_when_vlm_is_disabled(monkeypatch,tmp_path):
-    monkeypatch.setattr(pdf_engine,'extract_page',lambda *a,**k:content_with_picture())
-    result=pdf_document.analyze_pdf(pdf_bytes(),'source.pdf',assets_root=tmp_path,
-        vlm=forbid_vlm,visual_enabled=False)
-    assert len(result['figures'])==len(result['derived_assets'])==1
-    assert result['pages'][0]['metrics']['vlm_calls']==0
-    assert result['figures'][0]['analysis']['status']=='not_requested'
-    assert result['pages'][0]['figure_count']==1
+def test_ocr_disabled_still_saves_an_original_picture(monkeypatch, tmp_path):
+    from api import document_model
+    def extract(*_args, **kwargs):
+        assert not kwargs['allow_ocr']
+        return content_with_picture()
+    monkeypatch.setattr(document_model, 'enabled', lambda: False)
+    monkeypatch.setattr(pdf_engine, 'extract_page', extract)
+    result = pdf_document.analyze_pdf(pdf_bytes(), 'source.pdf', assets_root=tmp_path)
+    assert len(result['figures']) == len(result['derived_assets']) == 1
+    assert result['pages'][0]['figure_count'] == 1
 
 
-def test_figure_cache_restores_asset_without_generating_again(monkeypatch,tmp_path):
-    monkeypatch.setattr(pdf_engine,'extract_page',lambda *a,**k:content_with_picture())
-    model=Mock(return_value=json.dumps({'kind':'diagram','include':True,'ocrText':'','description':'relationship','contextMatch':'supports'}))
-    data=pdf_bytes()
-    first=pdf_document.analyze_pdf(data,'source.pdf',assets_root=tmp_path,vlm=model,visual_enabled=True)
-    asset=Path(first['derived_assets'][0]['storage_path']);original=asset.read_bytes();asset.unlink()
-    second=pdf_document.analyze_pdf(data,'source.pdf',assets_root=tmp_path,vlm=model,visual_enabled=True)
-    assert model.call_count==1
-    assert second['pages'][0]['metrics']['vlm_calls']==0
-    assert asset.read_bytes()==original
-    assert second['figures'][0]['analysis']['cacheReused']
+def test_original_bytes_restore_a_missing_picture_asset(monkeypatch, tmp_path):
+    monkeypatch.setattr(pdf_engine, 'extract_page', lambda *a, **k: content_with_picture())
+    data = pdf_bytes()
+    first = pdf_document.analyze_pdf(data, 'source.pdf', assets_root=tmp_path)
+    asset = Path(first['derived_assets'][0]['storage_path'])
+    original = asset.read_bytes()
+    asset.unlink()
+    second = pdf_document.analyze_pdf(data, 'source.pdf', assets_root=tmp_path)
+    assert second['derived_assets'][0]['storage_path'] == str(asset)
+    assert asset.read_bytes() == original
 
 
-def test_invalid_figure_keeps_source_and_requires_review(monkeypatch,tmp_path):
-    monkeypatch.setattr(pdf_engine,'extract_page',lambda *a,**k:content_with_picture())
-    result=pdf_document.analyze_pdf(pdf_bytes(),'source.pdf',assets_root=tmp_path,
-        vlm=lambda *a,**k:json.dumps({'kind':'code','include':True,'ocrText':'','description':'','contextMatch':'uncertain'}),
-        visual_enabled=True,use_cache=False)
-    assert result['requiresReview'] and result['pages'][0]['status']=='needs_review'
-    assert 'source' in result['text'] and '<table>' in result['text']
-    assert not result['figures'] and '<description>' not in result['text']
+def test_failed_picture_crop_preserves_native_text_and_requires_review(monkeypatch, tmp_path):
+    def bad_crop(*_args, **_kwargs):
+        raise ValueError('invalid crop')
+    monkeypatch.setattr(pdf_engine, 'extract_page', lambda *a, **k: content_with_picture())
+    monkeypatch.setattr(pdf_document, '_figure', bad_crop)
+    result = pdf_document.analyze_pdf(pdf_bytes(), 'source.pdf', assets_root=tmp_path)
+    assert result['requiresReview'] and result['pages'][0]['status'] == 'needs_review'
+    assert 'source' in result['text'] and not result['figures']
+    assert any(block['kind'] == 'table' for block in result['document']['blocks'])
 
 
-def test_decorative_figure_is_excluded_without_removing_source(monkeypatch,tmp_path):
-    monkeypatch.setattr(pdf_engine,'extract_page',lambda *a,**k:content_with_picture())
-    result=pdf_document.analyze_pdf(pdf_bytes(),'source.pdf',assets_root=tmp_path,
-        vlm=lambda *a,**k:json.dumps({'kind':'other','include':False,'ocrText':'','description':'','contextMatch':'uncertain'}),
-        visual_enabled=True,use_cache=False)
+def test_excluded_picture_keeps_source_and_records_reason(monkeypatch, tmp_path):
+    detected = content_with_picture()
+    detected['blocks'][-1]['excluded'] = 'overlaps_table'
+    monkeypatch.setattr(pdf_engine, 'extract_page', lambda *a, **k: detected)
+    result = pdf_document.analyze_pdf(pdf_bytes(), 'source.pdf', assets_root=tmp_path)
     assert not result['requiresReview'] and not result['figures']
-    assert 'source' in result['text'] and '<table>' in result['text']
+    assert 'source' in result['text']
+    assert result['pages'][0]['skippedRegions'][0]['reason'] == 'overlaps_table'

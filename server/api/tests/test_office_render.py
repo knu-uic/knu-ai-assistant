@@ -53,13 +53,20 @@ def test_renderer_resource_failures_do_not_publish_a_partial_pdf(renderer, deck,
     assert not list(tmp_path.rglob("view.pdf"))
 
 
-@pytest.mark.parametrize("filename", ["notice.hwp", "notice.hwpx", "notice.xlsx"])
-def test_visual_renderer_does_not_convert_hwp_or_excel(filename, tmp_path):
+@pytest.mark.parametrize("filename", ["notice.hwp", "notice.hwpx"])
+def test_visual_renderer_leaves_hwp_to_the_native_reader(filename, tmp_path):
     with pytest.raises(ValueError):
         office_render.render_office(b"original", filename, tmp_path)
 
 
 
+
+
+def test_excel_workbook_has_an_original_print_view(renderer, tmp_path):
+    workbook = Path(__file__).parent / "fixtures/office/controls/fixture.xlsx"
+    result = office_render.render_office(workbook.read_bytes(), workbook.name, tmp_path)
+    with pymupdf.open(result["storage_path"]) as pdf:
+        assert len(pdf) == result["unit_count"] > 0
 
 def test_missing_korean_pixels_are_rejected_before_vlm():
     with pymupdf.open() as pdf:

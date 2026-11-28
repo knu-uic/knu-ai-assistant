@@ -144,9 +144,9 @@ def test_multiline_body_image_has_explicit_end_before_following_prose():
     assert len(pictures) == 1 and image in pictures[0][1]
     assert '뒤 본문' not in pictures[0][1]
     assert chunks[-1][1].strip() == '뒤 본문'
-    description = next(s for s in pictures[0][4]['spans'] if s['kind'] == 'visual_description')
-    assert description['origin'] == 'generated'
-    assert all(s['origin'] == 'generated' for s in pictures[0][4]['spans'] if s['kind'] == 'visual_description')
+    spans = pictures[0][4]['spans']
+    assert all(span['source_start'] < span['source_end'] for span in spans)
+    assert all(span['source_end'] <= body.index('뒤 본문') for span in spans)
 
 
 def test_legacy_xls_sheets_and_ppt_table_rows_keep_their_boundaries():
@@ -161,9 +161,9 @@ def test_legacy_xls_sheets_and_ppt_table_rows_keep_their_boundaries():
     assert len(tables) == 1 and rows.rstrip() in tables[0]
 
 
-def test_xlsx_reader_preserves_each_sheet_as_a_complete_table():
+def test_xlsx_reader_preserves_each_sheet_as_a_complete_table(tmp_path):
     from openpyxl import Workbook
-    from extractors.attachments import xlsx_to_text
+    from extractors.office import read_office
     workbook = Workbook()
     sheet = workbook.active
     sheet.title = '접수'
@@ -175,13 +175,13 @@ def test_xlsx_reader_preserves_each_sheet_as_a_complete_table():
     refund.append(['졸업자', 100])
     original = io.BytesIO()
     workbook.save(original)
-    text = xlsx_to_text(original.getvalue())
-    chunks = prepare_document_chunks('', '', [{'name': '안내.xlsx', 'text': text}],
+    document = read_office(original.getvalue(), '안내.xlsx', tmp_path)['document']
+    chunks = prepare_document_chunks('', '', [{'name': '안내.xlsx', 'document': document}],
                                      chunk_size=100, chunk_overlap=20, include_provenance=True)
-    tables = [c for c in chunks if '[Sheet: 접수]' in c[1]]
-    assert len(tables) == 1 and '학과49' in tables[0][1] and '[End Sheet: 접수]' in tables[0][1]
-    assert '[Sheet: 환불]' not in tables[0][1]
-    assert any('[Sheet: 환불]' in c[1] and '졸업자' in c[1] for c in chunks)
+    tables = [c for c in chunks if c[4]['sheet_name'] == '접수'
+              and any(span['kind'] == 'table' for span in c[4]['spans'])]
+    assert len(tables) == 1 and '학과49' in tables[0][1] and '졸업자' not in tables[0][1]
+    assert any(c[4]['sheet_name'] == '환불' and '졸업자' in c[1] for c in chunks)
 
 
 def test_markdown_table_without_outer_pipes_keeps_every_row():

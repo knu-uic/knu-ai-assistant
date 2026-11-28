@@ -68,9 +68,8 @@ def test_every_chunk_has_exact_attachment_page_and_source_spans():
 def test_original_and_description_stay_between_surrounding_body():
     text = "앞 문단\n\n[본문 그림 1]\n[그림 원문] OCR 원문\n[그림 설명] 그림의 의미\n\n뒤 문단"
     doc = build_document(text, format_name="html")
-    assert "".join(block["text"] for block in doc["blocks"]) == text
-    assert [b["kind"] for b in doc["blocks"]] == ["text", "figure", "figure_ocr", "visual_description", "text"]
-    assert doc["blocks"][3]["origin"] == "generated"
+    assert doc["text"] == text
+    assert [block["text"] for block in doc["blocks"]] == text.split("\n\n")
     chunks = prepare_document_chunks("공지", text, [{"name":"__body__ · 그림1", "text":"[본문 그림 1]\n그림의 의미", "type":"body_figure"}], include_provenance=True)
     assert all(c[2] == "body" for c in chunks)
     assert chunks[0][1].index("앞 문단") < chunks[0][1].index("그림의 의미") < chunks[0][1].index("뒤 문단")
@@ -219,6 +218,6 @@ def test_source_separators_between_sheet_chart_and_figure_are_lossless():
     from embedding.embed import prepare_document_chunks
     text = '[Sheet: 판매]\n\n앞 원문\n<차트 원문:\n제목: 우유 판매량\n| 년도 | 판매량 |\n| --- | --- |\n| 2022 | 4.3 |\n>\n\n[그림 1]\n[그림 설명] 설명\n[그림 1 끝]\n\n뒤 원문\n[End Sheet: 판매]'
     document = build_document(text, filename='판매.xlsx')
-    assert ''.join(b['text'] for b in document['blocks']) == text
+    assert document['text'] == text
     chunks = prepare_document_chunks('', '', [{'name':'판매.xlsx','document':document}], chunk_size=50, chunk_overlap=10, include_provenance=True)
     assert len(chunks) == 1 and chunks[0][1] == text

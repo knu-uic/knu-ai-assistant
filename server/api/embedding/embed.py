@@ -16,6 +16,8 @@ def _chart_context_prefix(spans: list[dict], chunk: str) -> str:
     contexts = {}
     for span in spans:
         context = span.get("chart_context") or {}
+        # Native HWP retains the complete chart along with its nearby source context.
+        context = context.get("chartContext") or context
         if context.get("id"):
             contexts.setdefault(context["id"], context)
     parts = []

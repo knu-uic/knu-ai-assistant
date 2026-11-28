@@ -14,7 +14,7 @@ def test_runtime_settings_roundtrip_and_secret_redaction(tmp_path, monkeypatch):
     assert load_settings() == saved
     assert saved["crawl_enabled"] is False
     assert public_settings(saved)["refine"] == {
-        "provider": "openai", "model": "gpt-5-mini", "base_url": "", "has_api_key": True,
+        "provider": "openai", "model": "gpt-5-mini", "base_url": "", "has_api_key": True, "reasoning_effort": None,
     }
     assert "vlm" not in public_settings(saved)
     assert json.loads(path.read_text())["refine"]["api_key"] == "secret"

@@ -111,5 +111,7 @@ def source_units(document):
             'slide_number':blocks[0].get('slide_number'),'sheet_name':blocks[0].get('sheet_name'),
             'spans':spans,'image_refs':[b['image'] for b in blocks if b['kind']=='figure']}
         from extractors.attachment_pages import pagination_metadata
+        if mapping_version := document.get('page_mapping_version'):
+            metadata['page_mapping_version'] = mapping_version
         metadata.update(pagination_metadata(document.get('filename'),document))
         yield value,metadata

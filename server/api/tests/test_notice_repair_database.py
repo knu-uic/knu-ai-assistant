@@ -7,6 +7,8 @@ from test_hybrid_search_database import hybrid_database, make
 
 def test_body_repair_preserves_other_fields_and_rolls_back_on_embedding_failure(hybrid_database, monkeypatch):
     from tools import repair_stored_notice as repair
+    from db import documents
+    monkeypatch.setattr(repair, 'sync_pool', documents.sync_pool)
     url, sid, _, _ = hybrid_database
     with psycopg.connect(url) as conn:
         cid = make(conn, sid, '수강 안내', '원래 본문', attachment='원래 첨부')
