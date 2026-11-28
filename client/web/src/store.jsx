@@ -1,6 +1,7 @@
 import React, { createContext, useContext, useState, useCallback, useEffect } from "react";
 import * as api from "./api.js";
 import { useConversations } from "./use-conversations.js";
+import { useInterestSettings } from "./use-interest-settings.js";
 
 /* 앱 전역 상태. 프로필·데이터 캐시·액션을 한 곳에 둬서
    페이지를 이동해도 상태가 유지된다(페이지별 로컬 state 금지). */
@@ -21,6 +22,7 @@ export function AppProvider({ children }) {
   const [home, setHome] = useState(null);
 
   const history = useConversations(authed);
+  const interestSettings = useInterestSettings(authed, profile?.interest_settings);
 
   useEffect(() => {
     const expired = () => {
@@ -34,13 +36,15 @@ export function AppProvider({ children }) {
   const refreshProfile = useCallback(async () => {
     if (!api.isAuthed()) return;
     setProfileLoading(true);
+    const token = api.getToken();
     try {
       const p = await api.getProfile();
-      setProfile(p);
+      if (api.getToken() === token) setProfile(p);
     } catch {
-      api.auth.logout();
-      setAuthed(false);
-      setProfile(null);
+      if (!api.isAuthed()) {
+        setAuthed(false);
+        setProfile(null);
+      }
     } finally {
       setProfileLoading(false);
     }
@@ -48,6 +52,17 @@ export function AppProvider({ children }) {
 
   useEffect(() => {
     if (authed) refreshProfile();
+  }, [authed, refreshProfile]);
+
+  useEffect(() => {
+    if (!authed) return;
+    const refresh = () => { void refreshProfile(); };
+    window.addEventListener("focus", refresh);
+    window.addEventListener("online", refresh);
+    return () => {
+      window.removeEventListener("focus", refresh);
+      window.removeEventListener("online", refresh);
+    };
   }, [authed, refreshProfile]);
 
   const onAuthed = useCallback(() => setAuthed(true), []);
@@ -99,12 +114,6 @@ export function AppProvider({ children }) {
     return t;
   }, [timetable]);
 
-  const saveInterests = useCallback(async (interests) => {
-    const p = await api.saveInterests(interests);
-    setProfile(p);
-    setHome(null);  // 관심사 바뀌면 추천 순서 달라짐 → 다음 진입 시 재조회
-  }, []);
-
   const saveFavorites = useCallback(async (favs) => {
     const p = await api.saveFavorites(favs);
     setProfile(p);
@@ -145,10 +154,11 @@ export function AppProvider({ children }) {
     portalData, loadPortal,
     timetable, loadTimetable,
     home, loadHome,
-    saveInterests, saveFavorites, toggleTaskDone, removeTask,
+    saveFavorites, toggleTaskDone, removeTask,
     syncPortal, syncLms,
     setLmsTasks,
     ...history,
+    ...interestSettings,
   };
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }

@@ -2,6 +2,7 @@ import React, { useEffect } from "react";
 import { Icon, Crest } from "../icons.jsx";
 import { useApp } from "../store.jsx";
 import { todayClasses, parseCell } from "../timetable.js";
+import { recommendedNotices } from "../interest-settings.js";
 
 function RecCard({ n }) {
   const card = (
@@ -18,10 +19,10 @@ function RecCard({ n }) {
 }
 
 export function HomePage() {
-  const { profile, timetable, loadTimetable, home, loadHome } = useApp();
-  useEffect(() => { loadTimetable(); loadHome(); }, [loadTimetable, loadHome]);
+  const { profile, interests, timetable, loadTimetable, home, loadHome } = useApp();
+  useEffect(() => { loadTimetable().catch(() => {}); loadHome().catch(() => {}); }, [loadTimetable, loadHome]);
   const today = todayClasses(timetable);
-  const recommended = home?.recommended || [];
+  const recommended = recommendedNotices(home?.candidates, interests, profile);
   const deadlines = home?.deadlines || [];
 
   return (

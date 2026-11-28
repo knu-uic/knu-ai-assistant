@@ -87,6 +87,7 @@ export const auth = {
     const r = await req("POST", "/api/auth/portal-login", {
       student_id: studentId,
       password,
+      automatic_todo_reauth: true,
     });
     setToken(r.access_token);
     return r;
@@ -221,6 +222,15 @@ export async function getNotices() {
 export async function getProfile() {
   return req("GET", "/api/me");
 }
+export const counselingApi = {
+  options: (advisor, mode) => req("GET", "/api/me/counseling/options?" + new URLSearchParams({
+    mode, ...(advisor ? { advisor: advisor.name } : {}),
+    ...(advisor?.department ? { advisor_department: advisor.department } : {}),
+  })),
+  history: () => req("GET", "/api/me/counseling/requests"),
+  submit: (application) => req("POST", "/api/me/counseling/requests", application),
+  verify: (id) => req("POST", `/api/me/counseling/requests/${encodeURIComponent(id)}/confirm`),
+};
 export async function getMeTimetable() {
   const r = await req("GET", "/api/me/timetable");
   return r.timetable || [];
@@ -242,9 +252,10 @@ export async function getLmsTasks() {
     done: t.is_done,
   }));
 }
-export async function saveInterests(interests) {
-  return req("POST", "/api/me/interests", { interests });
-}
+export const getInterestSettings = () => req("GET", "/api/me/interest-settings");
+export const putInterestSettings = (revision, keywords, categories, alert_filter) =>
+  req("PUT", "/api/me/interest-settings", { revision, keywords, categories, alert_filter });
+export const getNoticeFilterOptions = () => req("GET", "/api/notices/filter-options");
 export async function saveFavorites(favorite_courses) {
   return req("POST", "/api/me/lms/favorites", { favorite_courses });
 }
@@ -257,17 +268,7 @@ export async function deleteTask(taskId) {
 export async function getHome() {
   const r = await req("GET", "/api/me/home");
   return {
-    recommended: (r.recommended || []).map((n) => ({
-      title: n.title,
-      body: n.summary || "",
-      url: n.url,
-      d: n.d_label,
-      warm: n.days_left != null && n.days_left <= 3,
-      tags: [
-        ...(n.category ? [`# ${n.category}`] : []),
-        ...(n.matched_keywords || []).map((k) => `# ${k}`),
-      ],
-    })),
+    candidates: r.candidates || [],
     deadlines: (r.deadlines || []).map((d) => ({
       title: d.title,
       url: d.url,
@@ -325,11 +326,6 @@ export async function syncLms(studentId, password, onStep) {
 
 // ── 정적/상수 + 목업(엔드포인트 없음 — 다음 작업) ──────
 export const NOTICE_CATEGORIES = ["전체", "장학", "수강", "취업(진로)", "행사(공모전)", "일반(기타)"];
-export const INTEREST_KEYWORD_POOL = [
-  "인턴", "장학금", "캡스톤", "해커톤", "교환학생",
-  "공모전", "근로장학", "특강", "동아리", "취업박람회",
-];
-export const MAX_INTERESTS = 6;
 
 export const chatSuggestions = [
   { icon: "coins", label: "장학금 정보 알려줘" },

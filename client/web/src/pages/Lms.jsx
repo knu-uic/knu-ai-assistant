@@ -5,8 +5,13 @@ import { useApp } from "../store.jsx";
 const TASK_TYPES = {
   lecture: { label: "남은 수강", icon: "play", color: "#2563eb" },
   assignment: { label: "남은 과제", icon: "fileText", color: "#d23b4a" },
+  quiz: { label: "퀴즈", icon: "fileText", color: "#d23b4a" },
   notice: { label: "LMS 알림", icon: "bell", color: "#7c3aed" },
 };
+
+function matchesTaskType(task, type) {
+  return task.type === type || (type === "assignment" && task.type === "quiz");
+}
 
 function dLabel(iso) {
   if (!iso) return "기한 없음";
@@ -71,13 +76,18 @@ export function LmsPage() {
 
   useEffect(() => { loadLms(); }, [loadLms]);
 
-  const tasks = lmsTasks || [];
   const courses = lmsCourses || [];
-  const favorites = profile?.favorite_courses || [];
+  const activeCourseIds = new Set(courses.map((course) => course.course_id));
+  const activeCourseNames = new Set(courses.map((course) => course.course_name));
+  const tasks = (lmsTasks || []).filter((task) => {
+    const courseId = task.url?.match(/\/courses\/(\d+)(?:[/?#]|$)/)?.[1];
+    return courseId ? activeCourseIds.has(Number(courseId)) : activeCourseNames.has(task.course);
+  });
+  const favorites = (profile?.favorite_courses || []).filter((name) => activeCourseNames.has(name));
 
   const counts = {
     lecture: tasks.filter((t) => t.type === "lecture" && !t.done).length,
-    assignment: tasks.filter((t) => t.type === "assignment" && !t.done).length,
+    assignment: tasks.filter((t) => matchesTaskType(t, "assignment") && !t.done).length,
     notice: tasks.filter((t) => t.type === "notice" && !t.done).length,
   };
 
@@ -100,7 +110,7 @@ export function LmsPage() {
     if (favorites.length === 0)
       return <div className="empty-msg">즐겨찾기한 과목이 없어요. '과목' 탭에서 별표를 눌러 추가하세요.</div>;
     return [...favorites].sort().map((cname) => {
-      let items = tasks.filter((t) => t.type === type && t.course === cname && !t.done);
+      let items = tasks.filter((t) => matchesTaskType(t, type) && t.course === cname && !t.done);
       if (type === "notice") items = items.sort((a, b) => (b.due_date || "").localeCompare(a.due_date || ""));
       return (
         <Expander key={cname} name={cname} count={items.length}>

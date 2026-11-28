@@ -3,6 +3,7 @@ import { Icon } from "../icons.jsx";
 import { chatSuggestions, chatModels } from "../api.js";
 import { useApp } from "../store.jsx";
 import { ChatHistory } from "./ChatHistory.jsx";
+import { answerParts } from "../answer-content.js";
 
 // [텍스트](url)·맨 URL을 클릭 가능한 링크로. 나머지는 평문(줄바꿈은 pre-wrap).
 const LINK_RE = /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)|(https?:\/\/[^\s)]+)/g;
@@ -25,10 +26,24 @@ function AnswerCard({ a }) {
     <div className="bot-msg">
       <div className="bot-ico"><Icon name="bot" size={17} /></div>
       <div className="bot-bubble">
-        <p className="ans-intro" style={{ whiteSpace: "pre-wrap" }}>
-          {linkify(a.intro)}
+        {!!a.tools?.length && (
+          <details className="chat-tool-activity">
+            <summary>도구 {a.tools.length}개 사용</summary>
+            <ul>
+              {a.tools.map(tool => (
+                <li key={tool.id}><span>{tool.label}</span><span>{tool.status === "failed" ? "실패" : "완료"}</span></li>
+              ))}
+            </ul>
+          </details>
+        )}
+        <div className="ans-intro" style={{ whiteSpace: "pre-wrap" }}>
+          {answerParts(a.intro).map((part, index) => part.type === "image" ?
+            <figure key={index} style={{ margin: "12px 0" }}>
+              <a href={part.url} target="_blank" rel="noreferrer"><img src={part.url} alt={part.alt || "공지 원본 그림"} loading="lazy" style={{ display: "block", maxWidth: "100%", maxHeight: 440, objectFit: "contain", borderRadius: 8 }} /></a>
+              {part.alt && <figcaption style={{ fontSize: 12, color: "#65748b", marginTop: 6 }}>{part.alt}</figcaption>}
+            </figure> : <React.Fragment key={index}>{linkify(part.text)}</React.Fragment>)}
           {a.streaming && <span className="stream-caret" />}
-        </p>
+        </div>
         {a.outro && <p className="ans-outro">{a.outro}</p>}
       </div>
     </div>
