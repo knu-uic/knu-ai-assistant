@@ -6,6 +6,7 @@ const NAV = [
   { id: "notices", icon: "bell", label: "공지" },
   { id: "lms", icon: "book", label: "LMS" },
   { id: "portal", icon: "landmark", label: "포털" },
+  { id: "counseling", icon: "counseling", label: "상담 신청" },
   { id: "chatbot", icon: "bot", label: "AI 챗봇" },
   { id: "settings", icon: "user", label: "프로필" },
 ];

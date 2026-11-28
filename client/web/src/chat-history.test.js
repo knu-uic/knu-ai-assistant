@@ -7,8 +7,12 @@ test('new IDs are UUIDs accepted by the server',()=>{
 });
 test('server messages render without lossy truncation',()=>{
   const content='가'.repeat(20000);
-  const converted=fromServer({id:'one',created_at:'2026-10-07T01:00:00Z',updated_at:'2026-10-07T01:00:00Z',messages:[{role:'assistant',content}]});
+  const tools=[{id:'one',label:'학교 자료 검색',status:'completed'},{id:'two',label:'문서 원문 읽기',status:'failed'}];
+  const converted=fromServer({id:'one',created_at:'2026-10-07T01:00:00Z',updated_at:'2026-10-07T01:00:00Z',
+    messages:[{role:'assistant',content,tool_activity:tools},{role:'assistant',content:'이전 답변'}]});
   assert.equal(converted.messages[0].answer.intro,content);
+  assert.deepEqual(converted.messages[0].answer.tools,tools);
+  assert.deepEqual(converted.messages[1].answer.tools,[]);
 });
 test('explicit legacy conversion preserves original, drops unfinished streaming only',()=>{
   const raw=JSON.stringify([{id:'legacy',title:'기존',messages:[{role:'user',content:'질문'},

@@ -1,10 +1,120 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import { Icon } from "../icons.jsx";
-import { INTEREST_KEYWORD_POOL, MAX_INTERESTS, llmAccounts } from "../api.js";
+import { getNoticeFilterOptions, llmAccounts, NOTICE_CATEGORIES } from "../api.js";
+import { cleanInterest, INTEREST_PRESETS, MAX_INTERESTS, MAX_KEYWORD_LENGTH } from "../interest-settings.js";
 import { useApp } from "../store.jsx";
 
+const noticeCategories = NOTICE_CATEGORIES.slice(1);
+
+function DepartmentAudience({ ownDepartment, selection, options, onChange }) {
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [query, setQuery] = useState("");
+  const [searchResult, setSearchResult] = useState(0);
+  const row = useRef(null);
+  const own = ownDepartment ? [ownDepartment] : [];
+  const selected = selection ?? own;
+  const departments = [...new Set([...own, ...[...selected].sort(), ...[...options].sort()])];
+  const searchKey = value => value.replace(/\s+/g, "").toLowerCase();
+  const term = searchKey(query);
+  const relevance = key => key === term ? 0 : key.startsWith(term) ? 1 : 2;
+  const matches = term ? [...departments].sort()
+    .filter(name => searchKey(name).includes(term))
+    .sort((left, right) => relevance(searchKey(left)) - relevance(searchKey(right))) : [];
+  const resultIndex = Math.min(searchResult, matches.length - 1);
+  const match = matches[resultIndex];
+  const matchIndex = match ? departments.indexOf(match) : -1;
+  function moveToMatch(index) {
+    const strip = row.current;
+    const card = index >= 0 ? strip?.children[index + 1] : null;
+    if (!card) return;
+    const left = strip.scrollLeft + card.getBoundingClientRect().left - strip.getBoundingClientRect().left;
+    strip.scrollTo({ left, behavior: "smooth" });
+  }
+  useEffect(() => {
+    if (matchIndex < 0) return;
+    const timer = window.setTimeout(() => moveToMatch(matchIndex), 150);
+    return () => window.clearTimeout(timer);
+  }, [term, match, matchIndex]);
+
+  function resetSearchPosition() {
+    setQuery("");
+    setSearchResult(0);
+    row.current?.scrollTo({ left: 0, behavior: "instant" });
+  }
+
+  return <div className="kw-departments" role="group" aria-labelledby="notice-alert-department-label">
+    <div className="kw-department-heading">
+      <span id="notice-alert-department-label">학과</span>
+      <button type="button" className={"kw-pill kw-department-search" + (searchOpen ? " on" : "")}
+        aria-label="학과 검색" aria-expanded={searchOpen}
+        onClick={() => {
+          if (searchOpen) resetSearchPosition();
+          setSearchOpen(!searchOpen);
+        }}><Icon name="search" size={13} />검색</button>
+    </div>
+    {searchOpen && <>
+      <div className="kw-department-find">
+        <input className="field-input kw-department-query" type="search" aria-label="학과 이름" placeholder="학과 이름" autoFocus
+          value={query} onChange={event => { setQuery(event.target.value); setSearchResult(0); }}
+          onKeyDown={event => { if (event.key === "Enter") moveToMatch(matchIndex); }} />
+        {matches.length > 1 && <div className="kw-department-navigation">
+          <button type="button" aria-label="이전 검색 결과" disabled={resultIndex === 0}
+            onClick={() => setSearchResult(resultIndex - 1)}>
+            <Icon name="chevron" size={16} style={{ transform: "rotate(90deg)" }} />
+          </button>
+          <output aria-live="polite">{resultIndex + 1}/{matches.length}</output>
+          <button type="button" aria-label="다음 검색 결과" disabled={resultIndex === matches.length - 1}
+            onClick={() => setSearchResult(resultIndex + 1)}>
+            <Icon name="chevron" size={16} style={{ transform: "rotate(-90deg)" }} />
+          </button>
+        </div>}
+      </div>
+      {term && !match && <p className="caption" role="status">일치하는 학과가 없습니다.</p>}
+    </>}
+    <div className="kw-department-row" ref={row}>
+      <button type="button" className={"kw-pill" + (selection?.length === 0 ? " on" : "")}
+        aria-pressed={selection?.length === 0} onClick={() => {
+          resetSearchPosition();
+          onChange([]);
+        }}>전체</button>
+      {departments.map(name => {
+        const checked = selected.includes(name);
+        return <button key={name} type="button"
+          className={"kw-pill" + (checked ? " on" : "") + (match === name ? " kw-department-match" : "")}
+          aria-pressed={checked} onClick={() => {
+            const next = checked ? selected.filter(item => item !== name) : [...selected, name];
+            if (!match) resetSearchPosition();
+            onChange(next.length === 1 && next[0] === ownDepartment ? null : next);
+          }}>{name}</button>;
+      })}
+    </div>
+  </div>;
+}
+
+function AlertAudience({ label, ownValue, selection, options, onChange }) {
+  const selectedValues = selection ?? (ownValue == null ? [] : [ownValue]);
+  return <fieldset>
+    <legend>{label}</legend>
+    <div className="kw-grid">
+      <button type="button" className={"kw-pill" + (selection?.length === 0 ? " on" : "")}
+        aria-pressed={selection?.length === 0} onClick={() => onChange([])}>전체</button>
+      {options.map(([value, text]) => {
+        const selected = selectedValues.includes(value);
+        return <button key={value} type="button" className={"kw-pill" + (selected ? " on" : "")} aria-pressed={selected}
+          onClick={() => {
+            const next = selected ? selectedValues.filter(item => item !== value) : [...selectedValues, value];
+            onChange(next.length === 1 && next[0] === ownValue ? null : next);
+          }}>{text}</button>;
+      })}
+    </div>
+  </fieldset>;
+}
+
 export function SettingsPage() {
-  const { profile, logout, saveInterests, syncPortal, syncLms } = useApp();
+  const {
+    profile, logout, interests, changeInterests, interestMessage, syncPortal, syncLms,
+    noticeAlertCategories, noticeAlertFilter, setNoticeAlertFilters, setNoticeAlertsWithoutKeywords,
+  } = useApp();
   const linked = !!profile?.portal_linked;
 
   const [sid, setSid] = useState(profile?.student_id || "");
@@ -14,9 +124,10 @@ export function SettingsPage() {
   const [step, setStep] = useState("");
   const [err, setErr] = useState("");
 
-  // 관심사: 프로필이 갱신되면 동기화
-  const [interests, setInterests] = useState(profile?.interests || []);
-  const [saving, setSaving] = useState(false);
+  const [keywordDraft, setKeywordDraft] = useState("");
+  const [alertDraft, setAlertDraft] = useState(null);
+  const [noticeDepartments, setNoticeDepartments] = useState([]);
+  const [departmentLoadFailed, setDepartmentLoadFailed] = useState(false);
   const [toast, setToast] = useState("");
   const [accounts, setAccounts] = useState([]);
   const [llmError, setLlmError] = useState("");
@@ -92,9 +203,6 @@ export function SettingsPage() {
     try { await llmAccounts.remove(id); await reloadAccounts(); }
     catch (e) { setLlmError(e.message); }
   }
-  useEffect(() => { setInterests(profile?.interests || []); }, [profile]);
-  const dirty = JSON.stringify(interests) !== JSON.stringify(profile?.interests || []);
-
   async function doLink() {
     setErr("");
     if (!sid || !pw) { setErr("학번과 비밀번호를 입력해주세요."); return; }
@@ -112,32 +220,33 @@ export function SettingsPage() {
   }
 
   function toggleKw(kw) {
-    setInterests((cur) => {
-      if (cur.includes(kw)) return cur.filter((k) => k !== kw);
-      if (cur.length >= MAX_INTERESTS) return cur;
-      return [...cur, kw];
-    });
+    changeInterests(interests.includes(kw) ? interests.filter(k => k !== kw) : [...interests, kw]);
   }
-  async function save() {
-    setSaving(true);
-    try {
-      await saveInterests(interests);
-      setToast("관심 키워드가 저장됐어요.");
-      setTimeout(() => setToast(""), 2200);
-    } catch (e) {
-      setToast(e.message);
-      setTimeout(() => setToast(""), 3000);
-    } finally {
-      setSaving(false);
+  function toggleAlertFilters() {
+    if (alertDraft) {
+      setAlertDraft(null);
+      return;
     }
+    setAlertDraft({ ...noticeAlertFilter, categories: noticeAlertCategories });
+    void loadNoticeDepartments();
   }
+  async function loadNoticeDepartments() {
+    setDepartmentLoadFailed(false);
+    try { setNoticeDepartments((await getNoticeFilterOptions()).departments || []); }
+    catch { setDepartmentLoadFailed(true); }
+  }
+  const keyword = cleanInterest(keywordDraft);
+  const duplicateKeyword = keyword && interests.some(word => word.toLowerCase() === keyword.toLowerCase());
+  const major = profile?.major?.trim();
+  const categoryCards = alertDraft?.categories.length === noticeCategories.length ? [] : (alertDraft?.categories || []);
+  const hasAlertFilters = noticeAlertFilter.departments !== null || noticeAlertFilter.grades !== null || noticeAlertCategories.length > 0;
 
   const initial = (profile?.name || "U").charAt(0);
 
   return (
     <div className="main-inner">
       <h1 className="page-title">프로필</h1>
-      <p className="page-sub">계정 연동·학적·관심 키워드를 한곳에서 관리해요.</p>
+      <p className="page-sub">계정 연동·학적·공지 알림을 한곳에서 관리해요.</p>
 
       <div className="card profile-head">
         <div className="ph-avatar">{initial}</div>
@@ -162,11 +271,11 @@ export function SettingsPage() {
               <div className="lb"><span className="lb-name">LMS</span><span className={profile?.lms_linked ? "badge-link" : "badge-off"}>{profile?.lms_linked ? <><Icon name="check" size={12} /> 연동됨</> : <><span className="dot-off"></span> 미연동</>}</span></div>
               <div className="lb"><span className="lb-name">포털</span><span className="badge-link"><Icon name="check" size={12} /> 연동됨</span></div>
             </div>
-            <p className="caption" style={{ marginTop: 12 }}>공주대 통합 계정으로 연동되어 있어요. 비밀번호는 저장하지 않아요.</p>
+            <p className="caption" style={{ marginTop: 12 }}>공주대 통합 계정으로 연동되어 있어요. 채팅 자동 연결에 사용하는 인증 정보는 서버에 암호화해 일정 기간 보관합니다.</p>
           </>
         ) : (
           <>
-            <p className="caption" style={{ marginTop: 4 }}>공주대 통합 계정(LMS·포털 동일)으로 연결하면 학적·성적·과제가 채워집니다. 비밀번호는 저장하지 않아요.</p>
+            <p className="caption" style={{ marginTop: 4 }}>공주대 통합 계정(LMS·포털 동일)으로 연결하면 학적·성적·과제가 채워집니다.</p>
             <div className="link-form">
               <label className="field-label">학번</label>
               <input className="field-input" value={sid} onChange={(e) => setSid(e.target.value)} />
@@ -185,7 +294,7 @@ export function SettingsPage() {
 
       <div className="card set-card">
         <div className="set-h plain">대화용 개인 AI 계정</div>
-        <p className="caption">여기서 연결한 계정은 본인의 웹 대화에만 사용됩니다. 학교의 공지 수집·정제 계정과 별개입니다.</p>
+        <p className="caption">여기서 연결한 계정은 본인의 KNU 대화(웹·모바일)에 사용됩니다. 학교의 공지 수집·정제 계정과 별개입니다.</p>
         {accounts.map((account) => (
           <div key={account.id} className="link-badges" style={{ marginTop: 14, display: "block" }}>
             <strong>{account.label}</strong> <span className="caption">({account.provider === "openai" ? "OpenAI API" : account.provider === "google" ? "Gemini API" : "Codex"})</span>
@@ -237,28 +346,84 @@ export function SettingsPage() {
       )}
 
       <div className="card set-card">
+        <div className="set-h plain">공지 알림 설정</div>
         <div className="kw-head">
-          <div className="set-h plain">관심 키워드</div>
+          <strong>내 키워드</strong>
           <span className="kw-counter">{interests.length} / {MAX_INTERESTS}</span>
         </div>
-        {!linked && <p className="caption" style={{ marginTop: 2 }}>포털을 연결하면 관심 키워드를 저장할 수 있어요.</p>}
+        <form className="kw-input-row" onSubmit={event => {
+          event.preventDefault();
+          if (!keyword) {
+            setNoticeAlertsWithoutKeywords(true);
+            setKeywordDraft("");
+          }
+          else if (!duplicateKeyword && interests.length < MAX_INTERESTS) {
+            changeInterests([...interests, keyword]);
+            setKeywordDraft("");
+          }
+        }}>
+          <input className="field-input" aria-label="관심 키워드 직접 입력" placeholder="직접 입력" maxLength={MAX_KEYWORD_LENGTH}
+            value={keywordDraft} onChange={event => setKeywordDraft(event.target.value)} />
+          <button type="button" className={"btn kw-filter-button" + (hasAlertFilters ? " on" : "")} aria-label="공지 알림 필터"
+            aria-controls="notice-alert-filters" aria-expanded={alertDraft !== null} onClick={toggleAlertFilters}>
+            <Icon name="filter" />
+          </button>
+          <button className="btn" type="submit">추가</button>
+        </form>
+        {alertDraft && <div className="kw-filter-panel" id="notice-alert-filters">
+          <strong>알림 대상</strong>
+          <DepartmentAudience ownDepartment={major} selection={alertDraft.departments} options={noticeDepartments}
+            onChange={departments => setAlertDraft(current => ({ ...current, departments }))} />
+          {departmentLoadFailed && noticeDepartments.length === 0 && (
+            <button type="button" className="btn" onClick={loadNoticeDepartments}>학과 목록 다시 불러오기</button>
+          )}
+          <AlertAudience label="학년" ownValue={profile?.year > 0 ? profile.year : null} selection={alertDraft.grades}
+            options={[1, 2, 3, 4].map(grade => [grade, `${grade}학년`])}
+            onChange={grades => setAlertDraft(current => ({ ...current, grades }))} />
+          <fieldset>
+            <legend>카테고리</legend>
+            <div className="kw-grid">
+              <button type="button" className={"kw-pill" + (!categoryCards.length ? " on" : "")}
+                aria-pressed={!categoryCards.length}
+                onClick={() => setAlertDraft(current => ({ ...current, categories: noticeCategories }))}>전체</button>
+              {noticeCategories.map(category => {
+                const selected = categoryCards.includes(category);
+                return <button key={category} type="button" className={"kw-pill" + (selected ? " on" : "")} aria-pressed={selected}
+                  onClick={() => setAlertDraft(current => ({
+                    ...current, categories: selected ? categoryCards.filter(value => value !== category) : [...categoryCards, category],
+                  }))}>{category}</button>;
+              })}
+            </div>
+          </fieldset>
+          <button type="button" className="btn" onClick={() => {
+            setNoticeAlertFilters(alertDraft.categories, alertDraft.departments, alertDraft.grades);
+            setAlertDraft(null);
+          }}>필터 적용</button>
+        </div>}
+        {interests.length >= MAX_INTERESTS && <p className="caption">최대 {MAX_INTERESTS}개까지 등록할 수 있어요. 추가하려면 기존 키워드를 삭제해주세요.</p>}
+        {duplicateKeyword && <p className="caption">이미 등록한 키워드예요.</p>}
+        {noticeAlertFilter.without_keywords && <div className="kw-grid">
+          <button className="kw-pill on" type="button" aria-label="키워드 없이 받기 해제"
+            onClick={() => setNoticeAlertsWithoutKeywords(false)}>키워드 없이 받기 ×</button>
+        </div>}
+        {interests.length > 0 && <div className="kw-grid">
+          {interests.map(word => <button key={word} type="button" className="kw-pill on" aria-label={`${word} 삭제`}
+            onClick={() => toggleKw(word)}>{word} ×</button>)}
+        </div>}
+        <div className="kw-presets-title">추천 키워드</div>
         <div className="kw-grid">
-          {INTEREST_KEYWORD_POOL.map((kw) => {
+          {INTEREST_PRESETS.map((kw) => {
             const on = interests.includes(kw);
             const full = !on && interests.length >= MAX_INTERESTS;
             return (
-              <button key={kw} className={"kw-pill" + (on ? " on" : "") + (full ? " disabled" : "")} disabled={full} onClick={() => toggleKw(kw)}>
+              <button key={kw} className={"kw-pill" + (on ? " on" : "") + (full ? " disabled" : "")}
+                aria-pressed={on} disabled={full} onClick={() => toggleKw(kw)}>
                 {on && <Icon name="check" size={13} style={{ marginRight: 5 }} />}{kw}
               </button>
             );
           })}
         </div>
-        <div className="kw-foot">
-          <span className="caption">{dirty ? "변경사항이 저장되지 않았어요." : "최신 상태예요."}</span>
-          <button className="btn-save kw-save" onClick={save} disabled={!dirty || saving || !linked}>
-            <Icon name="check" size={15} /> {saving ? "저장 중..." : "저장"}
-          </button>
-        </div>
+        {interestMessage && <p className="caption" role="status">{interestMessage}</p>}
       </div>
 
       <button className="btn" style={{ marginTop: 4 }} onClick={logout}>로그아웃</button>

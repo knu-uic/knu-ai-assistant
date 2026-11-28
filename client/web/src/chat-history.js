@@ -10,7 +10,7 @@ export function conversationId() {
 export function fromServer(c) {
   return { ...c, createdAt: Date.parse(c.created_at), updatedAt: Date.parse(c.updated_at),
     messages: c.messages?.map(m => m.role === 'user' ? m :
-      { role: 'assistant', answer: { intro: m.content, outro: '', streaming: false } }) };
+      { role: 'assistant', answer: { intro: m.content, outro: '', streaming: false, tools: m.tool_activity || [] } }) };
 }
 export function legacyImport(raw) {
   const conversations = JSON.parse(raw || '[]');

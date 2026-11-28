@@ -1,0 +1,81 @@
+.counseling-page { max-width: 1180px; margin-inline: auto; padding: 24px 24px 36px; }
+.counseling-heading { display: flex; align-items: center; gap: 16px; margin-bottom: 24px; }
+.counseling-heading-icon {
+  display: grid; place-items: center; width: 54px; height: 54px; flex: 0 0 54px;
+  border-radius: 15px; color: var(--blue); background: var(--blue-soft);
+}
+.counseling-heading p { margin: 6px 0 0; color: var(--ink-2); font-size: 14px; }
+.counseling-layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(252px, 320px); align-items: start; gap: 18px; }
+.counseling-card {
+  border: 1px solid var(--line-2); border-radius: var(--radius); background: var(--card);
+  box-shadow: var(--shadow); min-width: 0;
+}
+.counseling-form { padding: 22px; }
+.counseling-form fieldset { border: 0; padding: 0; margin: 0; min-inline-size: 0; }
+.counseling-form fieldset + fieldset { margin-top: 22px; }
+.counseling-form legend, .counseling-history h2 { color: var(--ink); font-size: 17px; font-weight: 750; }
+.counseling-form legend { width: 100%; margin: 0 0 16px; padding: 0; }
+.counseling-form fieldset + fieldset legend { padding-top: 20px; border-top: 1px solid var(--line-2); }
+.counseling-options { display: grid; grid-template-columns: minmax(0, 1fr) minmax(140px, .7fr); gap: 12px; }
+.counseling-form label, .counseling-label { display: block; color: var(--ink); font-size: 13px; font-weight: 650; }
+.counseling-label small { margin-left: 5px; color: var(--ink-2); font-weight: 400; }
+.counseling-form fieldset > label, .counseling-form fieldset > [aria-label="상담 주제"] { margin-top: 12px; }
+.counseling-form select, .counseling-form input:not([type="checkbox"]), .counseling-form textarea {
+  display: block; width: 100%; min-width: 0; margin-top: 6px; padding: 10px 11px;
+  border: 1px solid var(--line-2); border-radius: 8px; background: #fdfefe;
+  font: 400 14px var(--sans); line-height: 1.45; color: var(--ink);
+}
+.counseling-form textarea { resize: vertical; }
+.counseling-form fieldset > legend + label { margin-top: 0; }
+.counseling-mode { display: grid; grid-template-columns: repeat(2, 1fr); margin-top: 6px; gap: 4px; padding: 4px; border-radius: 8px; background: var(--bg); }
+.counseling-mode button {
+  color: var(--ink-2); margin: 0; padding: 6px; border: 1px solid transparent; background: transparent;
+  border-radius: 6px; font: 650 13px var(--sans); min-height: 33px; white-space: nowrap;
+}
+.counseling-mode [aria-pressed="true"] { background: #fff; color: var(--blue); border-color: var(--line-2); box-shadow: var(--shadow); }
+.counseling-topics { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+.counseling-form .counseling-topic {
+  display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--line-2);
+  border-radius: 999px; padding: 7px 10px; cursor: pointer; color: var(--ink-2);
+}
+.counseling-topic:has(:checked) { color: var(--blue); background: var(--blue-soft); border-color: #abc7e8; }
+.counseling-topic input { margin: 0; accent-color: var(--blue); }
+.counseling-hint, .counseling-topics p { color: var(--ink-2); font-size: 13px; margin: 8px 0 0; line-height: 1.55; }
+.counseling-footer { display: flex; align-items: center; flex-wrap: wrap; justify-content: flex-end; gap: 12px; margin-top: 24px; }
+.counseling-feedback { margin: 10px 0 0; padding: 9px 11px; border-radius: 8px; font-size: 13px; line-height: 1.55; background: #f7efdc; color: #704b11; }
+.counseling-footer .counseling-feedback { flex: 1 1 240px; margin: 0; }
+.counseling-feedback.submitted { background: var(--green-soft); color: #126343; }
+.counseling-feedback.error { background: var(--danger-soft); color: #973341; }
+.counseling-submit {
+  padding: 11px 17px; border: 0; border-radius: 8px; background: var(--blue); color: #fff;
+  font: 700 14px var(--sans); min-height: 42px;
+}
+.counseling-page button:disabled { opacity: .55; cursor: default; }
+.counseling-page :is(button, input, select, textarea):focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+.counseling-history { padding: 18px; }
+.counseling-history-heading { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+.counseling-history h2 { margin: 0; }
+.counseling-icon-button {
+  display: inline-grid; place-items: center; width: 34px; height: 34px; border: 1px solid var(--line-2);
+  border-radius: 8px; color: var(--blue); background: #fff;
+}
+.counseling-history ul { list-style: none; margin: 10px 0 0; padding: 0; }
+.counseling-history li { display: grid; justify-items: start; gap: 5px; padding: 12px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+.counseling-history li:last-child { padding-bottom: 0; }
+.counseling-history li strong { font-size: 14px; color: var(--ink); }
+.counseling-history li small { font-size: 12px; color: var(--ink-2); }
+.counseling-receipt { padding: 3px 7px; border-radius: 5px; font-size: 11px; font-weight: 700; color: #704b11; background: #f7efdc; }
+.counseling-receipt.submitted { color: #126343; background: var(--green-soft); }
+.counseling-text-button { padding: 3px 0; border: 0; color: var(--blue); background: transparent; font: 700 13px var(--sans); }
+.counseling-feedback .counseling-text-button { margin-left: 8px; }
+
+@media (max-width: 980px) {
+  .counseling-layout { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 540px) {
+  .counseling-page { padding: 14px 12px 28px; }
+  .counseling-form, .counseling-history { padding: 16px; }
+  .counseling-options { grid-template-columns: minmax(0, 1fr); }
+  .counseling-footer { align-items: stretch; }
+  .counseling-submit { width: 100%; }
+}
