@@ -11,14 +11,18 @@ def test_legacy_service_account_routes_are_removed():
         assert client.post("/api/auth/login", json={}).status_code == 404
 
 
-def test_portal_login_issues_direct_student_token(monkeypatch):
+@pytest.mark.parametrize("auto_reauth", [False, True])
+def test_portal_login_issues_direct_student_token(monkeypatch, auto_reauth):
     import jwt
+    from interfaces.http.shared import auth
     import api.sessions as sessions
     import sync.portal_auth as portal_auth
 
     synced = []
     saved = []
     saved_sessions = []
+    saved_todo_logins = []
+    monkeypatch.setattr(auth, "save_todo_password", lambda *args: saved_todo_logins.append(args))
     monkeypatch.setattr(
         portal_auth,
         "authenticate_portal",
@@ -53,7 +57,7 @@ def test_portal_login_issues_direct_student_token(monkeypatch):
     with TestClient(app) as client:
         response = client.post(
             "/api/auth/portal-login",
-            json={"student_id": "20260001", "password": "portal-password"},
+            json={"student_id": "20260001", "password": "portal-password", "automatic_todo_reauth": auto_reauth},
         )
 
     assert response.status_code == 200
@@ -63,6 +67,7 @@ def test_portal_login_issues_direct_student_token(monkeypatch):
     )
     assert payload["sub"] == "portal:20260001"
     assert payload["sid"]
+    assert saved_todo_logins == ([("20260001", "portal-password")] if auto_reauth else [])
     assert "exp" not in payload
     assert saved == [(
         "20260001",
@@ -86,12 +91,8 @@ def test_portal_login_issues_direct_student_token(monkeypatch):
 
 
 @pytest.mark.real_auth
-def test_portal_logout_revokes_only_the_presented_session(monkeypatch):
+def test_portal_logout_revokes_only_the_presented_session():
     from api.deps import create_portal_access_token, decode_access_token
-    import api.sessions as sessions
-
-    deleted = []
-    monkeypatch.setattr(sessions, "delete_portal_session", deleted.append)
 
     first = create_portal_access_token("20260001")
     second = create_portal_access_token("20260001")
@@ -104,7 +105,6 @@ def test_portal_logout_revokes_only_the_presented_session(monkeypatch):
 
     assert response.status_code == 200
     assert response.json() == {"logged_out": True, "session_revoked": True}
-    assert deleted == ["20260001"]
     with pytest.raises(Exception, match="로그아웃되었거나"):
         decode_access_token(first)
     assert decode_access_token(second) == "portal:20260001"

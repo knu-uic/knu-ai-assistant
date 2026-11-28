@@ -1,4 +1,7 @@
 fn main() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
+        panic!("The main branch builds the desktop manager on macOS; use dev for other platforms.");
+    }
     if std::env::var("PROFILE").as_deref() == Ok("release") {
         let manager_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
@@ -24,7 +27,9 @@ fn main() {
             runtime.join("redis/bin").join(executable("redis-server")),
             runtime.join("java/bin").join(executable("java")),
             runtime.join("node/bin").join(executable("node")),
-            runtime.join("knu/server/api/third_party/codmes-context-engine/bridge.mjs"),
+            runtime.join("knu/server/api/shared/agent_runtime/worker.mjs"),
+            runtime.join("caddy").join(executable("caddy")),
+            runtime.join("caddy/LICENSE"),
             runtime.join("runtime-manifest.json"),
         ];
         for path in required {

@@ -1,0 +1,64 @@
+{
+  "identity": "c532e5f86478c329439555bc188d345359601d6a1a4dcb7e2805b24b1af292cb",
+  "sdkVersion": "2.1.0",
+  "esbuildVersion": "0.28.1",
+  "bundle_sha256": "c5ad0a1b16cddc85ba1c0d9cd7fdc86901f1d41852638695e1d71950e4ab3df3",
+  "notices_sha256": "b104d404d53773e19eadad74d1deecd4fd3e7695a66884c1aad036e7faf586ee",
+  "packages": [
+    {
+      "name": "@lmstudio/lms-isomorphic",
+      "version": "0.5.0",
+      "license": "Apache-2.0"
+    },
+    {
+      "name": "@lmstudio/sdk",
+      "version": "2.1.0",
+      "license": "MIT"
+    },
+    {
+      "name": "ansi-styles",
+      "version": "4.3.0",
+      "license": "MIT"
+    },
+    {
+      "name": "chalk",
+      "version": "4.1.2",
+      "license": "MIT"
+    },
+    {
+      "name": "color-convert",
+      "version": "2.0.1",
+      "license": "MIT"
+    },
+    {
+      "name": "color-name",
+      "version": "1.1.4",
+      "license": "MIT"
+    },
+    {
+      "name": "has-flag",
+      "version": "4.0.0",
+      "license": "MIT"
+    },
+    {
+      "name": "supports-color",
+      "version": "7.2.0",
+      "license": "MIT"
+    },
+    {
+      "name": "ws",
+      "version": "8.22.2",
+      "license": "MIT"
+    },
+    {
+      "name": "zod",
+      "version": "3.25.76",
+      "license": "MIT"
+    },
+    {
+      "name": "zod-to-json-schema",
+      "version": "3.25.2",
+      "license": "ISC"
+    }
+  ]
+}

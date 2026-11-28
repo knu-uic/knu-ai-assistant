@@ -15,8 +15,18 @@ export async function copyApiSource(repoRoot, appRoot) {
     recursive: true,
     filter(source) {
       const parts = path.relative(sourceRoot, source).split(path.sep);
-      return !parts.some(part => ["__pycache__", ".pytest_cache", ".secrets", ".env"].includes(part))
+      return !parts.some(part => ["__pycache__", ".pycache", ".pytest_cache", ".secrets", ".env"].includes(part))
+        && !(parts[0] === "third_party" && parts[1] === "rhwp" &&
+          (parts[2] === "target" || (parts[2] === "build" && parts[3] === "upstream")))
+        && !(parts[0] === "third_party" && parts[1] === "hwp2hwpx")
         && parts[0] !== "data";
     },
   });
+  // Tiny layout fixtures may omit the optional manager; release builds must
+  // include the setup worker next to the already packaged Node runtime.
+  if (await fs.stat(path.join(repoRoot,"server/manager/package.json")).catch(()=>null)) {
+    await fs.mkdir(path.join(appRoot,"server/api/shared/model_providers"),{recursive:true});
+    for(const name of ["runtime.mjs","installation.mjs"])
+      await fs.copyFile(path.join(repoRoot,"server/manager/shared/model-providers",name),path.join(appRoot,"server/api/shared/model_providers",name));
+  }
 }

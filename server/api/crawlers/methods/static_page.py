@@ -159,7 +159,32 @@ def _structured_content(content_el: Tag) -> tuple[str, list[dict]]:
     return content, tables
 
 
+def static_page_document(content: str, tables: list[dict]) -> dict:
+    """Restore the table positions and merged cells from stored static-page extraction."""
+    from office_engine.blocks import build
+
+    blocks = []
+    remaining = content
+    for table in tables:
+        before, match, after = remaining.partition(_clean_text(_markdown_table(table)))
+        if not match:
+            continue
+        if before.strip():
+            blocks.append({"kind": "text", "text": before.strip()})
+        cells = [
+            {"row": cell["row"], "column": cell["column"], "rowspan": cell["row_span"],
+             "colspan": cell["column_span"], "header": cell["header"], "text": cell["text"]}
+            for cell in table["source_cells"]
+        ]
+        blocks.append({"kind": "table", "table": {"caption": table.get("caption"), "cells": cells}})
+        remaining = after
+    if remaining.strip():
+        blocks.append({"kind": "text", "text": remaining.strip()})
+    return build(blocks, format_name="html")
+
+
 class StaticPageCrawler:
+    ACADEMIC_TYPE = "guide"
     def __init__(self, config: StaticPageConfig):
         self.config = config
         self.SOURCE_CODE = config.source_code
@@ -225,11 +250,12 @@ class StaticPageCrawler:
 
             "url": self.config.page_url,
             "assets": [],
-            "replace_by_source": True,
+            "refresh_existing": True,
             "extra": {
                 "content_format": "markdown_with_structured_tables",
                 "table_schema_version": 1,
                 "tables": tables,
+                "document": static_page_document(content, tables),
             } if tables else None,
             # A curated static information page already has a stable source,
             # title, category and body. Avoid a slow, lossy LLM round-trip for

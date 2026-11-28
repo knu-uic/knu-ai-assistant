@@ -2,9 +2,10 @@ import base64
 import asyncio
 import json
 import logging
+import re
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-import fcntl
 import os
 from functools import lru_cache
 from pathlib import Path
@@ -36,6 +37,8 @@ from config import (
 )
 from api.runtime_settings import load_settings
 from api.codex_oauth import codex_response
+from process_lock import exclusive_file_lock, async_exclusive_file_lock
+from contextlib import asynccontextmanager
 
 load_dotenv()
 
@@ -48,18 +51,23 @@ _LOCAL_INFERENCE_LOCK_PATH = Path(tempfile.gettempdir()) / "knu-local-inference.
 def local_inference_slot(provider: str | None = None):
     """Serialize local Ollama/LM Studio inference across worker and API processes."""
     active_provider = str(
-        provider or load_settings().get("vlm", {}).get("provider") or ""
+        provider or load_settings().get("refine", {}).get("provider") or ""
     ).lower()
     if active_provider not in {"ollama", "lmstudio", "local"}:
         yield
         return
     with _LOCAL_INFERENCE_THREAD_LOCK:
-        with _LOCAL_INFERENCE_LOCK_PATH.open("a+") as lock_file:
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+        with exclusive_file_lock(_LOCAL_INFERENCE_LOCK_PATH):
+            yield
+
+
+@asynccontextmanager
+async def async_local_inference_slot(provider: str):
+    if provider not in {"ollama","lmstudio","local"}:
+        yield
+        return
+    async with async_exclusive_file_lock(_LOCAL_INFERENCE_LOCK_PATH):
+        yield
 
 # 임베딩 벡터 차원 수(pgvector schema와 반드시 동일해야 하며, embedding model 변경 시 함께 수정)
 _embedding_dim_raw = os.getenv("EMBEDDING_DIM")
@@ -77,16 +85,6 @@ def _env_int(name: str, default: int) -> int:
         return default
     try:
         return int(raw)
-    except ValueError:
-        return default
-
-
-def _env_float(name: str, default: float) -> float:
-    raw = os.getenv(name)
-    if raw is None or raw.strip() == "":
-        return default
-    try:
-        return float(raw)
     except ValueError:
         return default
 
@@ -139,18 +137,14 @@ def get_attachment_name_reserve() -> int:
 
 @lru_cache(maxsize=2)
 def _get_reranker(model_name: str, max_length: int):
-    # import을 lazy 하게: 다른 코드 경로(예: 크롤러)는 torch를 안 쓰는데
-    # 모듈 top-level import면 매번 ~수 초 페널티가 붙는다.
-    from sentence_transformers import CrossEncoder
-    return CrossEncoder(
-        model_name,
-        max_length=max_length,
-        local_files_only=True,
-    )
+    from retrieval.local_reranker import load_reranker
+    return load_reranker(model_name, max_length)
 
 
 def clear_reranker_cache() -> None:
     _get_reranker.cache_clear()
+    from retrieval.local_reranker import release_memory
+    release_memory()
 
 
 # ── VLM 이미지 → 텍스트 유틸 ────────────────────────────────────
@@ -159,21 +153,26 @@ def clear_reranker_cache() -> None:
 
 
 def _active_vlm() -> dict:
-    return load_settings()["vlm"]
+    return load_settings()["school_chat"]
 
 
 def _local_extra_body(provider: str) -> dict:
     """Return the provider-native switch that disables extraction reasoning."""
+    if provider == "vllm":
+        return {}
     if provider == "ollama":
         # Ollama's OpenAI-compatible endpoint maps this top-level field to
-        # `think: false`. `chat_template_kwargs` is an LM Studio option and is
-        # ignored by Ollama, which otherwise enables thinking by default.
+        # `think: false`. Template kwargs are not the control for this API.
         return {"reasoning_effort": "none"}
-    return {"chat_template_kwargs": {"enable_thinking": False}}
+    return {"reasoning_effort": "none"}
 
 
 class ImageOutputError(ValueError):
     """Image extraction failed; partial output must not be indexed."""
+
+
+class ImageOutputSchemaError(ImageOutputError):
+    """A complete provider response did not match its output contract."""
 
 
 class ImageOutputTruncated(ImageOutputError):
@@ -182,6 +181,47 @@ class ImageOutputTruncated(ImageOutputError):
 
 class ImageAnalysisTimeout(ImageOutputError):
     """The image request exceeded its inference deadline."""
+
+
+class ImageOutputRepetition(ImageOutputError):
+    """Generation stopped making progress; do not index its partial output."""
+
+
+_IMAGE_REPETITION = re.compile(r"(.{32,256}?)\1{7,}", re.S)
+_SHORT_REPETITION = re.compile(r"(.{1,31}?)\1{127,}$", re.S)
+
+
+def _image_repetition(text: str) -> dict | None:
+    """Conservative runaway guard, not a deduplicator for normal OCR rows.
+
+    Require >=8 identical blocks covering >=1024 characters. Digits, short
+    repeated labels, JSON punctuation and ordinary recurring table values do
+    not qualify. Keep original pixels and mark for review rather than accepting
+    a shortened answer when this heuristic fires.
+    """
+    tail = text[-4096:]
+    if len(tail) < 1024:
+        return None
+    if len(tail) - len(tail.rstrip()) >= 1024:
+        return {"repeatedCharacters": len(tail) - len(tail.rstrip()), "periodCharacters": 1}
+    # The document recognizer can stall on a short label (e.g. "DB ").
+    # Require a long, uninterrupted tail; normal repeated table cells with
+    # changing rows and purely numeric patterns must not be rejected.
+    short = _SHORT_REPETITION.search(tail)
+    if short and len(short.group()) >= 1024 and any(c.isalpha() for c in short.group(1)):
+        return {"repeatedCharacters": len(short.group()), "periodCharacters": len(short.group(1))}
+    for match in _IMAGE_REPETITION.finditer(tail):
+        unit = match.group(1)
+        if len(match.group()) >= 1024 and len(set(unit)) >= 8 and sum(c.isalpha() for c in unit) >= 12:
+            return {"repeatedCharacters": len(match.group()), "periodCharacters": len(unit)}
+    return None
+
+
+def _image_options(model: str) -> dict:
+    options = {"num_predict": VLM_MAX_OUTPUT_TOKENS, "num_ctx": VLM_CONTEXT_WINDOW_TOKENS,
+               "temperature": 0, "top_p": 1, "repeat_penalty": 1,
+               "presence_penalty": 0, "frequency_penalty": 0}
+    return options
 
 
 class _OllamaChatOpenAI(ChatOpenAI):
@@ -202,7 +242,10 @@ def _ollama_chat_url(base_url: str) -> str:
     return urlunsplit((parts.scheme, parts.netloc, f"{path}/api/chat", parts.query, ""))
 
 
-async def _ollama_image_request(settings: dict, model: str, image_b64: str, prompt: str) -> str:
+async def _ollama_image_request(settings: dict, model: str, image_b64: str, prompt: str,
+                                *, options: dict | None = None, json_format: bool | None = None,
+                                serial_decode: bool | None = None, diagnostics_out: dict | None = None,
+                                output_schema: dict | None = None) -> str:
     # A single native message avoids the OpenAI adapter splitting text/image
     # into separate messages. num_ctx bounds the KV cache, including for Qwen.
     payload = {
@@ -211,22 +254,49 @@ async def _ollama_image_request(settings: dict, model: str, image_b64: str, prom
         "stream": True,
         "think": False,
         "truncate": False,
-        "options": {
-            "num_predict": VLM_MAX_OUTPUT_TOKENS,
-            "num_ctx": VLM_CONTEXT_WINDOW_TOKENS,
-            "temperature": 0,
-            "top_p": 1,
-            "repeat_penalty": 1,
-            "presence_penalty": 0,
-            "frequency_penalty": 0,
-        },
+        "options": options if options is not None else _image_options(model),
     }
+    if output_schema is not None:
+        payload['format'] = output_schema
+    elif json_format is True or (json_format is None and '"kind"' in prompt and "JSON" in prompt):
+        payload["format"] = "json"
+    if serial_decode is None:
+        # Narrow, tested workaround for Qwen3.8 MLX vision in Ollama 0.40.1.
+        # Other models and text-only chat keep their original execution path.
+        serial_decode = model.rsplit("/", 1)[-1].lower().startswith("qwen3.8:") and model.lower().endswith("-mlx")
+    if serial_decode:
+        # Ollama 0.40.1 MLX parks speculative drafting for logprobs requests.
+        # Per-request diagnostic/workaround only; no persistent runtime edits.
+        # https://github.com/ollama/ollama/blob/v0.40.1/mlxrunner/speculate.go
+        payload["logprobs"] = True
     headers = {}
     if settings.get("api_key"):
         headers["Authorization"] = f"Bearer {settings['api_key']}"
 
+    started = time.monotonic()
+    output_cap = payload["options"]["num_predict"]
+    diagnostics = {"provider": "ollama", "model": model, "maxOutputTokens": output_cap,
+                   "contextWindowTokens": payload["options"]["num_ctx"], "serialDecode": serial_decode,
+                   "outputCharacters": 0, "thinkingCharacters": 0,
+                   "streamEvents": 0, "emptyContentEvents": 0,
+                   "firstEventSeconds": None, "firstContentSeconds": None,
+                   "lastContentSeconds": None}
+
+    def record_failure(error, reason):
+        diagnostics.setdefault("reason", reason)
+        diagnostics["elapsedSeconds"] = round(time.monotonic() - started, 3)
+        error.diagnostics = dict(diagnostics)
+        if diagnostics_out is not None:
+            diagnostics_out.update(diagnostics)
+        _LOGGER.warning("Image extraction failed: %s", json.dumps(diagnostics, ensure_ascii=False))
+        return error
+
     async def request():
         output: list[str] = []
+        tail = ""
+        checked_characters = 0
+        empty_run = 0
+        last_progress = started
         async with httpx.AsyncClient(timeout=VLM_TIMEOUT_SECONDS, headers=headers) as client:
             async with client.stream("POST", _ollama_chat_url(settings.get("base_url", "")), json=payload) as response:
                 response.raise_for_status()
@@ -234,19 +304,62 @@ async def _ollama_image_request(settings: dict, model: str, image_b64: str, prom
                     if not line.strip():
                         continue
                     event = json.loads(line)
-                    if not isinstance(event, dict) or event.get("error"):
+                    if not isinstance(event, dict):
                         raise ImageOutputError("Ollama image response failed")
+                    if event.get("error"):
+                        # Keep a bounded diagnostic, never retry a failed MLX
+                        # kernel/cache operation or accept its partial JSON.
+                        diagnostics.update(reason="provider_runtime_error", providerError=str(event["error"])[:400])
+                        raise ImageOutputError("Image provider runtime failed; review required")
                     message = event.get("message") or {}
                     content = message.get("content", "")
                     if not isinstance(content, str):
                         raise ImageOutputError("Invalid Ollama image content")
+                    now = time.monotonic()
+                    elapsed = round(now - started, 3)
+                    diagnostics['streamEvents'] += 1
+                    if diagnostics['firstEventSeconds'] is None:
+                        diagnostics['firstEventSeconds'] = elapsed
                     output.append(content)
+                    diagnostics["outputCharacters"] += len(content)
+                    thinking = str(message.get("thinking") or "")
+                    diagnostics["thinkingCharacters"] += len(thinking)
+                    if content:
+                        if diagnostics['firstContentSeconds'] is None:
+                            diagnostics['firstContentSeconds'] = elapsed
+                        diagnostics['lastContentSeconds'] = elapsed
+                    if content or thinking:
+                        empty_run = 0
+                        last_progress = now
+                    elif not event.get('done'):
+                        empty_run += 1
+                        diagnostics['emptyContentEvents'] += 1
+                        # UTF-8 assembly can produce a few empty deltas. Hundreds
+                        # of empty decoded tokens over 15 seconds are a stalled
+                        # generation, not useful progress or a transport timeout.
+                        if empty_run >= 128 and now - last_progress >= 15:
+                            diagnostics.update(reason='empty_token_loop', consecutiveEmptyEvents=empty_run)
+                            raise ImageOutputRepetition('Image generation emitted empty decoded tokens without progress')
+                    if event.get("done"):
+                        diagnostics.update(finishReason=event.get("done_reason"), outputTokens=event.get("eval_count"),
+                                           promptTokens=event.get("prompt_eval_count"), cachedPromptTokens=event.get("prompt_eval_cached_count"),
+                                           loadSeconds=(event.get("load_duration") or 0)/1e9,
+                                           prefillSeconds=(event.get("prompt_eval_duration") or 0)/1e9,
+                                           generationSeconds=(event.get("eval_duration") or 0)/1e9)
+                    tail = (tail + content)[-4096:]
+                    if diagnostics["outputCharacters"] - checked_characters >= 64 or event.get("done"):
+                        checked_characters = diagnostics["outputCharacters"]
+                        repeated = _image_repetition(tail)
+                        if repeated:
+                            diagnostics.update(reason="repetition", **repeated)
+                            raise ImageOutputRepetition("Image output repeated without progress; generation cancelled")
                     if event.get("done"):
                         if event.get("done_reason") == "length":
+                            diagnostics["reason"] = "output_limit"
                             raise ImageOutputTruncated("Image output reached its token limit")
                         if event.get("done_reason") != "stop":
                             raise ImageOutputError("Image response did not finish normally")
-                        if isinstance(event.get("eval_count"), int) and event["eval_count"] > VLM_MAX_OUTPUT_TOKENS:
+                        if isinstance(event.get("eval_count"), int) and event["eval_count"] > output_cap:
                             raise ImageOutputError("Image provider exceeded the requested token limit")
                         text = "".join(output).strip()
                         if not text:
@@ -255,6 +368,8 @@ async def _ollama_image_request(settings: dict, model: str, image_b64: str, prom
                             "Image extraction completed: provider=ollama model=%s output_tokens=%s prompt_tokens=%s",
                             model, event.get("eval_count"), event.get("prompt_eval_count"),
                         )
+                        if diagnostics_out is not None:
+                            diagnostics_out.update(diagnostics, elapsedSeconds=round(time.monotonic()-started, 3))
                         return text
         raise ImageOutputError("Image stream ended without a completion event")
 
@@ -262,20 +377,23 @@ async def _ollama_image_request(settings: dict, model: str, image_b64: str, prom
         # Total deadline includes model loading, prefill and streaming, not the
         # wait for the shared inference lock. Cancellation closes the stream.
         return await asyncio.wait_for(request(), timeout=VLM_TIMEOUT_SECONDS)
+    except ImageOutputError as exc:
+        record_failure(exc, "invalid_response")
+        raise
     except (TimeoutError, httpx.TimeoutException) as exc:
-        raise ImageAnalysisTimeout("Image analysis exceeded its time limit") from exc
+        raise record_failure(ImageAnalysisTimeout("Image analysis exceeded its time limit"), "timeout") from exc
     except httpx.HTTPStatusError as exc:
-        raise ImageOutputError(f"Image provider returned HTTP {exc.response.status_code}") from exc
+        raise record_failure(ImageOutputError(f"Image provider returned HTTP {exc.response.status_code}"), "provider_http_error") from exc
     except (httpx.HTTPError, json.JSONDecodeError, AttributeError) as exc:
-        raise ImageOutputError("Invalid or interrupted image response") from exc
+        raise record_failure(ImageOutputError("Invalid or interrupted image response"), "invalid_response") from exc
 
 
-def _ollama_image_to_text(settings: dict, model: str, image_b64: str, prompt: str) -> str:
+def _ollama_image_to_text(settings: dict, model: str, image_b64: str, prompt: str, *, output_schema=None) -> str:
     # The synchronous extractor can also be called by an async worker. Run the
     # cancellable HTTP request on its own loop without nesting asyncio.run().
     with ThreadPoolExecutor(max_workers=1) as executor:
         return executor.submit(
-            asyncio.run, _ollama_image_request(settings, model, image_b64, prompt)
+            asyncio.run, _ollama_image_request(settings, model, image_b64, prompt, output_schema=output_schema)
         ).result()
 
 
@@ -283,17 +401,19 @@ def _ollama_image_to_text(settings: dict, model: str, image_b64: str, prompt: st
 def _vlm_client(provider: str, model: str, base_url: str, api_key: str):
     """설정 조합별 LangChain 클라이언트. 설정 변경 시 새 키로 자동 교체된다."""
     if provider == "google":
+        from api.generation_options import google_native_thinking_options
         return ChatGoogleGenerativeAI(
             model=model, google_api_key=api_key, temperature=0,
+            **google_native_thinking_options(model),
             max_output_tokens=VLM_MAX_OUTPUT_TOKENS, timeout=VLM_TIMEOUT_SECONDS,
             max_retries=0,
         )
-    if provider in {"lmstudio", "ollama"}:
+    if provider in {"lmstudio", "ollama", "vllm"}:
         default_url = "http://127.0.0.1:11434/v1" if provider == "ollama" else "http://127.0.0.1:1234/v1"
         client_class = _OllamaChatOpenAI if provider == "ollama" else ChatOpenAI
         return client_class(
             model=model,
-            base_url=base_url or default_url,
+            base_url=base_url or ("http://127.0.0.1:8000/v1" if provider == "vllm" else default_url),
             api_key=api_key or "local",
             temperature=0,
             max_tokens=VLM_MAX_OUTPUT_TOKENS,
@@ -301,9 +421,10 @@ def _vlm_client(provider: str, model: str, base_url: str, api_key: str):
             max_retries=0,
             extra_body=_local_extra_body(provider),
         )
+    from api.generation_options import generation_options, output_token_options
     return ChatOpenAI(
-        model=model, api_key=api_key, temperature=0,
-        max_tokens=VLM_MAX_OUTPUT_TOKENS, timeout=VLM_TIMEOUT_SECONDS, max_retries=0,
+        model=model, api_key=api_key, **generation_options('openai',model),
+        **output_token_options('openai', model, VLM_MAX_OUTPUT_TOKENS), timeout=VLM_TIMEOUT_SECONDS, max_retries=0,
     )
 
 
@@ -314,56 +435,72 @@ def _vlm_image_block(data_url: str, provider: str) -> dict:
     return {"type": "image_url", "image_url": data_url}
 
 
-def image_to_text(image_bytes: bytes, mime: str, prompt: str, model: str = LLM_MODEL) -> str:
+def image_to_text(image_bytes: bytes, mime: str, prompt: str, model: str = LLM_MODEL, *, output_schema: dict | None = None) -> str:
     """이미지 bytes를 VLM에 던져 텍스트로 받는다."""
     settings = _active_vlm()
     active_model = settings["model"] or model
     image_b64 = base64.b64encode(image_bytes).decode()
     data_url = f"data:{mime};base64,{image_b64}"
+    # Active page extraction supplies its complete block/region schema explicitly.
+    # Retain the old one-field envelope only for legacy diagnostic callers.
+    wrapped = output_schema is None and '[문서 전사 끝]' in prompt
+    schema = output_schema
+    if wrapped:
+        schema = {'title':'PageTranscription','type':'object','properties':{'text':{'type':'string'}},
+                  'required':['text'],'additionalProperties':False}
+        prompt += '\n전사 결과 전체를 JSON 객체의 text 문자열에 넣어 반환한다.'
+    elif schema is None and '"kind"' in prompt and 'JSON' in prompt:
+        schema = {"type": "object"}
+    def decode(raw):
+        if not wrapped:
+            return raw
+        try:
+            value = json.loads(raw)
+            if set(value) != {'text'} or not isinstance(value['text'],str):
+                raise ValueError('Invalid transcription envelope')
+            return value['text']
+        except (ValueError, TypeError) as error:
+            raise ImageOutputSchemaError('VLM transcription did not match its JSON schema') from error
     if settings["provider"] == "openai-codex":
-        return codex_response(prompt, model=active_model, image_data_url=data_url)
+        return decode(codex_response(prompt, model=active_model, image_data_url=data_url,
+            output_schema=schema))
     msg = HumanMessage(content=[
         {"type": "text", "text": prompt},
         _vlm_image_block(data_url, settings["provider"]),
     ])
     with local_inference_slot(settings["provider"]):
         if settings["provider"] == "ollama":
-            return _ollama_image_to_text(settings, active_model, image_b64, prompt)
-        response = _vlm_client(
+            return decode(_ollama_image_to_text(settings, active_model, image_b64, prompt, output_schema=schema))
+        client = _vlm_client(
             settings["provider"], active_model, settings["base_url"], settings["api_key"]
-        ).invoke([msg])
+        )
+        if schema is not None:
+            options = {'strict': True} if settings['provider'] == 'openai' else {}
+            structured = client.with_structured_output(schema, method='json_schema', include_raw=True, **options).invoke([msg])
+            if structured.get('parsing_error') or structured.get('parsed') is None:
+                raise ImageOutputSchemaError('VLM output did not match its JSON schema')
+            response = structured['raw']
+            text = json.dumps(structured['parsed'], ensure_ascii=False)
+        else:
+            response = client.invoke([msg])
+            text = response.content if isinstance(response.content, str) else str(response.content)
     reason = str(response.response_metadata.get("finish_reason", "")).upper()
     if reason in {"LENGTH", "MAX_TOKENS", "FINISHREASON.MAX_TOKENS"}:
         raise ImageOutputTruncated("Image output reached its token limit")
-    text = response.content if isinstance(response.content, str) else str(response.content)
     if not text.strip():
         raise ImageOutputError("Empty image response")
-    return text
+    return decode(text)
 
 
 def get_llm():
-    settings = _active_vlm()
-    provider = settings["provider"]
-    if provider == "openai-codex":
-        # Codex 선택은 OCR/VLM 이미지 추출에만 적용하고, 공지 구조화와
-        # RAG 답변은 기존 서버 LLM 설정을 유지한다.
-        provider = {"local": "lmstudio", "openai-api": "openai", "gemini": "google"}.get(
-            (VLM_PROVIDER or "local").lower(), (VLM_PROVIDER or "local").lower()
-        )
-        settings = {
-            **settings,
-            "provider": provider,
-            "model": LLM_MODEL,
-            "api_key": GOOGLE_API_KEY if provider == "google" else OPENAI_API_KEY,
-        }
-    return _text_llm(settings)
+    return get_refine_llm()
 
 
 def get_refine_llm():
     """Use the independently configured notice-refinement model."""
     settings = load_settings()["refine"]
     if settings["provider"] == "openai-codex":
-        return _CodexRefineClient(settings["model"])
+        return _CodexRefineClient(settings["model"], settings.get("reasoning_effort"))
     return _text_llm(settings)
 
 
@@ -372,17 +509,19 @@ class RefineOutputError(ValueError):
 
 
 class _CodexRefineClient:
-    def __init__(self, model: str):
+    def __init__(self, model: str, reasoning_effort: str | None = None):
         self.model = model
+        self.reasoning_effort = reasoning_effort
 
     def with_structured_output(self, schema: type[BaseModel], **_kwargs):
-        return _CodexStructuredRefine(self.model, schema)
+        return _CodexStructuredRefine(self.model, schema, self.reasoning_effort)
 
 
 class _CodexStructuredRefine:
-    def __init__(self, model: str, schema: type[BaseModel]):
+    def __init__(self, model: str, schema: type[BaseModel], reasoning_effort: str | None = None):
         self.model = model
         self.schema = schema
+        self.reasoning_effort = reasoning_effort
 
     def invoke(self, messages: list) -> BaseModel:
         system_text = "\n\n".join(
@@ -397,7 +536,9 @@ class _CodexStructuredRefine:
             "Do not include markdown fences or explanatory text.\n"
             f"{json.dumps(self.schema.model_json_schema(), ensure_ascii=False)}"
         )
-        raw = codex_response(prompt, model=self.model, instructions=instructions).strip()
+        raw = codex_response(prompt, model=self.model, instructions=instructions,
+            output_schema=self.schema.model_json_schema(), reasoning_effort=self.reasoning_effort,
+            prefer_reasoning_off=True).strip()
         if raw.startswith("```"):
             raw = raw.split("\n", 1)[-1].removesuffix("```").strip()
         try:
@@ -417,37 +558,70 @@ class _CodexStructuredRefine:
         return results
 
 
+def _refine_local_reasoning(provider: str, model: str, base: str, key: str, effort):
+    from api.generation_options import reasoning_off_choice
+    from api.lmstudio_models import lmstudio_catalog_reasoning, lmstudio_catalog_url, lmstudio_on_alias
+
+    if provider not in {"ollama", "lmstudio"} or (
+            effort is not None and (provider, effort) != ("lmstudio", "on")):
+        return effort
+    try:
+        headers = {"Authorization": f"Bearer {key}"}
+        with httpx.Client(timeout=4) as client:
+            if provider == "ollama":
+                root = base.rstrip("/").removesuffix("/v1")
+                response = client.post(f"{root}/api/show", json={"model": model}, headers=headers)
+                response.raise_for_status()
+                metadata = response.json().get("thinking")
+            else:
+                response = client.get(lmstudio_catalog_url(base), headers=headers)
+                response.raise_for_status()
+                metadata = lmstudio_catalog_reasoning(response.json(), model)
+        allowed = metadata.get("values" if provider == "ollama" else "allowed_options") if metadata else None
+        if isinstance(allowed, list):
+            if effort is None:
+                return reasoning_off_choice(allowed) if allowed not in ([False], ["off"]) else None
+            if provider == "lmstudio" and lmstudio_on_alias(allowed, metadata.get("default")) is not None:
+                return None
+    except (httpx.HTTPError, ValueError, TypeError, AttributeError):
+        pass
+    return effort
+
+
 def _text_llm(settings: dict):
+    from api.generation_options import generation_options
+
     provider = settings["provider"]
     model = settings["model"] or LLM_MODEL
     api_key = settings["api_key"]
+    effort = settings.get("reasoning_effort")
     if provider == "google":
+        from api.generation_options import google_native_thinking_options
         return ChatGoogleGenerativeAI(
             model=model,
             google_api_key=api_key,
             temperature=0,
+            **google_native_thinking_options(model),
         )
 
     if provider == "openai":
-        return ChatOpenAI(
-            model=model,
-            api_key=api_key,
-            temperature=0,
-        )
+        return ChatOpenAI(model=model, api_key=api_key, **generation_options(provider, model, reasoning_effort=effort))
 
-    if provider in {"lmstudio", "ollama"}:
-        default_url = "http://127.0.0.1:11434/v1" if provider == "ollama" else OPENAI_COMPAT_BASE_URL
+    if provider in {"lmstudio", "ollama", "vllm"}:
+        default_url = {"ollama": "http://127.0.0.1:11434/v1", "vllm": "http://127.0.0.1:8000/v1",
+                       "lmstudio": OPENAI_COMPAT_BASE_URL or "http://127.0.0.1:1234/v1"}[provider]
+        base_url = settings["base_url"] or default_url
+        key = api_key or "local"
+        effort = _refine_local_reasoning(provider, model, base_url, key, effort)
+        options = generation_options(provider, model, reasoning_effort=effort)
         client_class = _OllamaChatOpenAI if provider == "ollama" else ChatOpenAI
         return client_class(
             model=model,
-            base_url=settings["base_url"] or default_url,
-            api_key=api_key or "local",
+            base_url=base_url,
+            api_key=key,
             # 구조화 추출은 재현성과 사실 보존이 중요하므로 기본값을 최저로 둔다.
-            temperature=_env_float("LOCAL_LLM_TEMPERATURE", 0.0),
-            # Gemma 계열 chat template가 지원하는 내부 추론은 공지 구조화에는
-            # 불필요하다. LM Studio가 모델 기본값으로 thinking을 켜더라도
-            # 명시적으로 비활성화해 수집 지연과 불필요한 token 소비를 막는다.
-            extra_body=_local_extra_body(provider),
+            temperature=options.pop("temperature"),
+            extra_body=options,
             # OpenAI-compatible local models do not always emit a stop token
             # reliably for OCR/structured-output requests. Without a limit,
             # one malformed response can occupy LM Studio until its full
@@ -466,6 +640,10 @@ def _active_embedding() -> dict:
 
 @lru_cache(maxsize=12)
 def _embedding_client(provider: str, model: str, base_url: str, api_key: str, dimension: int):
+    if provider == "ollama":
+        from embedding.ollama import OllamaEmbeddings
+        return OllamaEmbeddings(model, base_url, api_key, dimension)
+
     if provider == "google":
         return GoogleGenerativeAIEmbeddings(
             model=model,
@@ -488,7 +666,7 @@ def _embedding_client(provider: str, model: str, base_url: str, api_key: str, di
         )
         return OpenAIEmbeddings(
             model=model,
-            base_url=base_url or default_url,
+            base_url=base_url or ("http://127.0.0.1:8000/v1" if provider == "vllm" else default_url),
             api_key=api_key or "local",
             dimensions=dimension,
             check_embedding_ctx_length=False,

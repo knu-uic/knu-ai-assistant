@@ -10,7 +10,7 @@ import time
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 from dotenv import load_dotenv
 from playwright.sync_api import APIRequestContext, sync_playwright
@@ -25,15 +25,11 @@ from sync.common import (
     write_json,
 )
 from db import (
-    delete_canvas_lecture_tasks,
-    delete_canvas_notice_tasks,
     ensure_users_schema,
     get_user,
-    set_favorite_courses,
-    upsert_lms_course,
-    upsert_lms_task,
     upsert_user,
 )
+from db.lms import save_web_lms
 DEFAULT_STUDENT_ID = ""
 
 
@@ -50,14 +46,14 @@ def _parse_canvas_date(value: str | None) -> date | None:
             return None
 
 
-def _request_context(playwright, base_url: str, state_path: Path) -> APIRequestContext:
+def _request_context(playwright, base_url: str, state_path: Path, *, allow_global_token=True) -> APIRequestContext:
     token = None
     token_path = canvas_token_path(state_path)
     if token_path.exists():
         token = token_path.read_text(encoding="utf-8").strip()
-    if not token:
+    if not token and allow_global_token:
         token = os.getenv("CANVAS_ACCESS_TOKEN") or os.getenv("KNU_LMS_TOKEN")
-        
+
     headers = {"Accept": "application/json"}
     storage_state = str(state_path) if state_path.exists() else None
 
@@ -81,21 +77,21 @@ def _refresh_learningx_session_with_token(token: str, state_path: Path, lms_url:
             "Authorization": f"Bearer {token}",
             "Accept": "application/json"
         }
-        
+
         # 1. 수강 중인 임의의 코스 ID 획득
         courses_url = build_url(lms_url, "/api/v1/courses")
         res = requests.get(courses_url, headers=headers, params={"enrollment_state": "active", "per_page": 1}, timeout=10)
         if not res.ok:
             print(f"[LMS Sync] 코스 조회 실패 (Token Invalid 가능성): {res.status_code}", flush=True)
             return False
-            
+
         courses = res.json()
         if not isinstance(courses, list) or not courses:
             print("[LMS Sync] 활성화된 코스가 없어 갱신할 수 없습니다.", flush=True)
             return False
-            
+
         course_id = courses[0]["id"]
-        
+
         # 2. sessionless_launch API 호출
         launch_api_url = build_url(
             lms_url,
@@ -110,12 +106,12 @@ def _refresh_learningx_session_with_token(token: str, state_path: Path, lms_url:
         if not launch_res.ok:
             print(f"[LMS Sync] sessionless_launch API 실패: {launch_res.status_code}", flush=True)
             return False
-            
+
         launch_url = launch_res.json().get("url")
         if not launch_url:
             print("[LMS Sync] Launch URL을 획득하지 못했습니다.", flush=True)
             return False
-            
+
         # 3. Playwright headless로 Launch URL 접속하여 쿠키 갱신
         with sync_playwright() as p:
             browser = p.chromium.launch(headless=True)
@@ -124,13 +120,13 @@ def _refresh_learningx_session_with_token(token: str, state_path: Path, lms_url:
                 context_opts["storage_state"] = str(state_path)
             context = browser.new_context(**context_opts)
             page = context.new_page()
-            
+
             page.goto(launch_url, wait_until="networkidle", timeout=20000)
             time.sleep(3)  # 쿠키 쓰기 대기
-            
+
             context.storage_state(path=str(state_path))
             browser.close()
-            
+
         print("[LMS Sync] Canvas 토큰 기반 LearningX 세션 쿠키 갱신 완료", flush=True)
         return True
     except Exception as e:
@@ -226,22 +222,37 @@ def _get_json_doseq(
 
 
 def _course_map(request: APIRequestContext) -> dict[int, str]:
-    courses = _get_json(
-        request,
-        "/api/v1/courses",
-        {
-            "enrollment_state": "active",
-            "per_page": 100,
-            "include[]": "term",
-        },
-    )
-    if not isinstance(courses, list):
-        return {}
-    return {
-        int(course["id"]): course.get("name") or course.get("course_code") or f"course_{course['id']}"
-        for course in courses
-        if course.get("id") is not None
-    }
+    path = "/api/v1/courses"
+    target = path + "?" + urlencode({"enrollment_state": "active", "per_page": 100, "include[]": "term"})
+    seen = set()
+    courses = {}
+    for _ in range(100):
+        if target in seen:
+            raise RuntimeError("활성 과목 조회에 동일한 페이지가 반복되었습니다.")
+        seen.add(target)
+        response = request.get(target)
+        if not response.ok:
+            raise RuntimeError(f"활성 과목을 가져오지 못했습니다. ({response.status})")
+        rows = response.json()
+        if not isinstance(rows, list):
+            raise RuntimeError("활성 과목 목록 형식을 확인하지 못했습니다.")
+        for row in rows:
+            try:
+                course_id = int(row["id"])
+                if course_id <= 0:
+                    raise ValueError
+            except (KeyError, TypeError, ValueError) as exc:
+                raise RuntimeError("활성 과목의 식별자를 확인하지 못했습니다.") from exc
+            courses[course_id] = row.get("name") or row.get("course_code") or f"course_{course_id}"
+        links = requests.utils.parse_header_links(response.headers.get("link", ""))
+        next_link = next((link["url"] for link in links if link.get("rel") == "next"), None)
+        if next_link is None:
+            return courses
+        parts = urlsplit(next_link)
+        if parts.path != path or not parts.query:
+            raise RuntimeError("활성 과목의 다음 페이지 주소를 확인하지 못했습니다.")
+        target = f"{path}?{parts.query}"
+    raise RuntimeError("활성 과목 페이지의 끝을 확인하지 못했습니다.")
 
 
 def _extract_student_id(profile: dict[str, Any], fallback: str) -> str:
@@ -265,15 +276,7 @@ def _sync_user_profile(
     return student_id, profile
 
 
-def _sync_courses(student_id: str, courses: dict[int, str]) -> int:
-    """`_course_map` 결과를 lms_courses 에 upsert. 학생-과목 매핑을 영구화."""
-    for course_id, course_name in courses.items():
-        upsert_lms_course(student_id, course_id, course_name)
-    return len(courses)
-
-
-def _sync_favorite_courses(request: APIRequestContext, student_id: str) -> None:
-    """Canvas 즐겨찾기 과목을 동기화하여 users(favorite_courses) 에 갱신."""
+def _favorite_courses(request: APIRequestContext) -> list[str] | None:
     try:
         fav_courses = _get_json(request, "/api/v1/users/self/favorites/courses")
         if isinstance(fav_courses, list):
@@ -282,9 +285,10 @@ def _sync_favorite_courses(request: APIRequestContext, student_id: str) -> None:
                 name = c.get("name") or c.get("course_code")
                 if name:
                     names.append(name.strip())
-            set_favorite_courses(student_id, sorted(names))
+            return sorted(names)
     except Exception as exc:
         print(f"Canvas 즐겨찾기 과목 동기화 실패: {exc}")
+    return None
 
 
 def _is_done_from_planner(item: dict[str, Any]) -> bool:
@@ -299,6 +303,8 @@ def _is_done_from_planner(item: dict[str, Any]) -> bool:
 
 def _task_type_from_plannable(item: dict[str, Any]) -> str:
     plannable_type = (item.get("plannable_type") or "").lower()
+    if plannable_type == "quiz":
+        return "quiz"
     if "announcement" in plannable_type or "discussion" in plannable_type:
         return "notice"
     return "assignment"
@@ -306,7 +312,7 @@ def _task_type_from_plannable(item: dict[str, Any]) -> str:
 
 def _sync_planner_items(
     request: APIRequestContext,
-    student_id: str,
+    record_task,
     courses: dict[int, str],
     days: int,
 ) -> int:
@@ -363,15 +369,20 @@ def _sync_planner_items(
                 or title
             )
 
-        upsert_lms_task(
-            student_id=student_id,
+        submissions = item.get("submissions") or {}
+        submitted = submissions.get("submitted")
+        if submitted is None and submissions.get("missing"):
+            submitted = False
+        record_task(
             task_type=_task_type_from_plannable(item),
             title=title,
+            course_id=course_id,
             course_name=course_name,
             due_date=_parse_canvas_date(due),
+            due_at=due,
             url=url,
             is_done=_is_done_from_planner(item),
-            source="canvas",
+            is_submitted=submitted,
             external_id=external_id,
             raw=item,
         )
@@ -381,7 +392,7 @@ def _sync_planner_items(
 
 def _sync_todo_items(
     request: APIRequestContext,
-    student_id: str,
+    record_task,
     courses: dict[int, str],
 ) -> int:
     items = _get_json(request, "/api/v1/users/self/todo", {"per_page": 100})
@@ -412,15 +423,16 @@ def _sync_todo_items(
                 or title
             )
 
-        upsert_lms_task(
-            student_id=student_id,
+        record_task(
             task_type="assignment",
             title=title,
+            course_id=course_id,
             course_name=course_name,
             due_date=_parse_canvas_date(assignment.get("due_at")),
+            due_at=assignment.get("due_at"),
             url=url,
             is_done=False,
-            source="canvas",
+            is_submitted=False if item.get("type") == "submitting" else None,
             external_id=external_id,
             raw=item,
         )
@@ -430,11 +442,11 @@ def _sync_todo_items(
 
 def _sync_announcements(
     request: APIRequestContext,
-    student_id: str,
+    record_task,
     courses: dict[int, str],
     days: int,
+    incomplete: set[str],
 ) -> int:
-    delete_canvas_notice_tasks(student_id)
     if not courses:
         return 0
 
@@ -453,9 +465,11 @@ def _sync_announcements(
             )
         except RuntimeError as exc:
             print(f"공지 동기화 건너뜀: course_{course_id} ({exc})")
+            incomplete.add("notice")
             continue
 
         if not isinstance(items, list):
+            incomplete.add("notice")
             continue
 
         for item in items:
@@ -470,15 +484,13 @@ def _sync_announcements(
             if url and url.startswith("/"):
                 url = build_url(DEFAULT_LMS_URL, url)
 
-            upsert_lms_task(
-                student_id=student_id,
+            record_task(
                 task_type="notice",
                 title=title,
                 course_name=course_name,
                 due_date=_parse_canvas_date(item.get("posted_at")),
                 url=url,
                 is_done=False,
-                source="canvas",
                 external_id="announcement:" + str(item.get("id") or url or title),
                 raw=item,
             )
@@ -488,18 +500,15 @@ def _sync_announcements(
 
 def _sync_lecture_items(
     request: APIRequestContext,
-    student_id: str,
+    record_task,
     courses: dict[int, str],
     learningx: requests.Session | None,
     base_url: str,
+    incomplete: set[str],
+    *,
+    session_path: Path = Path(DEFAULT_STATE_PATH),
 ) -> int:
-    """LearningX 기준 미시청 동영상 강의만 1행씩 upsert.
-
-    sync 시작 시 학생의 canvas lecture task 전부 선제 DELETE → 완료된 영상은
-    재삽입되지 않으므로 자연스럽게 사라짐. 이전 PR #25 의 `module:*` 행도
-    같은 트랜잭션 안에서 정리됨.
-    """
-    delete_canvas_lecture_tasks(student_id)
+    """Collect unwatched lectures for publication together with the other LMS items."""
     if not courses:
         return 0
 
@@ -512,15 +521,15 @@ def _sync_lecture_items(
                 learningx_success = True
             except RuntimeError as exc:
                 print(f"LearningX 강의 동기화 실패: course_{course_id} ({exc})", flush=True)
-                
+
                 # Canvas 토큰이 있으면 세션 쿠키 백그라운드 갱신 후 1회 재시도
-                token_path = canvas_token_path(Path(DEFAULT_STATE_PATH))
+                token_path = canvas_token_path(session_path)
                 if token_path.exists():
                     token_val = token_path.read_text(encoding="utf-8").strip()
                     if token_val:
-                        if _refresh_learningx_session_with_token(token_val, Path(DEFAULT_STATE_PATH), base_url):
+                        if _refresh_learningx_session_with_token(token_val, session_path, base_url):
                             # learningx 세션 객체 쿠키 갱신 및 재생성
-                            new_learningx = _learningx_session(base_url, Path(DEFAULT_STATE_PATH))
+                            new_learningx = _learningx_session(base_url, session_path)
                             if new_learningx is not None:
                                 try:
                                     print(f"LearningX 강의 동기화 재시도 중: course_{course_id}", flush=True)
@@ -530,11 +539,11 @@ def _sync_lecture_items(
                                     learningx = new_learningx
                                 except RuntimeError as retry_exc:
                                     print(f"LearningX 강의 동기화 재시도 실패: {retry_exc}", flush=True)
-                
+
                 if not learningx_success:
                     print(f"LearningX 강의 동기화 최종 실패(Canvas API 폴백 시도): course_{course_id}", flush=True)
                     learningx_success = False
-                
+
             if learningx_success:
                 for module in modules:
                     module_name = module.get("title") or ""
@@ -560,20 +569,18 @@ def _sync_lecture_items(
                         item_title = item.get("title") or "동영상 강의"
                         title = f"{module_name} · {item_title}" if module_name else item_title
                         url = f"{base_url.rstrip('/')}/courses/{course_id}/modules/items/{item_id}"
-                        due_date = _parse_canvas_date(
-                            item.get("content_data", {}).get("due_at")
-                        )
+                        due = content_data.get("due_at")
 
-                        upsert_lms_task(
-                            student_id=student_id,
+                        record_task(
                             task_type="lecture",
                             title=title,
+                            course_id=course_id,
                             course_name=course_name,
-                            due_date=due_date,
+                            due_date=_parse_canvas_date(due),
+                            due_at=due,
                             progress=None,
                             url=url,
                             is_done=False,
-                            source="canvas",
                             external_id=f"lecture_item:{course_id}:{item_id}",
                             raw=item,
                         )
@@ -607,9 +614,11 @@ def _sync_lecture_items(
                 )
             except RuntimeError as exc:
                 print(f"강의 동기화 건너뜀: course_{course_id} ({exc})")
+                incomplete.add("lecture")
                 continue
 
         if not isinstance(modules, list):
+            incomplete.add("lecture")
             continue
 
         for module in modules:
@@ -631,21 +640,19 @@ def _sync_lecture_items(
 
                 item_title = item.get("title") or item.get("name") or "강의 영상"
                 title = f"{module_name} · {item_title}" if module_name else item_title
-                due_date = _parse_canvas_date(
-                    (item.get("content_details") or {}).get("due_at")
-                )
+                due = (item.get("content_details") or {}).get("due_at")
                 url = item.get("html_url") or f"{DEFAULT_LMS_URL}/courses/{course_id}/modules"
 
-                upsert_lms_task(
-                    student_id=student_id,
+                record_task(
                     task_type="lecture",
                     title=title,
+                    course_id=course_id,
                     course_name=course_name,
-                    due_date=due_date,
+                    due_date=_parse_canvas_date(due),
+                    due_at=due,
                     progress=None,
                     url=url,
                     is_done=False,
-                    source="canvas",
                     external_id=f"lecture_item:{course_id}:{item_id}",
                     raw=item,
                 )
@@ -661,6 +668,7 @@ def run_lms_sync(
     days: int = 45,
     announcement_days: int = 14,
     on_step=None,
+    require_linked_student: bool = False,
 ) -> dict:
     """저장된 LMS 세션(state_path)으로 Canvas/LearningX 데이터를 동기화.
 
@@ -675,36 +683,74 @@ def run_lms_sync(
                 pass
 
     ensure_users_schema()
+    tasks = {}
+    incomplete = set()
+
+    def record_task(**task):
+        old = tasks.get(task["external_id"])
+        if old:
+            for field in ("course_id", "course_name", "due_date", "due_at", "url", "is_submitted"):
+                if task.get(field) is None and field in old:
+                    task[field] = old[field]
+        tasks[task["external_id"]] = task
+
     with sync_playwright() as p:
         _step("LMS 접속 중")
-        request = _request_context(p, url, state_path)
+        observed_at = time.time_ns() // 1_000_000
+        if require_linked_student:
+            from sync.device_identity import SchoolSessionRejected
+
+            request = _request_context(p, url, state_path, allow_global_token=False)
+            response = request.get("/api/v1/users/self/profile", max_redirects=0)
+            if response.status in (401, 403) or 300 <= response.status < 400:
+                raise SchoolSessionRejected()
+            if not response.ok:
+                raise RuntimeError(f"Canvas profile lookup failed ({response.status})")
+            profile = response.json()
+            if not isinstance(profile, dict) or _extract_student_id(profile, "") != student_id_arg:
+                raise SchoolSessionRejected()
+            student_id = student_id_arg
+            courses = _course_map(request)
+        else:
+            request = _request_context(p, url, state_path)
+            courses = _course_map(request)
+            student_id, profile = _sync_user_profile(request, student_id_arg, courses)
+            if get_user(student_id) is None:
+                upsert_user(student_id=student_id, name="이름 미설정", major="", year=None)
         learningx = _learningx_session(url, state_path)
-        courses = _course_map(request)
-        student_id, profile = _sync_user_profile(request, student_id_arg, courses)
-        # lms_courses FK(student_id → users) 위반 방지: 없을 때만 기본값으로 삽입
-        if get_user(student_id) is None:
-            upsert_user(student_id=student_id, name="이름 미설정", major="", year=None)
         _step("과목 동기화 중")
-        course_count = _sync_courses(student_id, courses)
-        _sync_favorite_courses(request, student_id)
+        course_count = len(courses)
+        favorites = _favorite_courses(request)
         _step("할 일 동기화 중")
-        todo_count = _sync_todo_items(request, student_id, courses)
-        planner_count = _sync_planner_items(request, student_id, courses, days)
+        todo_count = _sync_todo_items(request, record_task, courses)
+        planner_count = _sync_planner_items(request, record_task, courses, days)
         _step("공지 동기화 중")
-        announcement_count = _sync_announcements(request, student_id, courses, announcement_days)
+        announcement_count = _sync_announcements(request, record_task, courses, announcement_days, incomplete)
         _step("강의 동기화 중")
-        lecture_count = _sync_lecture_items(request, student_id, courses, learningx, url)
+        if require_linked_student:
+            lecture_count = _sync_lecture_items(request, record_task, courses, learningx, url, incomplete,
+                                               session_path=state_path)
+        else:
+            lecture_count = _sync_lecture_items(request, record_task, courses, learningx, url, incomplete)
         request.dispose()
 
+    saved = save_web_lms(student_id, observed_at, {
+        "courses": [{"course_id": key, "course_name": name} for key, name in courses.items()],
+        "tasks": list(tasks.values()),
+        "favorite_courses": favorites,
+    }, incomplete_types=incomplete)
     message = (
         "LMS 동기화 완료: "
         f"{profile.get('name') or student_id} · "
         f"과목 {course_count}개, planner {planner_count}건, todo {todo_count}건, "
         f"공지 {announcement_count}건, 남은 강의 {lecture_count}건"
     )
+    if not saved:
+        message = "이미 저장된 최신 LMS 자료를 유지했습니다."
     print(message)
     return {
         "success": True,
+        "saved": saved,
         "message": message,
         "student_id": student_id,
         "name": profile.get("name"),

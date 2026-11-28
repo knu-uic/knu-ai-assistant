@@ -5,66 +5,1039 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.JsonElement
+import kotlin.time.Clock
 import kotlin.uuid.Uuid
 
+sealed interface LmsRefreshTarget {
+    data object Courses : LmsRefreshTarget
+    data object Todo : LmsRefreshTarget
+    data class Weekly(val courseId: Int) : LmsRefreshTarget
+    data class Assignments(val courseId: Int) : LmsRefreshTarget
+    data class Announcements(val courseId: Int) : LmsRefreshTarget
+    data class Board(val courseId: Int, val category: PortalBoardCategory) : LmsRefreshTarget
+}
+
 data class AppState(
-    val authenticated: Boolean = false, val demo: Boolean = false,
+    val authenticated: Boolean = false,
+    val knuServerConnected: Boolean = false,
+    val knuConnectionIssue: String? = null,
     val busy: Boolean = false, val error: String? = null, val message: String? = null,
     val profile: Profile? = null, val home: HomeData = HomeData(),
-    val notices: List<Notice> = emptyList(), val cursor: String? = null, val category: String? = null,
+    val interestKeywords: List<String> = emptyList(),
+    val noticeAlertCategories: List<String> = emptyList(),
+    val noticeAlertFilter: NoticeAlertFilter = NoticeAlertFilter(),
+    val interestSyncMessage: String? = null,
+    val notices: List<Notice> = emptyList(),
+    val noticePage: Int = 1, val noticeTotalPages: Int = 0, val noticeRequestedPage: Int = 1,
+    val noticeFilters: NoticeFilters = NoticeFilters(), val noticeOptions: NoticeFilterOptions = NoticeFilterOptions(),
+    val noticesLoading: Boolean = false, val noticesError: String? = null,
+    val noticesRefreshing: Boolean = false,
+    val noticeAlertsEnabled: Boolean = false,
+    val pushedNoticeId: Long? = null, val pushedNotice: Notice? = null, val pushedNoticeError: String? = null,
+    val universityLife: UniversityLifePage = UniversityLifePage(), val universityLoaded: Boolean = false,
+    val universityLoading: Boolean = false,
+    val universityRefreshing: Boolean = false, val universityListError: String? = null,
+    val universityType: String = "curriculum", val universityDepartment: String? = null,
+    val universityGuidePage: Int = 1, val universityGuideTotalPages: Int = 0,
+    val universityDocument: UniversityDocumentDetail? = null,
+    val universityDocumentLoadingId: Int? = null, val universityDocumentError: String? = null,
     val timetable: JsonElement? = null, val portal: PortalData = PortalData(),
     val tasks: List<LmsTask> = emptyList(), val courses: List<LmsCourse> = emptyList(),
     val accounts: List<LlmAccount> = emptyList(), val school: SchoolModel = SchoolModel(),
     val models: Map<String, List<String>> = emptyMap(), val chatSource: String = "school",
     val messages: List<ChatMessage> = emptyList(), val codexLogin: CodexLogin? = null,
+    val chatOutput: ChatOutput? = null,
+    val chatActivities: Map<Int, Pair<ChatMessage, ChatActivity>> = emptyMap(),
     val conversations: List<ConversationSummary> = emptyList(), val historyCursor: String? = null,
     val conversationId: String? = null, val conversationRevision: Int? = null,
+    val conversationOpenCount: Int = 0,
+    val hasOlderMessages: Boolean = false,
+    val oldestMessageIndex: Int? = null,
+    val loadingOlderMessages: Boolean = false,
     val unsavedHistory: Boolean = false, val conversationSource: String = "school",
     val historySyncIssue: String? = null,
-)
+    val academicSyncIssue: String? = null,
+    val schoolSyncFailed: Boolean = false,
+    val schoolReconnectKind: String? = null,
+    val backgroundSchoolSyncFailed: Boolean = false,
+    val manualAcademicSyncStage: String? = null,
+    val manualAcademicSyncKind: String? = null,
+    val academicSectionStages: Map<String, String> = emptyMap(),
+    val queuedSchoolSyncKinds: Set<String> = emptySet(),
+    val devicePortalStoredAt: Long? = null,
+    val backgroundLmsIssue: String? = null,
+    val requestedScreen: String? = null,
+    val requestedLmsItem: LmsCourseItemTarget? = null,
+    val requestedPortalPost: PortalBoardTarget? = null,
+    val lmsTab: String = "courses",
+    val lmsCourseContents: Map<Int, LmsCourseContent> = emptyMap(),
+    val lmsRefreshStages: Map<LmsRefreshTarget, String> = emptyMap(),
+    val lmsRefreshErrors: Map<LmsRefreshTarget, String> = emptyMap(),
+    val lmsAssignmentGroups: Map<Int, List<LmsAssignmentGroup>> = emptyMap(),
+    val lmsCourseAnnouncements: Map<Int, List<LmsCourseAnnouncement>> = emptyMap(),
+    val lmsInvitations: LmsInvitations = LmsInvitations(),
+    val lmsFavoritesLoading: Boolean = false,
+    val pendingLmsFavorites: List<Pair<Int, Boolean>> = emptyList(),
+    val lmsFavoriteError: String? = null,
+    val portalBoards: PortalBoardsSnapshot? = null,
+    val localFavoriteCourseIds: Set<Int>? = null,
+) {
+    internal val confirmedFavoriteCourseIds: Set<Int> get() =
+        localFavoriteCourseIds ?: courses.favoriteIdsByName(profile?.favorite_courses.orEmpty())
+    val favoriteCourseIds: Set<Int> get() = confirmedFavoriteCourseIds.toMutableSet().apply {
+        for ((courseId, selected) in pendingLmsFavorites) {
+            if (selected) add(courseId) else remove(courseId)
+        }
+    }
 
-class AppController(val api: KnuApi, val allowLocalHttp: Boolean) {
+    fun courseIdForTask(task: LmsTask): Int? = task.courseIdIn(courses)
+}
+
+class AppController(
+    val api: KnuApi, val allowLocalHttp: Boolean, private val devicePortal: DevicePortalClient? = null,
+    private val interestStore: InterestSettingsStore? = null,
+    private val noticeAlertStore: NoticeAlertStore? = null,
+    private val contentCacheStore: ContentCacheStore? = null,
+    private val chatCacheStore: ChatCacheStore? = null,
+    private val schoolClock: Clock = Clock.System,
+) {
+    private companion object {
+        const val HOME_REFRESH_INTERVAL_MILLIS = 20_000L
+        const val PORTAL_RECONNECT_ONLY = "portal_session"
+        const val CONVERSATION_TAIL_LIMIT = 40
+        const val MAX_CACHED_NOTICE_PAGES = 5
+        const val MAX_CACHED_NOTICE_FILTERS = 8
+        const val MAX_CACHED_NOTICE_DETAILS = 50
+        const val MAX_CACHED_GUIDE_DETAILS = 50
+        const val MAX_OTHER_UNIVERSITY_DOCUMENTS = 12
+    }
+
+    private data class DeviceSyncRequest(
+        val kind: String, val section: PortalAcademicSection?, val password: String?, val reconnect: Boolean,
+    ) {
+        val key get() = section?.name ?: kind
+    }
+
     private var scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var codexJob: Job? = null
     private var historyJob: Job? = null
+    private var schoolModelJob: Job? = null
+    private var schoolModelRequest = 0L
+    private var academicSyncJob: Job? = null
+    private var devicePortalJob: Job? = null
+    private val deviceSyncQueue = ArrayDeque<DeviceSyncRequest>()
+    private var universityJob: Job? = null
+    private var universityRequest = 0L
+    private var universityDocumentJob: Job? = null
+    private var universityDocumentRequest = 0L
+    private var universityCacheJob: Job? = null
+    private var guideCatalogWithoutPagination: UniversityLifePage? = null
+    private var noticeJob: Job? = null
+    private var noticeRequest = 0L
+    private var lmsFavoriteJob: Job? = null
+    private var lmsFavoriteInFlight: Int? = null
+    private var lmsFavoriteSession = 0L
+    private var connectionRetryJob: Job? = null
+    private var schoolCredentialsJob: Job? = null
+    private var schoolCredentialsSession: String? = null
+    private var schoolCredentialsCheckedAt = 0L
+    private var homeRefreshJob: Job? = null
+    private var interestJob: Job? = null
+    private var interestOwner: String? = null
+    private var noticeAlertOwner: String? = null
+    private var pushedNoticeJob: Job? = null
+    private var localInterests = LocalInterestSettings()
+    private val deviceUploadMutex = Mutex()
+    private val homeRefreshMutex = Mutex()
+    private val universityImageMutex = Mutex()
+    private var academicRefreshPending = false
     private var foreground = false
+    private var homeVisible = false
+    private var homeETag: String? = null
     private var closed = false
     private var chatVisible = false
     private var chatDraftActive = false
     private var stateEpoch = 0L
     private var openLatestOnEntry = true
     private var historyHeadIds = emptySet<String>()
-    private val mutableState = MutableStateFlow(AppState(authenticated = !api.store.token.isNullOrBlank()))
+    private val mutableState = MutableStateFlow(initialState())
     val state = mutableState.asStateFlow()
     val serverUrl get() = api.store.serverUrl
+    val devicePortalAvailable get() = devicePortal != null
+    val noticeAlertsAvailable get() = noticeAlertStore?.available == true
 
-    init { if (state.value.authenticated) refresh() }
+    private fun initialState(): AppState {
+        val cached = devicePortal?.cached(api.store.serverUrl)
+        val owner = cached?.student_id?.takeIf { it.isNotBlank() }?.let { "${api.store.serverUrl}\n$it" }
+        val content = owner?.let { contentCacheStore?.read(it) }
+        val chatIndex = owner?.let { chatCacheStore?.readIndex(it) }
+        val cachedConv = owner?.let { o -> chatIndex?.activeConversationId?.let { id -> chatCacheStore?.readConversation(o, id) } }
+        val authenticated = cached != null || !api.store.token.isNullOrBlank()
+        val activeFilters = content?.notices?.activeFilters ?: NoticeFilters()
+        val activeBucket = content?.notices?.buckets?.get(noticeFilterKey(activeFilters))
+        val firstCachedNotices = activeBucket?.pages?.get(1).orEmpty()
+        return AppState(
+            authenticated = authenticated, profile = cached?.profile(), timetable = cached?.timetable,
+            portal = cached?.portal() ?: PortalData(), devicePortalStoredAt = cached?.synced_at?.takeIf { it > 0 },
+            tasks = cached?.lms?.tasks.orEmpty(), courses = cached?.lms?.courses.orEmpty(), portalBoards = cached?.portal_boards,
+            localFavoriteCourseIds = cached?.lms?.favoriteIds(),
+            home = content?.home ?: HomeData(),
+            notices = firstCachedNotices,
+            noticePage = 1,
+            noticeTotalPages = activeBucket?.total_pages ?: 0,
+            noticeRequestedPage = 1,
+            noticeFilters = activeFilters,
+            noticeOptions = content?.notices?.options ?: NoticeFilterOptions(),
+            universityLife = content?.university?.curriculum ?: UniversityLifePage(),
+            universityDepartment = content?.university?.curriculumDepartment,
+            conversations = chatIndex?.summaries.orEmpty(),
+            historyCursor = chatIndex?.nextCursor,
+            messages = cachedConv?.messages.orEmpty(),
+            conversationId = cachedConv?.id,
+            conversationRevision = cachedConv?.revision,
+            hasOlderMessages = cachedConv?.has_older ?: false,
+            oldestMessageIndex = cachedConv?.oldest_index,
+            chatSource = cachedConv?.source ?: "school",
+            conversationSource = cachedConv?.source ?: "school",
+        )
+    }
+    private fun contentOwner(studentId: String? = state.value.profile?.student_id): String? =
+        studentId?.takeIf { it.isNotBlank() }?.let { "$serverUrl\n$it" }
+    private fun readContentCache(studentId: String? = state.value.profile?.student_id): LocalContentCache? =
+        contentOwner(studentId)?.let { contentCacheStore?.read(it) }
+    private fun updateContentCache(
+        studentId: String? = state.value.profile?.student_id,
+        transform: (LocalContentCache) -> LocalContentCache,
+    ) {
+        val owner = contentOwner(studentId) ?: return
+        val store = contentCacheStore ?: return
+        store.write(owner, transform(store.read(owner)))
+    }
+    private fun noticeFilterKey(filters: NoticeFilters): String = listOf(
+        filters.scopes.joinToString(","),
+        filters.departments.joinToString(","),
+        filters.categories.joinToString(","),
+        filters.sort,
+    ).joinToString("|")
+    private fun shouldCacheNotices(filters: NoticeFilters, page: Int) =
+        page in 1..MAX_CACHED_NOTICE_PAGES && !filters.hasAdvanced && filters.query.isBlank() &&
+            filters.sort in listOf("default", "posted_desc")
+    private var cacheAccessCounter = 0L
+    private fun cacheNoticesPage(
+        filters: NoticeFilters,
+        result: NoticePage,
+        studentId: String? = state.value.profile?.student_id,
+    ) {
+        if (!shouldCacheNotices(filters, result.page)) return
+        val key = noticeFilterKey(filters)
+        updateContentCache(studentId) { cache ->
+            val archive = cache.notices
+            val existing = archive.buckets[key]
+            val nextPages = if (existing == null) {
+                mapOf(result.page to result.notices)
+            } else if (result.page == 1) {
+                val oldAll = existing.pages.toSortedMap().values.flatten()
+                val newUrls = result.notices.mapTo(HashSet()) { it.url }
+                val hasOverlap = oldAll.isNotEmpty() && oldAll.any { it.url in newUrls }
+                if (!hasOverlap) {
+                    mapOf(1 to result.notices)
+                } else {
+                    (result.notices + oldAll)
+                        .distinctBy { it.url }
+                        .take(MAX_CACHED_NOTICE_PAGES * 10)
+                        .chunked(10)
+                        .mapIndexed { idx, list -> (idx + 1) to list }
+                        .toMap()
+                }
+            } else {
+                (existing.pages + (result.page to result.notices))
+                    .filterKeys { it in 1..MAX_CACHED_NOTICE_PAGES }
+            }
+            val updatedBuckets = archive.buckets.toMutableMap()
+            updatedBuckets[key] = CachedNoticeBucket(
+                filters = filters,
+                total_pages = result.total_pages,
+                pages = nextPages,
+                lastAccessedAt = ++cacheAccessCounter,
+            )
+            while (updatedBuckets.size > MAX_CACHED_NOTICE_FILTERS) {
+                val oldestKey = updatedBuckets.entries.minByOrNull { it.value.lastAccessedAt }?.key ?: break
+                updatedBuckets.remove(oldestKey)
+            }
+            cache.copy(
+                notices = archive.copy(
+                    activeFilters = filters,
+                    options = state.value.noticeOptions.takeIf { it.categories.isNotEmpty() || it.departments.isNotEmpty() }
+                        ?: archive.options,
+                    buckets = updatedBuckets,
+                ),
+            )
+        }
+    }
+    private fun saveChatIndex(
+        summaries: List<ConversationSummary>,
+        nextCursor: String?,
+        activeId: String? = state.value.conversationId,
+        studentId: String? = state.value.profile?.student_id,
+    ) {
+        val owner = contentOwner(studentId) ?: return
+        val store = chatCacheStore ?: return
+        val prev = store.readIndex(owner)
+        store.writeIndex(owner, prev.copy(summaries = summaries.take(50), nextCursor = nextCursor, activeConversationId = activeId))
+        if (nextCursor == null) {
+            store.pruneMissing(owner, summaries.map { it.id }.toSet())
+        } else {
+            val topIds = summaries.map { it.id }.toSet()
+            historyHeadIds.filterNot { it in topIds }.forEach { store.deleteConversation(owner, it) }
+        }
+    }
+    private fun saveCachedConversation(
+        conversation: Conversation,
+        studentId: String? = state.value.profile?.student_id,
+    ) {
+        val owner = contentOwner(studentId) ?: return
+        val store = chatCacheStore ?: return
+        store.writeConversation(owner, conversation)
+        val prev = store.readIndex(owner)
+        if (prev.activeConversationId != conversation.id) {
+            store.writeIndex(owner, prev.copy(activeConversationId = conversation.id))
+        }
+    }
+    private fun deleteCachedConversation(id: String, studentId: String? = state.value.profile?.student_id) {
+        val owner = contentOwner(studentId) ?: return
+        chatCacheStore?.deleteConversation(owner, id)
+    }
+    private fun localData(studentId: String? = state.value.profile?.student_id) =
+        studentId?.let { devicePortal?.cached(serverUrl, it) }
+    private fun localProfile(profile: Profile) = localData(profile.student_id)?.profile(profile) ?: profile
+    private fun applyLocal(value: DevicePortalData) {
+        val previousMajor = state.value.profile?.major
+        val content = readContentCache(value.student_id)
+        val owner = contentOwner(value.student_id)
+        val chatIndex = owner?.let { chatCacheStore?.readIndex(it) }
+        val cachedConv = owner?.let { o -> chatIndex?.activeConversationId?.let { id -> chatCacheStore?.readConversation(o, id) } }
+        mutableState.update {
+            val noticeArchive = content?.notices
+            val activeFilters = noticeArchive?.activeFilters ?: NoticeFilters()
+            val activeBucket = noticeArchive?.buckets?.get(noticeFilterKey(activeFilters))
+            val cachedNotices = activeBucket?.pages?.get(1)
+            val cachedUniversity = content?.university
+            val cachedPage = if (it.universityType == "guide") cachedUniversity?.storedGuidePages()?.get(it.universityGuidePage) else {
+                cachedUniversity?.curriculum?.takeIf {
+                    cachedUniversity.curriculumDepartment == value.major || value.major.isBlank()
+                }
+            }
+            val cachedHome = content?.home
+            val restoreHome = cachedHome != null && it.home.candidates.isEmpty() && it.home.deadlines.isEmpty()
+            val restoreNotices = cachedNotices != null && it.notices.isEmpty()
+            val restoreUniversity = cachedPage != null && it.universityLife.groups.isEmpty()
+            val restoreConversations = chatIndex != null && chatIndex.summaries.isNotEmpty() && it.conversations.isEmpty()
+            val restoreMessages = cachedConv != null && it.messages.isEmpty()
+            it.copy(
+                profile = value.profile(it.profile ?: Profile()), timetable = value.timetable,
+                portal = value.portal(), devicePortalStoredAt = value.synced_at.takeIf { at -> at > 0 },
+                tasks = value.lms?.tasks ?: it.tasks, courses = value.lms?.courses ?: it.courses, portalBoards = value.portal_boards,
+                localFavoriteCourseIds = value.lms?.favoriteIds() ?: it.localFavoriteCourseIds,
+                home = if (restoreHome) cachedHome else it.home,
+                notices = if (restoreNotices) cachedNotices else it.notices,
+                noticePage = if (restoreNotices) 1 else it.noticePage,
+                noticeTotalPages = if (restoreNotices) activeBucket!!.total_pages else it.noticeTotalPages,
+                noticeRequestedPage = if (restoreNotices) 1 else it.noticeRequestedPage,
+                noticeFilters = if (restoreNotices) activeFilters else it.noticeFilters,
+                noticeOptions = if (noticeArchive != null && it.noticeOptions.categories.isEmpty()) noticeArchive.options else it.noticeOptions,
+                universityLife = if (restoreUniversity) cachedPage else it.universityLife,
+                universityDepartment = if (restoreUniversity && it.universityType == "curriculum") {
+                    cachedUniversity?.curriculumDepartment
+                } else it.universityDepartment,
+                conversations = if (restoreConversations) chatIndex.summaries else it.conversations,
+                historyCursor = if (restoreConversations) chatIndex.nextCursor else it.historyCursor,
+                messages = if (restoreMessages) cachedConv.messages else it.messages,
+                conversationId = if (restoreMessages) cachedConv.id else it.conversationId,
+                conversationRevision = if (restoreMessages) cachedConv.revision else it.conversationRevision,
+                hasOlderMessages = if (restoreMessages) cachedConv.has_older else it.hasOlderMessages,
+                oldestMessageIndex = if (restoreMessages) cachedConv.oldest_index else it.oldestMessageIndex,
+                chatSource = if (restoreMessages) cachedConv.source else it.chatSource,
+                conversationSource = if (restoreMessages) cachedConv.source else it.conversationSource,
+            )
+        }
+        if (previousMajor != state.value.profile?.major && state.value.knuServerConnected) {
+            universityCacheJob?.cancel()
+            prepareOwnCurriculumCache()
+        }
+    }
+    fun refreshDeviceData(backgroundLmsIssue: String? = null, backgroundSchoolSyncFailed: Boolean = false) {
+        if (!state.value.authenticated) return
+        localData()?.let(::applyLocal)
+        mutableState.update { it.copy(backgroundLmsIssue = backgroundLmsIssue, backgroundSchoolSyncFailed = backgroundSchoolSyncFailed) }
+    }
+    fun openLms(target: LmsCourseItemTarget? = null) {
+        mutableState.update {
+            if (!it.authenticated) it else it.copy(requestedScreen = "lms", requestedLmsItem = target, requestedPortalPost = null,
+                lmsTab = if (target == null) "tasks" else it.lmsTab)
+        }
+    }
+    internal fun openChatLmsItem(target: LmsCourseItemTarget) {
+        val active = state.value
+        if (!active.authenticated) return
+        if (active.courses.none { it.course_id == target.courseId }) {
+            mutableState.update { it.copy(error = "현재 LMS 수강 목록에서 해당 과목을 찾을 수 없습니다.") }
+            return
+        }
+        openLms(target.copy(openDirectly = target.kind == LmsCourseItemKind.Learning))
+    }
+    fun consumeLmsItemRequest(target: LmsCourseItemTarget) {
+        mutableState.update { if (it.requestedLmsItem == target) it.copy(requestedLmsItem = null) else it }
+    }
+    fun openPortalPost(target: PortalBoardTarget) {
+        refreshDeviceData(state.value.backgroundLmsIssue, state.value.backgroundSchoolSyncFailed)
+        mutableState.update {
+            if (!it.authenticated) it else it.copy(requestedScreen = "lms", requestedLmsItem = null,
+                requestedPortalPost = target, lmsTab = "courses")
+        }
+    }
+    fun consumePortalPostRequest(target: PortalBoardTarget) {
+        mutableState.update { if (it.requestedPortalPost == target) it.copy(requestedPortalPost = null) else it }
+    }
+    fun selectLmsTab(tab: String) { if (tab in listOf("courses", "tasks")) mutableState.update { it.copy(lmsTab = tab) } }
+    fun loadLmsInvitations() {
+        val portal = devicePortal ?: return
+        val active = state.value
+        val student = active.profile?.student_id?.takeIf { active.authenticated && !closed } ?: return
+        if (active.lmsInvitations.loading || active.lmsInvitations.respondingTo != null) return
+        val server = serverUrl
+        fun current() = !closed && serverUrl == server && state.value.authenticated && state.value.profile?.student_id == student
+        mutableState.update { it.copy(lmsInvitations = it.lmsInvitations.copy(loading = true, error = null)) }
+        scope.launch {
+            try {
+                val invitations = portal.courseInvitations(student)
+                if (current()) mutableState.update { it.copy(lmsInvitations = LmsInvitations(items = invitations, loaded = true)) }
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                if (current()) mutableState.update { it.copy(lmsInvitations = it.lmsInvitations.copy(error = e.userMessage())) }
+            } finally {
+                if (current()) mutableState.update { it.copy(lmsInvitations = it.lmsInvitations.copy(loading = false)) }
+            }
+        }
+    }
 
-    private fun action(block: suspend () -> Unit) {
+    fun respondToLmsInvitation(invitation: LmsCourseInvitation, decision: LmsInvitationDecision) {
+        val portal = devicePortal ?: return
+        val active = state.value
+        val student = active.profile?.student_id?.takeIf { active.authenticated && !closed } ?: return
+        if (active.lmsInvitations.loading || active.lmsInvitations.respondingTo != null ||
+            invitation !in active.lmsInvitations.items) return
+        val server = serverUrl
+        fun current() = !closed && serverUrl == server && state.value.authenticated && state.value.profile?.student_id == student
+        mutableState.update { it.copy(lmsInvitations = it.lmsInvitations.copy(respondingTo = invitation.enrollmentId, error = null)) }
+        scope.launch {
+            try {
+                portal.respondToCourseInvitation(student, invitation, decision)
+                if (!current()) return@launch
+                fun addCourse(courses: List<LmsCourse>) =
+                    if (courses.any { it.course_id == invitation.course.course_id }) courses else courses + invitation.course
+                mutableState.update {
+                    it.copy(
+                        courses = if (decision == LmsInvitationDecision.Accept) addCourse(it.courses) else it.courses,
+                        lmsInvitations = it.lmsInvitations.copy(items = it.lmsInvitations.items - invitation),
+                    )
+                }
+                if (decision == LmsInvitationDecision.Accept) {
+                    // Only persist membership after the LMS confirms the action.
+                    portal.editLms(server, student) { it.copy(courses = addCourse(it.courses)) }
+                }
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                if (current()) mutableState.update { it.copy(lmsInvitations = it.lmsInvitations.copy(error = e.userMessage())) }
+            } finally {
+                if (current()) mutableState.update { it.copy(lmsInvitations = it.lmsInvitations.copy(respondingTo = null)) }
+            }
+        }
+    }
+
+    private fun readLms(
+        target: LmsRefreshTarget, stage: String,
+        read: suspend (server: String, student: String, current: () -> Boolean, onStep: (String) -> Unit) -> Unit,
+    ) {
+        val active = state.value
+        val student = active.profile?.student_id?.takeIf { active.authenticated && !closed } ?: return
+        if (target in active.lmsRefreshStages) return
+        val server = serverUrl
+        val epoch = stateEpoch
+        fun current() = !closed && epoch == stateEpoch && serverUrl == server &&
+            state.value.authenticated && state.value.profile?.student_id == student
+        fun progress(value: String) {
+            if (current()) mutableState.update { it.copy(lmsRefreshStages = it.lmsRefreshStages + (target to value)) }
+        }
+        mutableState.update { it.copy(lmsRefreshStages = it.lmsRefreshStages + (target to stage),
+            lmsRefreshErrors = it.lmsRefreshErrors - target) }
+        scope.launch {
+            try {
+                read(server, student, ::current, ::progress)
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                if (current()) mutableState.update { it.copy(lmsRefreshErrors = it.lmsRefreshErrors + (target to e.userMessage())) }
+            } finally {
+                if (current()) mutableState.update { it.copy(lmsRefreshStages = it.lmsRefreshStages - target) }
+            }
+        }
+    }
+
+    fun refreshLmsCourses() {
+        val portal = devicePortal ?: return sync("lms", null)
+        refreshLmsSnapshot(LmsRefreshTarget.Courses, "수강 과목 갱신 중…") { server, student, _ ->
+            portal.refreshLmsCourses(server, student)
+        }
+    }
+
+    fun refreshLmsTodo(selectedCourseIds: List<Int>) {
+        val portal = devicePortal ?: return sync("lms", null)
+        val favorites = state.value.favoriteCourseIds
+        val courseIds = selectedCourseIds.filter { it in favorites }.toSet().ifEmpty { favorites }
+        refreshLmsSnapshot(LmsRefreshTarget.Todo, "과제·퀴즈 확인 중…") { server, student, progress ->
+            portal.refreshLmsTodo(server, student, courseIds, progress)
+        }
+    }
+
+    fun refreshLmsBoard(courseId: Int, category: PortalBoardCategory) {
+        val portal = devicePortal ?: return
+        refreshLmsSnapshot(LmsRefreshTarget.Board(courseId, category), "${category.label} 갱신 중…") { server, student, _ ->
+            portal.refreshLmsBoard(server, student, courseId, category)
+        }
+    }
+
+    private fun refreshLmsSnapshot(
+        target: LmsRefreshTarget, stage: String,
+        read: suspend (server: String, student: String, onStep: (String) -> Unit) -> Unit,
+    ) = readLms(target, stage) { server, student, current, progress ->
+        val before = localData(student)
+        try {
+            read(server, student, progress)
+        } finally {
+            if (current()) {
+                val saved = localData(student)
+                if (saved != null && saved != before) {
+                    applyLocal(saved)
+                    scope.launch {
+                        if (current()) try {
+                            localData(student)?.let { uploadLocal(it) }
+                        } catch (e: ApiException) {
+                            if (e.status == 401 && current()) handleServerUnauthorized() else throw e
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fun loadLmsCourse(courseId: Int, refresh: Boolean = false) {
+        if (courseId <= 0 || (!refresh && courseId in state.value.lmsCourseContents)) return
+        readLms(LmsRefreshTarget.Weekly(courseId), "주차별 학습 갱신 중…") { _, student, current, _ ->
+            val content = devicePortal?.courseContent(student, courseId)
+                ?: throw UnsupportedOperationException("학교 LMS 원문에서 강의 목록을 확인해주세요.")
+            if (current()) mutableState.update { it.copy(lmsCourseContents = it.lmsCourseContents + (courseId to content)) }
+        }
+    }
+    fun loadLmsAssignments(courseId: Int) {
+        val active = state.value
+        if (active.courses.none { it.course_id == courseId }) return
+        readLms(LmsRefreshTarget.Assignments(courseId), "과제 및 평가 갱신 중…") { _, student, current, _ ->
+            val groups = devicePortal?.courseAssignments(student, courseId)
+                ?: throw IllegalArgumentException("학교 LMS에서 과제 목록을 확인해주세요.")
+            if (current()) mutableState.update { it.copy(lmsAssignmentGroups = it.lmsAssignmentGroups + (courseId to groups)) }
+        }
+    }
+    fun loadLmsAnnouncements(courseId: Int) {
+        if (state.value.courses.none { it.course_id == courseId }) return
+        readLms(LmsRefreshTarget.Announcements(courseId), "과목 공지 갱신 중…") { _, student, current, _ ->
+            val notices = devicePortal?.courseAnnouncements(student, courseId)
+                ?: throw IllegalArgumentException("학교 LMS에서 공지 목록을 확인해주세요.")
+            if (current()) mutableState.update { it.copy(lmsCourseAnnouncements = it.lmsCourseAnnouncements + (courseId to notices)) }
+        }
+    }
+
+    fun consumeScreenRequest() { mutableState.update { it.copy(requestedScreen = null) } }
+
+    fun openPushedNotice(id: Long) {
+        if (id <= 0 || !state.value.authenticated) return
+        pushedNoticeJob?.cancel()
+        pushedNoticeJob = null
+        mutableState.update { it.copy(requestedScreen = "notices", pushedNoticeId = id,
+            pushedNotice = null, pushedNoticeError = null) }
+        loadPushedNotice()
+    }
+
+    fun dismissPushedNotice() {
+        pushedNoticeJob?.cancel()
+        mutableState.update { it.copy(pushedNoticeId = null, pushedNotice = null, pushedNoticeError = null) }
+    }
+
+    private fun loadPushedNotice() {
+        val current = state.value
+        val id = current.pushedNoticeId ?: return
+        if (!current.knuServerConnected || current.pushedNotice != null || current.pushedNoticeError != null ||
+            pushedNoticeJob?.isActive == true) return
+        pushedNoticeJob = scope.launch {
+            try {
+                val notice = api.notice(id)
+                mutableState.update { if (it.pushedNoticeId == id) it.copy(pushedNotice = notice) else it }
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                mutableState.update { if (it.pushedNoticeId == id) it.copy(pushedNoticeError = e.userMessage()) else it }
+            }
+        }
+    }
+
+    private suspend fun uploadLocal(value: DevicePortalData) = deviceUploadMutex.withLock {
+        if (value.synced_at <= 0 || value.name.isBlank() || value.major.isBlank() || api.store.token.isNullOrBlank()) return@withLock
+        val token = api.store.token
+        try {
+            api.saveDevicePortal(value)
+            if (api.store.token != token) return@withLock
+            mutableState.update { if (it.schoolSyncFailed || it.manualAcademicSyncStage != null || it.academicSectionStages.isNotEmpty()) it
+                else it.copy(academicSyncIssue = value.warnings.takeIf { w -> w.isNotEmpty() }?.joinToString("\n")) }
+        } catch (e: CancellationException) { throw e }
+        catch (e: Throwable) {
+            if (api.store.token != token) return@withLock
+            if (e is ApiException && e.status == 401) throw e
+            mutableState.update { if (it.schoolSyncFailed || it.manualAcademicSyncStage != null || it.academicSectionStages.isNotEmpty()) it
+                else it.copy(academicSyncIssue = (value.warnings + "학사정보는 휴대폰에 저장했습니다. 서버 반영은 연결 후 다시 시도합니다.").joinToString("\n")) }
+        }
+    }
+
+    private fun refreshDeviceAcademic(native: DevicePortalClient, student: String, section: PortalAcademicSection) {
+        val key = section.name
+        if (key in state.value.academicSectionStages) return
+        if (devicePortalJob?.isActive == true || state.value.schoolReconnectKind != null) {
+            startDevicePortalSync(student, null, section = section)
+            return
+        }
+        val server = serverUrl
+        val cached = native.cached(server, student)
+        if (cached != null && cached.synced_at > 0 && cached.needsSchoolProfileRefresh(schoolClock.now())) {
+            startDevicePortalSync(student, null, "profile")
+            startDevicePortalSync(student, null, section = section)
+            return
+        }
+        val epoch = stateEpoch
+        fun current() = !closed && epoch == stateEpoch && serverUrl == server &&
+            state.value.authenticated && state.value.profile?.student_id == student
+        fun progress(step: String) {
+            if (current()) mutableState.update { it.copy(academicSectionStages = it.academicSectionStages + (key to step)) }
+        }
+        progress("학교 연결 중…")
+        scope.launch {
+            var saved = false
+            try {
+                val result = native.synchronizeAcademic(student, section, ::progress)
+                if (!current()) return@launch
+                if (result.student_id != student) throw SchoolPortalLoginRequired("학교 계정과 앱에 연결된 학번이 다릅니다.")
+                applyLocal(native.saveAcademicSync(server, result))
+                saved = true
+                mutableState.update { it.copy(schoolSyncFailed = it.schoolReconnectKind != null,
+                    academicSyncIssue = result.warnings.takeIf { warnings -> warnings.isNotEmpty() }?.joinToString("\n")
+                        ?: it.academicSyncIssue.takeIf { _ -> it.schoolReconnectKind != null }) }
+            } catch (cancelled: CancellationException) {
+                if (!isActive || !current()) throw cancelled
+                mutableState.update { it.copy(schoolSyncFailed = true, academicSyncIssue = "학교 연결이 중단되었습니다.") }
+            } catch (error: Exception) {
+                if (current()) mutableState.update { it.copy(schoolSyncFailed = true, academicSyncIssue = error.userMessage(),
+                    schoolReconnectKind = key.takeIf { error is SchoolPortalLoginRequired } ?: it.schoolReconnectKind) }
+            } finally {
+                if (current()) mutableState.update { it.copy(academicSectionStages = it.academicSectionStages - key) }
+            }
+            if (saved && current()) {
+                if (api.store.token.isNullOrBlank()) maintainKnuConnection()
+                else try { native.cached(server, student)?.let { uploadLocal(it) } }
+                catch (error: ApiException) {
+                    if (error.status == 401 && current()) handleServerUnauthorized() else throw error
+                }
+            }
+        }
+    }
+
+    private fun startDevicePortalSync(
+        studentId: String, password: String?, kind: String = "portal", section: PortalAcademicSection? = null,
+        reconnect: Boolean = false,
+    ) {
+        val native = devicePortal ?: return
+        val request = DeviceSyncRequest(kind, section, password, reconnect)
+        if (reconnect) {
+            deviceSyncQueue.removeAll { it.key == request.key }
+            deviceSyncQueue.addFirst(request)
+        } else {
+            if (state.value.manualAcademicSyncKind == request.key || deviceSyncQueue.any { it.key == request.key }) return
+            deviceSyncQueue.addLast(request)
+        }
+        mutableState.update { it.copy(queuedSchoolSyncKinds = deviceSyncQueue.map { request -> request.key }.toSet()) }
+        if (devicePortalJob?.isActive == true || (state.value.schoolReconnectKind != null && !reconnect)) return
+        val server = serverUrl
+        fun sameSession() = !closed && serverUrl == server && state.value.authenticated && state.value.profile?.student_id == studentId
+        devicePortalJob = scope.launch {
+            fun current() = isActive && sameSession()
+            val progress: (String) -> Unit = { step ->
+                if (current()) mutableState.update { it.copy(manualAcademicSyncStage = step) }
+            }
+            var locallyUpdated = false
+            fun publish(saved: DevicePortalData) {
+                applyLocal(saved)
+                locallyUpdated = true
+                mutableState.update { it.copy(schoolSyncFailed = false,
+                    academicSyncIssue = saved.warnings.takeIf { warnings -> warnings.isNotEmpty() }?.joinToString("\n")) }
+            }
+            fun merged(result: DevicePortalData): DevicePortalData {
+                if (result.student_id != studentId) throw SchoolPortalLoginRequired("학교 계정과 앱에 연결된 학번이 다릅니다.")
+                val cached = native.cached(server, studentId)
+                return result.retaining(cached).copy(synced_at = maxOf(result.synced_at, (cached?.synced_at ?: 0) + 1))
+            }
+            fun savePartial(result: DevicePortalData) {
+                if (!current()) return
+                if (result.student_id != studentId) throw SchoolPortalLoginRequired("학교 계정과 앱에 연결된 학번이 다릅니다.")
+                publish(native.saveAcademicSync(server, result))
+            }
+            fun beginNext(stage: String): DeviceSyncRequest = deviceSyncQueue.removeFirst().also { work ->
+                mutableState.update { it.copy(manualAcademicSyncKind = work.key, schoolReconnectKind = null,
+                    queuedSchoolSyncKinds = deviceSyncQueue.map { queued -> queued.key }.toSet(),
+                    manualAcademicSyncStage = stage, academicSyncIssue = null, error = null, message = null) }
+            }
+            fun queueProfileFollowUps() {
+                for (section in listOf(PortalAcademicSection.Grades, PortalAcademicSection.Credits)) {
+                    // Keep the pending academic requests in order and finish these reads before closing the portal.
+                    val boundary = deviceSyncQueue.indexOfFirst { it.section == null || it.reconnect }
+                        .takeIf { it >= 0 } ?: deviceSyncQueue.size
+                    val existing = deviceSyncQueue.indexOfFirst { it.section == section }
+                    if (existing in 0 until boundary || deviceSyncQueue.getOrNull(existing)?.reconnect == true) continue
+                    val followUp = if (existing >= 0) deviceSyncQueue.removeAt(existing)
+                        else DeviceSyncRequest("portal", section, null, false)
+                    deviceSyncQueue.add(boundary, followUp)
+                }
+                mutableState.update { it.copy(queuedSchoolSyncKinds = deviceSyncQueue.map { queued -> queued.key }.toSet()) }
+            }
+            while (current() && deviceSyncQueue.isNotEmpty()) {
+                var work = beginNext("학교 연결 중…")
+                var credentialsUpdated = !work.reconnect
+                try {
+                    if (work.kind == "profile" && !work.reconnect &&
+                        localData(studentId)?.needsSchoolProfileRefresh(schoolClock.now()) != true) continue
+                    if (work.reconnect) {
+                        val password = requireNotNull(work.password)
+                        val login = native.reauthenticate(studentId, password, progress)
+                        if (!current()) return@launch
+                        if (login.studentId != studentId) throw SchoolPortalLoginRequired("학교 계정과 앱에 연결된 학번이 다릅니다.")
+                        progress("KNU 서버에 새 비밀번호 저장 중…")
+                        replaceSchoolCredentials(server, login, password)
+                        if (!current()) return@launch
+                        credentialsUpdated = true
+                        mutableState.update { it.copy(schoolSyncFailed = false, academicSyncIssue = null) }
+                        if (work.kind == PORTAL_RECONNECT_ONLY) {
+                            maintainKnuConnection()
+                            continue
+                        }
+                    }
+                    if (work.section != null || work.kind == "profile") {
+                        val completed = mutableSetOf<PortalAcademicSection>()
+                        native.synchronizeAcademicBatch(studentId, work.section, nextSection = {
+                            val queued = deviceSyncQueue.firstOrNull()
+                            if (current() && queued?.section != null && !queued.reconnect && queued.section !in completed) {
+                                work = beginNext("다음 학사정보 확인 중…")
+                                work.section
+                            } else null
+                        }, onStep = progress, onSection = { finished, result ->
+                            if (current()) {
+                                val previous = if (finished == null) native.cached(server, studentId) else null
+                                savePartial(result)
+                                if (finished != null) completed.add(finished)
+                                if (previous != null && (previous.major != result.major || previous.year != result.year)) {
+                                    queueProfileFollowUps()
+                                }
+                            }
+                        }, password = work.password)
+                    } else {
+                        val result = when (work.kind) {
+                            "lms" -> {
+                                val previous = localData(studentId) ?: DevicePortalData(studentId, state.value.profile?.name.orEmpty(),
+                                    state.value.profile?.major.orEmpty(), state.value.profile?.year ?: 0, synced_at = 0)
+                                native.synchronizeLms(previous, work.password, progress)
+                            }
+                            "all" -> native.synchronizeAll(studentId, work.password, progress, ::savePartial)
+                            else -> native.synchronize(studentId, work.password, progress)
+                        }
+                        if (!current()) return@launch
+                        val value = merged(result)
+                        if (work.kind == "lms") {
+                            progress("새 LMS 알림 확인 중…")
+                            native.saveLmsSync(server, value)
+                            if (!current()) return@launch
+                            publish(native.cached(server, studentId) ?: value)
+                        } else {
+                            native.save(server, value)
+                            publish(value)
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    if (!current()) throw e
+                    mutableState.update { it.copy(schoolSyncFailed = true, academicSyncIssue = "학교 연결이 중단되었습니다.",
+                        schoolReconnectKind = work.key.takeUnless { credentialsUpdated } ?: it.schoolReconnectKind) }
+                    if (!credentialsUpdated) break
+                } catch (e: Exception) {
+                    if (!current()) return@launch
+                    val reconnect = !credentialsUpdated || e is SchoolPortalLoginRequired
+                    mutableState.update { it.copy(schoolSyncFailed = true, academicSyncIssue = e.userMessage(),
+                        schoolReconnectKind = work.key.takeIf { reconnect } ?: it.schoolReconnectKind) }
+                    if (reconnect) break
+                } finally {
+                    if (current()) mutableState.update { it.copy(manualAcademicSyncStage = null, manualAcademicSyncKind = null) }
+                }
+            }
+            if (current() && locallyUpdated) scope.launch upload@{
+                if (!sameSession()) return@upload
+                if (api.store.token.isNullOrBlank()) maintainKnuConnection()
+                else try {
+                    localData(studentId)?.let { uploadLocal(it) }
+                } catch (e: ApiException) {
+                    if (e.status == 401 && sameSession()) handleServerUnauthorized()
+                    else throw e
+                }
+            }
+        }
+    }
+
+    fun schoolPasswordRejected(server: String, student: String) {
+        if (closed || server != serverUrl) return
+        mutableState.update {
+            if (!it.authenticated || it.profile?.student_id != student) it
+            else it.copy(schoolSyncFailed = true, academicSyncIssue = SchoolPasswordMismatchMessage,
+                schoolReconnectKind = it.schoolReconnectKind ?: it.manualAcademicSyncKind ?: PORTAL_RECONNECT_ONLY)
+        }
+    }
+
+    fun reconnectSchoolPortal(studentId: String, password: String) {
+        val active = state.value
+        val target = active.schoolReconnectKind ?: return
+        val student = active.profile?.student_id?.takeIf { active.authenticated && !closed } ?: return
+        if (studentId.trim() != student || password.isEmpty()) return
+        val section = PortalAcademicSection.entries.firstOrNull { it.name == target }
+        startDevicePortalSync(student, password, if (section == null) target else "portal", section, reconnect = true)
+    }
+
+    init {
+        if (state.value.authenticated) {
+            loadInterestSettings()
+            restoreNoticeAlerts()
+            if (devicePortal != null) maintainKnuConnection()
+            else {
+                refresh()
+                retryInitialConnection()
+            }
+        }
+    }
+
+    private suspend fun replaceSchoolCredentials(server: String, login: DevicePortalLogin, password: String) {
+        schoolCredentialsJob?.cancelAndJoin()
+        val previousToken = api.store.token
+        val session = MemorySessionStore(server).apply { token = previousToken }
+        val capturedApi = KnuApi(api.client, session)
+        suspend fun refreshToken() {
+            session.token = capturedApi.deviceLogin(login.studentId, login.lmsCookie).takeIf { it.isNotBlank() }
+                ?: error("KNU 서버 로그인 세션을 확인하지 못했습니다.")
+        }
+        try {
+            if (session.token.isNullOrBlank()) refreshToken()
+            val linked = try { capturedApi.linkSchoolCredentials(password, replace = true) }
+            catch (error: ApiException) {
+                if (error.status != 401 || session.token != previousToken) throw error
+                refreshToken()
+                capturedApi.linkSchoolCredentials(password, replace = true)
+            }
+            check(linked)
+            currentCoroutineContext().ensureActive()
+            if (server != serverUrl || state.value.profile?.student_id != login.studentId) throw CancellationException()
+            if (api.store.token == previousToken) api.store.token = session.token
+            schoolCredentialsSession = api.store.token
+            schoolCredentialsCheckedAt = Clock.System.now().toEpochMilliseconds()
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            throw SchoolPortalLoginRequired("학교 로그인은 완료했지만 KNU 서버에 새 비밀번호를 저장하지 못했습니다. 연결을 확인한 뒤 다시 시도해 주세요.")
+        }
+    }
+
+    private fun linkSchoolCredentials(studentId: String, enteredPassword: String? = null) {
+        val native = devicePortal ?: return
+        val server = serverUrl
+        val token = api.store.token ?: return
+        val now = Clock.System.now().toEpochMilliseconds()
+        if (enteredPassword == null && (schoolCredentialsJob?.isActive == true ||
+                schoolCredentialsSession == token && now - schoolCredentialsCheckedAt in 0 until 3_600_000)) return
+        schoolCredentialsJob?.cancel()
+        schoolCredentialsSession = token
+        schoolCredentialsCheckedAt = now
+        schoolCredentialsJob = scope.launch {
+            val password = enteredPassword ?: native.savedSchoolPassword(server, studentId) ?: return@launch
+            if (server != serverUrl || token != api.store.token) return@launch
+            val session = MemorySessionStore(server).apply { this.token = token }
+            val capturedApi = KnuApi(api.client, session)
+            try {
+                if (enteredPassword != null || !capturedApi.schoolCredentialsLinked()) {
+                    capturedApi.linkSchoolCredentials(password, replace = enteredPassword != null)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // Local school use and the chat's cached data remain available.
+                // Retry transient connection failures on the normal connection loop.
+                if (server == serverUrl && token == api.store.token && (e !is ApiException || e.status >= 500)) {
+                    schoolCredentialsCheckedAt = Clock.System.now().toEpochMilliseconds() - 3_540_000
+                }
+            }
+        }
+    }
+
+    private fun maintainKnuConnection(initialLogin: DevicePortalLogin? = null, enteredPassword: String? = null) {
+        val native = devicePortal ?: return
+        if (closed || !state.value.authenticated || connectionRetryJob?.isActive == true) return
+        connectionRetryJob = scope.launch {
+            var proof = initialLogin
+            var password = enteredPassword
+            var retryMillis = 5000L
+            do {
+                var verifyingSchoolSession = false
+                try {
+                    if (api.store.token.isNullOrBlank()) {
+                        val student = state.value.profile?.student_id ?: return@launch
+                        val cookie = proof?.takeIf { it.studentId == student }?.lmsCookie ?: native.lmsSessionCookie()
+                        proof = null
+                        verifyingSchoolSession = true
+                        if (cookie.isNullOrBlank()) throw ApiException(401, "LMS를 다시 동기화하면 KNU 서버에 연결할 수 있어요.")
+                        val token = api.deviceLogin(student, cookie)
+                        require(token.isNotBlank()) { "서버에서 로그인 토큰을 받지 못했습니다." }
+                        ensureActive()
+                        api.store.token = token
+                        verifyingSchoolSession = false
+                    }
+                    state.value.profile?.student_id?.let { student -> linkSchoolCredentials(student, password) }
+                    password = null
+                    if (state.value.knuServerConnected) {
+                        syncInterestSettings(api.interestSettings(timeoutMillis = 10000))
+                        if (devicePortalJob?.isActive != true && state.value.academicSectionStages.isEmpty()) localData()?.let { uploadLocal(it) }
+                    } else {
+                        loadAll()
+                        startHistorySync()
+                    }
+                    retryMillis = 5000L
+                } catch (e: CancellationException) { throw e }
+                catch (e: Throwable) {
+                    val unauthorized = e is ApiException && e.status == 401
+                    if (unauthorized && !verifyingSchoolSession) {
+                        handleServerUnauthorized()
+                        if (!state.value.authenticated) return@launch
+                    }
+                    mutableState.update { it.copy(knuServerConnected = false,
+                        knuConnectionIssue = if (unauthorized && verifyingSchoolSession)
+                            "학교 LMS 세션을 확인할 수 없어요. LMS를 다시 동기화해 주세요." else null) }
+                }
+                if (!foreground) return@launch
+                delay(if (state.value.knuServerConnected) 30000L else retryMillis)
+                retryMillis = (retryMillis * 2).coerceAtMost(30000L)
+            } while (isActive && foreground && state.value.authenticated)
+        }
+    }
+
+    private fun handleServerUnauthorized() {
+        if (devicePortal != null && localData() != null) {
+            api.store.token = null
+            state.value.profile?.student_id?.let(api::clearDevicePortalUpload)
+            mutableState.update { it.copy(knuServerConnected = false, codexLogin = null,
+                noticesLoading = false, noticesRefreshing = false, universityLoading = false,
+                universityRefreshing = false, universityDocumentLoadingId = null) }
+            maintainKnuConnection()
+        } else {
+            resetSession()
+            mutableState.value = AppState(error = "세션이 만료되었습니다. 다시 로그인해주세요.")
+        }
+    }
+
+    /** A USB reverse or a local server can come up just after the app process. */
+    private fun retryInitialConnection() {
+        connectionRetryJob?.cancel()
+        connectionRetryJob = scope.launch {
+            delay(1500)
+            if (!closed && state.value.authenticated && !state.value.busy && state.value.error != null) refresh()
+        }
+    }
+
+    private fun action(chatTurn: Boolean = false, block: suspend () -> Unit) {
         if (state.value.busy) return
         val actionEpoch = ++stateEpoch // Discard an older background read, even after this action completes.
-        mutableState.update { it.copy(busy = true, error = null, message = null) }
+        mutableState.update { it.copy(busy = true, error = null, message = null,
+            chatOutput = if (chatTurn) ChatOutput() else null) }
         scope.launch {
             try { block() }
             catch (e: CancellationException) { throw e }
             catch (e: Throwable) {
                 if (closed || actionEpoch != stateEpoch) return@launch
                 if (e is ApiException && e.status == 401) {
-                    api.store.token = null
-                    codexJob?.cancel()
-                    mutableState.value = AppState(error = "세션이 만료되었습니다. 다시 로그인해주세요.")
+                    handleServerUnauthorized()
                 } else mutableState.update { it.copy(error = e.userMessage()) }
             } finally {
-                if (!closed && actionEpoch == stateEpoch) { mutableState.update { it.copy(busy = false) }; startHistorySync() }
+                if (!closed && actionEpoch == stateEpoch) {
+                    mutableState.update { it.copy(busy = false, chatOutput = null) }
+                    startHistorySync()
+                    startAcademicSync()
+                }
             }
         }
     }
 
     fun setForeground(active: Boolean) {
         foreground = active
-        if (!active) { historyJob?.cancel(); historyJob = null }
-        else startHistorySync()
+        if (!active) {
+            historyJob?.cancel(); historyJob = null
+            academicSyncJob?.cancel(); academicSyncJob = null
+            homeRefreshJob?.cancel(); homeRefreshJob = null
+            return
+        }
+        if (devicePortal != null) maintainKnuConnection()
+        startHistorySync()
+        startAcademicSync(checkStatus = true)
+        startHomeRefresh()
+        if (devicePortal == null && state.value.authenticated && state.value.error != null) retryInitialConnection()
+    }
+
+    /** The home candidate list is checked only while the user can see the home screen. */
+    fun setHomeVisible(visible: Boolean) {
+        homeVisible = visible
+        if (!visible) {
+            homeRefreshJob?.cancel()
+            homeRefreshJob = null
+        } else startHomeRefresh()
+    }
+
+    private fun startHomeRefresh() {
+        if (closed || !foreground || !homeVisible || !state.value.authenticated ||
+            !state.value.knuServerConnected || homeRefreshJob?.isActive == true) return
+        val token = api.store.token
+        val server = serverUrl
+        homeRefreshJob = scope.launch {
+            fun current() = isActive && !closed && foreground && homeVisible && state.value.authenticated &&
+                state.value.knuServerConnected && token == api.store.token && server == serverUrl
+            while (current()) {
+                try {
+                    refreshHomeData(::current)
+                } catch (error: CancellationException) { throw error }
+                catch (error: Throwable) {
+                    if (!current()) return@launch
+                    if (error is ApiException && error.status == 401) {
+                        handleServerUnauthorized()
+                        return@launch
+                    }
+                    // Preserve the shown candidates during a transient connection retry.
+                }
+                delay(HOME_REFRESH_INTERVAL_MILLIS)
+            }
+        }
     }
     fun setChatVisible(visible: Boolean) {
         chatVisible = visible
@@ -72,12 +1045,67 @@ class AppController(val api: KnuApi, val allowLocalHttp: Boolean) {
         else startHistorySync()
     }
     fun setChatDraftActive(active: Boolean) { chatDraftActive = active }
+
+    private fun startAcademicSync(checkStatus: Boolean = false) {
+        if (devicePortal != null || closed || !foreground || !state.value.authenticated || academicSyncJob?.isActive == true) return
+        if (!checkStatus && !academicRefreshPending && state.value.profile?.portal_syncing != true) return
+        academicSyncJob = scope.launch {
+            var waitMillis = 2000L
+            while (isActive && foreground && state.value.authenticated) {
+                if (state.value.busy) { delay(2000); continue }
+                val epoch = stateEpoch
+                val token = api.store.token
+                val server = serverUrl
+                fun stillCurrent() = !closed && foreground && epoch == stateEpoch && token == api.store.token &&
+                    server == serverUrl && state.value.authenticated && !state.value.busy
+                try {
+                    val profile = api.profile(timeoutMillis = 15000)
+                    if (!stillCurrent()) { delay(2000); continue }
+                    loadInterestSettings(profile.student_id)
+                    syncInterestSettings(profile.interest_settings)
+                    if (profile.portal_syncing) academicRefreshPending = true
+                    if (academicRefreshPending && !profile.portal_syncing) {
+                        // Refresh only school data; preserve chat, filters and model selections.
+                        refreshHomeData(::stillCurrent)
+                        val timetable = api.timetable()
+                        val portal = api.portal()
+                        val tasks = api.tasks()
+                        val courses = api.courses()
+                        if (!stillCurrent()) { delay(2000); continue }
+                        val local = localData(profile.student_id)
+                        mutableState.update { it.copy(profile = localProfile(profile), timetable = local?.timetable ?: timetable.timetable,
+                            portal = local?.portal() ?: portal, tasks = local?.lms?.tasks ?: tasks.tasks, courses = local?.lms?.courses ?: courses.courses,
+                            academicSyncIssue = if (devicePortal == null) null else it.academicSyncIssue) }
+                        academicRefreshPending = false
+                        return@launch
+                    }
+                    mutableState.update { it.copy(profile = localProfile(profile), academicSyncIssue = if (devicePortal == null) null else it.academicSyncIssue) }
+                    if (devicePortalJob?.isActive != true && state.value.academicSectionStages.isEmpty()) localData(profile.student_id)?.let { uploadLocal(it) }
+                    if (!profile.portal_syncing) return@launch
+                    waitMillis = 2000L
+                } catch (e: CancellationException) { throw e }
+                catch (e: Throwable) {
+                    if (!stillCurrent()) { delay(2000); continue }
+                    if (e is ApiException && e.status == 401) {
+                        handleServerUnauthorized()
+                        return@launch
+                    }
+                    mutableState.update { it.copy(academicSyncIssue = if (devicePortal != null) it.academicSyncIssue
+                        else "동기화 상태를 확인하지 못했습니다. 연결을 다시 시도하고 있습니다.") }
+                    waitMillis = if (e is ApiException && e.status == 429) 30000L else (waitMillis * 2).coerceAtMost(30000L)
+                }
+                delay(waitMillis)
+            }
+        }
+    }
+
     private fun startHistorySync() {
-        if (closed || !foreground || !chatVisible || !state.value.authenticated || state.value.demo || historyJob?.isActive == true) return
+        if (closed || !foreground || !chatVisible || !state.value.authenticated || historyJob?.isActive == true ||
+            (devicePortal != null && !state.value.knuServerConnected)) return
         historyJob = scope.launch {
             var waitMillis = 2000L
             while (isActive) {
-                if (!state.value.busy && !state.value.unsavedHistory) {
+                if (!state.value.busy && !state.value.unsavedHistory && (devicePortal == null || state.value.knuServerConnected)) {
                     val epoch = stateEpoch
                     val token = api.store.token
                     val server = serverUrl
@@ -91,8 +1119,7 @@ class AppController(val api: KnuApi, val allowLocalHttp: Boolean) {
                             continue
                         }
                         if (e is ApiException && e.status == 401) {
-                            resetSession()
-                            mutableState.value = AppState(error = "세션이 만료되었습니다. 다시 로그인해주세요.")
+                            handleServerUnauthorized()
                             return@launch
                         }
                         // No full-screen loading, transcript clearing, or repeated error banners.
@@ -119,22 +1146,29 @@ class AppController(val api: KnuApi, val allowLocalHttp: Boolean) {
         val summary = page.items.firstOrNull { it.id == selected }
         val readId = latest?.id ?: selected?.takeIf { summary == null || summary.revision != before.conversationRevision }
         var deleted = false
-        val saved = if (readId == null) null else try { api.conversation(readId) }
+        val saved = if (readId == null) null else try { api.conversation(readId, tail = CONVERSATION_TAIL_LIMIT) }
             catch (e: ApiException) { if (e.status != 404) throw e; deleted = true; null }
+        if (deleted && readId != null) deleteCachedConversation(readId)
         if (!stillCurrent() || (latest != null && chatDraftActive)) return
         val previous = state.value
         val expanded = previous.conversations.any { it.id !in historyHeadIds }
         val ids = page.items.map { it.id }.toSet()
         val tail = if (expanded && page.next_cursor != null)
             previous.conversations.filter { it.id !in historyHeadIds && it.id !in ids && (!deleted || it.id != readId) } else emptyList()
+        saveChatIndex(page.items, page.next_cursor, saved?.id ?: if (deleted && selected == readId) null else previous.conversationId)
         historyHeadIds = ids
         if (latest != null && saved != null) openLatestOnEntry = false
+        if (saved != null) saveCachedConversation(saved)
         mutableState.update { current ->
             current.copy(conversations = page.items + tail,
                 historyCursor = if (tail.isNotEmpty()) current.historyCursor else page.next_cursor,
                 messages = saved?.messages ?: if (deleted && selected == readId) emptyList() else current.messages,
+                chatActivities = if ((saved != null && saved.id != current.conversationId) || (deleted && selected == readId))
+                    emptyMap() else current.chatActivities,
                 conversationId = saved?.id ?: if (deleted && selected == readId) null else current.conversationId,
                 conversationRevision = saved?.revision ?: if (deleted && selected == readId) null else current.conversationRevision,
+                hasOlderMessages = saved?.has_older ?: if (deleted && selected == readId) false else current.hasOlderMessages,
+                oldestMessageIndex = saved?.oldest_index ?: if (deleted && selected == readId) null else current.oldestMessageIndex,
                 chatSource = saved?.source ?: current.chatSource, conversationSource = saved?.source ?: current.conversationSource,
                 historySyncIssue = null)
         }
@@ -153,32 +1187,73 @@ class AppController(val api: KnuApi, val allowLocalHttp: Boolean) {
     }
     fun login(studentId: String, password: String) = action {
         require(studentId.isNotBlank() && password.isNotEmpty()) { "학번과 비밀번호를 입력해주세요." }
+        val student = studentId.trim()
+        require(serverUrl.isNotBlank()) { "서버 연결 설정에서 KNU 서버 주소를 먼저 입력해주세요." }
         api.store.serverUrl = normalizeServerUrl(api.store.serverUrl, allowLocalHttp)
-        val token = api.login(studentId, password)
+        val native = devicePortal
+        if (native != null) {
+            val login = try {
+                native.authenticate(student, password) { stage -> mutableState.update { it.copy(manualAcademicSyncStage = stage) } }
+            } finally { mutableState.update { it.copy(manualAcademicSyncStage = null) } }
+            require(login.studentId == student) { "학교 계정의 학번이 일치하지 않습니다." }
+            val identity = native.cached(serverUrl, student)
+                ?: DevicePortalData(student, "", "", 0, synced_at = 0).also { native.save(serverUrl, it) }
+            mutableState.update { it.copy(authenticated = true, profile = identity.profile()) }
+            loadInterestSettings()
+            restoreNoticeAlerts()
+            applyLocal(identity)
+            startDevicePortalSync(student, password, "all")
+            maintainKnuConnection(login, password)
+            return@action
+        }
+        val token = api.login(student, password)
         require(token.isNotBlank()) { "서버에서 로그인 토큰을 받지 못했습니다." }
         api.store.token = token
-        mutableState.update { it.copy(authenticated = true, demo = false) }
+        mutableState.update { it.copy(authenticated = true) }
         loadAll()
-    }
-    fun testConnection() = action {
-        api.store.serverUrl = normalizeServerUrl(api.store.serverUrl, allowLocalHttp)
-        api.health()
-        mutableState.update { it.copy(message = "KNU 서버에 연결됐습니다. 포털 로그인을 진행해주세요.") }
-    }
-    fun demo() {
-        resetSession()
-        mutableState.value = AppState(authenticated = true, demo = true,
-            profile = DemoData.profile, home = DemoData.home, notices = DemoData.notices,
-            timetable = DemoData.timetable, portal = DemoData.portal,
-            tasks = DemoData.tasks, courses = DemoData.courses, accounts = listOf(DemoData.account),
-            school = SchoolModel(true, "데모 모델"))
     }
     private fun resetSession() {
         stateEpoch++
+        contentOwner()?.let { owner ->
+            contentCacheStore?.clear(owner)
+            chatCacheStore?.clear(owner)
+        }
+        devicePortal?.cancel()
+        devicePortal?.clear(api.store.serverUrl)
+        noticeAlertStore?.sessionEnded()
+        devicePortalJob = null
+        deviceSyncQueue.clear()
+        state.value.profile?.student_id?.let(api::clearDevicePortalUpload)
         scope.cancel()
         scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
         codexJob = null
         historyJob = null
+        schoolModelJob = null
+        academicSyncJob = null
+        universityJob = null
+        universityRequest++
+        universityDocumentJob = null
+        universityCacheJob = null
+        guideCatalogWithoutPagination = null
+        connectionRetryJob = null
+        schoolCredentialsJob = null
+        schoolCredentialsSession = null
+        schoolCredentialsCheckedAt = 0
+        homeRefreshJob = null
+        homeVisible = false
+        homeETag = null
+        interestJob = null
+        interestOwner = null
+        noticeAlertOwner = null
+        pushedNoticeJob = null
+        localInterests = LocalInterestSettings()
+        universityDocumentRequest++
+        noticeJob = null
+        noticeRequest++
+        lmsFavoriteJob = null
+        lmsFavoriteInFlight = null
+        lmsFavoriteSession++
+        academicRefreshPending = false
         historyHeadIds = emptySet()
         openLatestOnEntry = true
         chatDraftActive = false
@@ -188,19 +1263,93 @@ class AppController(val api: KnuApi, val allowLocalHttp: Boolean) {
     fun logout() {
         val oldToken = api.store.token
         val url = api.store.serverUrl
-        val wasDemo = state.value.demo
+        val subscription = noticeAlertOwner?.let { noticeAlertStore?.subscriptionId(it) }
         resetSession() // Clear UI and token even if revocation fails offline.
-        if (!wasDemo && oldToken != null) scope.launch {
+        if (oldToken != null) scope.launch {
             val capturedStore = MemorySessionStore(url).apply { token = oldToken }
-            try { KnuApi(api.client, capturedStore).logout() }
+            try {
+                val oldApi = KnuApi(api.client, capturedStore)
+                if (subscription != null) {
+                    try { oldApi.unregisterNoticePush(subscription) }
+                    catch (e: CancellationException) { throw e }
+                    catch (_: Exception) { }
+                }
+                oldApi.logout()
+            }
             catch (e: CancellationException) { throw e }
             catch (_: Throwable) { mutableState.update { it.copy(message = "앱에서 로그아웃했습니다. 서버 세션 해제는 연결 실패로 확인하지 못했습니다.") } }
         }
     }
-    fun refresh() = action { if (state.value.demo) delay(150) else loadAll() }
+    fun refresh() {
+        if (devicePortal != null && state.value.authenticated && !state.value.knuServerConnected) {
+            connectionRetryJob?.cancel()
+            connectionRetryJob = null
+            maintainKnuConnection()
+        } else action { loadAll() }
+    }
+
+    fun refreshHome() = serverAction { refreshHomeData() }
+
+    private suspend fun refreshHomeData(current: () -> Boolean = { true }) = homeRefreshMutex.withLock {
+        if (!current()) return@withLock
+        val update = api.homeIfChanged(homeETag)
+        currentCoroutineContext().ensureActive()
+        if (!current()) return@withLock
+        homeETag = update.eTag
+        val home = update.data ?: return@withLock
+        mutableState.update { it.copy(home = home) }
+        updateContentCache { cache -> cache.copy(home = home) }
+    }
+
+    fun refreshSettings(noticeAlerts: Boolean = true, personalModels: Boolean = true) = serverAction {
+        if (noticeAlerts) {
+            val settings = api.interestSettings()
+            loadInterestSettings()
+            syncInterestSettings(settings)
+        }
+        if (personalModels) {
+            val accounts = api.accounts()
+            mutableState.update { it.copy(accounts = accounts.items) }
+        }
+    }
+
+    fun refreshServerConnection() {
+        if (!state.value.knuServerConnected) {
+            connectionRetryJob?.cancel()
+            connectionRetryJob = null
+            refresh()
+            return
+        }
+        action {
+            try {
+                api.health()
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                mutableState.update { it.copy(knuServerConnected = false) }
+                throw error
+            }
+        }
+    }
+
+    private suspend fun knuProfile(): Profile {
+        val profile = api.profile(timeoutMillis = if (devicePortal != null) 10000 else null)
+        val deviceStudent = if (devicePortal == null) null else state.value.profile?.student_id
+        if (deviceStudent != null && profile.student_id != deviceStudent) {
+            throw ApiException(401, "KNU 서버 계정이 휴대폰의 학교 계정과 일치하지 않습니다.")
+        }
+        return profile
+    }
     private suspend fun loadAll() {
-        val profile = api.profile()
-        mutableState.update { it.copy(profile = profile) }
+        localData()?.let(::applyLocal)
+        val profile = knuProfile()
+        if (devicePortal == null && profile.portal_syncing) academicRefreshPending = true
+        mutableState.update { it.copy(profile = localProfile(profile), knuServerConnected = true,
+            knuConnectionIssue = null, noticesError = null) }
+        guideCatalogWithoutPagination = null
+        prepareOwnCurriculumCache()
+        startHomeRefresh()
+        if (devicePortalJob?.isActive != true && state.value.academicSectionStages.isEmpty()) localData(profile.student_id)?.let { uploadLocal(it) }
         val errors = mutableListOf<String>()
         suspend fun load(label: String, block: suspend () -> Unit) {
             try { block() }
@@ -208,34 +1357,414 @@ class AppController(val api: KnuApi, val allowLocalHttp: Boolean) {
             catch (e: ApiException) { if (e.status == 401) throw e else errors.add("$label: ${e.userMessage()}") }
             catch (e: Throwable) { errors.add("$label: ${e.userMessage()}") }
         }
-        load("홈") { val v = api.home(); mutableState.update { it.copy(home = v) } }
-        load("공지") { val v = api.notices(state.value.category); mutableState.update { it.copy(notices = v.notices, cursor = v.next_cursor) } }
-        load("시간표") { val v = api.timetable(); mutableState.update { it.copy(timetable = v.timetable) } }
-        load("포털") { val v = api.portal(); mutableState.update { it.copy(portal = v) } }
-        load("LMS") { val v = api.tasks(); mutableState.update { it.copy(tasks = v.tasks) } }
-        load("과목") { val v = api.courses(); mutableState.update { it.copy(courses = v.courses) } }
-        load("개인 모델") { val v = api.accounts(); mutableState.update { it.copy(accounts = v.items) } }
-        load("학교 모델") {
-            val v = api.chatModels()
-            mutableState.update { it.copy(school = v.school,
-                chatSource = if (it.conversationId != null) it.chatSource else if (v.school.available) "school" else "personal") }
+        loadInterestSettings()
+        syncInterestSettings(profile.interest_settings)
+        restoreNoticeAlerts()
+        loadPushedNotice()
+        load("공지 필터") { refreshNoticeFilterOptions() }
+        load("홈") { refreshHomeData() }
+        load("공지") {
+            val current = state.value
+            if (current.noticesLoading) return@load
+            val filters = current.noticeFilters
+            val request = noticeRequest
+            val v = api.notices(filters, current.noticePage)
+            if (request == noticeRequest && filters == state.value.noticeFilters) {
+                mutableState.update {
+                    it.copy(notices = v.notices, noticePage = v.page, noticeTotalPages = v.total_pages,
+                        noticeRequestedPage = v.page, noticesError = null)
+                }
+                cacheNoticesPage(filters, v, profile.student_id)
+            }
         }
+        if (localData(profile.student_id) == null) {
+            load("시간표") { val v = api.timetable(); mutableState.update { it.copy(timetable = localData(profile.student_id)?.timetable ?: v.timetable) } }
+            load("포털") { val v = api.portal(); mutableState.update { it.copy(portal = localData(profile.student_id)?.portal() ?: v) } }
+        }
+        if (localData(profile.student_id)?.lms == null) {
+            load("LMS") {
+                val v = api.tasks()
+                if (localData(profile.student_id)?.lms == null) mutableState.update { it.copy(tasks = v.tasks) }
+            }
+            load("과목") {
+                val v = api.courses()
+                if (localData(profile.student_id)?.lms == null) mutableState.update { it.copy(courses = v.courses) }
+            }
+        }
+        load("개인 모델") { val v = api.accounts(); mutableState.update { it.copy(accounts = v.items) } }
+        load("학교 모델") { loadSchoolModel(selectDefault = true) }
         load("대화 기록") {
             val v = api.conversations(); mutableState.update { it.copy(conversations = v.items, historyCursor = v.next_cursor) }
+            saveChatIndex(v.items, v.next_cursor, studentId = profile.student_id)
             historyHeadIds = v.items.map { it.id }.toSet()
             refreshCurrentHistory()
         }
         if (errors.isNotEmpty()) mutableState.update { it.copy(error = errors.joinToString("\n")) }
     }
-    fun notices(category: String?, append: Boolean = false) = action {
-        if (state.value.demo) {
-            mutableState.update { it.copy(category = category, notices = DemoData.notices.filter { n -> category == null || n.category == category }) }
-        } else {
-            val cursor = if (append) state.value.cursor else null
-            if (append && cursor == null) return@action
-            val page = api.notices(category, cursor)
-            mutableState.update { it.copy(category = category, cursor = page.next_cursor,
-                notices = if (append) (it.notices + page.notices).distinctBy { n -> n.url } else page.notices) }
+
+    fun refreshSchoolModel() {
+        val current = state.value
+        if (closed || !current.authenticated || !current.knuServerConnected) return
+        schoolModelJob?.cancel()
+        schoolModelJob = scope.launch {
+            try {
+                withTimeoutOrNull(8000) { loadSchoolModel() }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                // Keep showing the latest successful lookup if this check fails.
+            }
+        }
+    }
+
+    private suspend fun loadSchoolModel(selectDefault: Boolean = false) {
+        val request = ++schoolModelRequest
+        val server = serverUrl
+        val token = api.store.token
+        val school = api.chatModels().school
+        if (closed || request != schoolModelRequest || server != serverUrl || token != api.store.token) return
+        mutableState.update { state ->
+            if (!state.authenticated) state
+            else if (selectDefault && state.conversationId == null) {
+                state.copy(school = school, chatSource = if (school.available) "school" else "personal")
+            } else state.copy(school = school)
+        }
+    }
+
+    internal suspend fun refreshNoticeFilterOptions() {
+        val epoch = stateEpoch
+        val server = serverUrl
+        val options = api.noticeFilterOptions()
+        if (!closed && epoch == stateEpoch && server == serverUrl) {
+            mutableState.update { it.copy(noticeOptions = options) }
+            updateContentCache { cache ->
+                cache.copy(notices = cache.notices.copy(options = options))
+            }
+        }
+    }
+
+    fun notices(
+        filters: NoticeFilters = state.value.noticeFilters,
+        page: Int = 1,
+        keepExisting: Boolean = false,
+        refreshing: Boolean = false,
+    ) {
+        val active = state.value
+        require(page >= 1)
+        if (closed || (active.noticesLoading && filters == active.noticeFilters && page == active.noticeRequestedPage)) return
+        val cachedBucket = if (shouldCacheNotices(filters, page)) {
+            readContentCache()?.notices?.buckets?.get(noticeFilterKey(filters))
+        } else null
+        val cachedList = cachedBucket?.pages?.get(page)
+        val offline = devicePortal != null && !active.knuServerConnected
+        if (offline) {
+            if (cachedList != null) {
+                mutableState.update {
+                    it.copy(
+                        noticeFilters = filters, noticePage = page,
+                        noticeTotalPages = cachedBucket.total_pages, noticeRequestedPage = page,
+                        notices = cachedList, noticesError = null,
+                    )
+                }
+            } else {
+                val localPages = filterCachedNoticesLocally(filters)
+                val targetPage = page.coerceIn(1, localPages.size.coerceAtLeast(1))
+                mutableState.update {
+                    it.copy(
+                        noticeFilters = filters, noticePage = targetPage,
+                        noticeTotalPages = localPages.size, noticeRequestedPage = targetPage,
+                        notices = localPages.getOrElse(targetPage - 1) { emptyList() }, noticesError = null,
+                    )
+                }
+            }
+            return
+        }
+        if (filters.scopes != active.noticeFilters.scopes || filters.departments != active.noticeFilters.departments) {
+            saveNoticeAlerts(active.noticeAlertsEnabled, filters)
+        }
+        val keepPage = keepExisting && filters == active.noticeFilters
+        val request = ++noticeRequest
+        noticeJob?.cancel()
+        val server = serverUrl
+        val token = api.store.token
+        fun current() = !closed && request == noticeRequest && serverUrl == server && api.store.token == token
+        mutableState.update { it.copy(noticeFilters = filters, noticesLoading = true, noticesRefreshing = refreshing,
+            noticesError = null, noticeRequestedPage = page,
+            noticePage = if (cachedList != null) page else if (keepPage) it.noticePage else 1,
+            noticeTotalPages = if (cachedList != null) cachedBucket.total_pages else if (keepPage) it.noticeTotalPages else 0,
+            notices = cachedList ?: if (keepPage) it.notices else emptyList()) }
+        noticeJob = scope.launch {
+            try {
+                val result = api.notices(filters, page)
+                if (current()) {
+                    mutableState.update {
+                        it.copy(noticePage = result.page, noticeTotalPages = result.total_pages,
+                            noticeRequestedPage = result.page, notices = result.notices)
+                    }
+                    cacheNoticesPage(filters, result)
+                }
+            } catch (e: CancellationException) { throw e }
+            catch (e: Throwable) {
+                if (current()) {
+                    if (e is ApiException && e.status == 401) handleServerUnauthorized()
+                    else if (cachedList == null) mutableState.update { it.copy(noticesError = e.userMessage()) }
+                }
+            } finally {
+                if (current()) mutableState.update { it.copy(noticesLoading = false, noticesRefreshing = false) }
+            }
+        }
+    }
+
+    private fun filterCachedNoticesLocally(filters: NoticeFilters): List<List<Notice>> {
+        val archive = readContentCache()?.notices ?: return emptyList()
+        val ownMajor = state.value.profile?.major?.takeIf { it.isNotBlank() }
+        val pool = archive.buckets.values
+            .sortedByDescending { it.lastAccessedAt }
+            .flatMap { it.pages.toSortedMap().values.flatten() }
+            .distinctBy { it.url }
+        val q = filters.query.trim()
+        val filtered = pool.filter { n ->
+            val scopeOk = when (filters.scope) {
+                "common" -> n.department.isNullOrBlank() || n.department == "공통"
+                "department" -> {
+                    val dept = n.department
+                    !dept.isNullOrBlank() && dept != "공통" &&
+                        (filters.departments.isEmpty() || dept in filters.departments)
+                }
+                else -> filters.departments.isEmpty() || n.department in filters.departments ||
+                    (ownMajor != null && filters.departments.isEmpty())
+            }
+            val categoryOk = filters.categories.isEmpty() || n.category in filters.categories
+            val statusOk = when (filters.status) {
+                "closed" -> n.deadline_tone == "neutral"
+                "open", "upcoming" -> n.deadline_tone != "neutral"
+                else -> true
+            }
+            val queryOk = q.isEmpty() || listOfNotNull(
+                n.title, n.summary, n.content, n.department, n.source_name, n.category,
+            ).any { it.contains(q, ignoreCase = true) }
+            scopeOk && categoryOk && statusOk && queryOk
+        }
+        val sorted = when (filters.sort) {
+            "posted_asc" -> filtered.sortedBy { it.posted_at.orEmpty() }
+            "posted_desc" -> filtered.sortedByDescending { it.posted_at.orEmpty() }
+            else -> filtered
+        }
+        return sorted.chunked(10)
+    }
+
+    suspend fun noticeDetail(id: Long, fetchRemote: Boolean = true): Notice? {
+        val cached = readContentCache()?.notices?.details?.get(id)
+        if (cached != null && !fetchRemote) return cached
+        if (!fetchRemote) return null
+        return try {
+            val detail = api.notice(id)
+            updateContentCache { cache ->
+                val details = cache.notices.details.toMutableMap()
+                details.remove(id)
+                details[id] = detail
+                while (details.size > MAX_CACHED_NOTICE_DETAILS) details.remove(details.keys.first())
+                cache.copy(notices = cache.notices.copy(details = details))
+            }
+            detail
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            cached ?: throw e
+        }
+    }
+
+    private fun restoreNoticeAlerts() {
+        val store = noticeAlertStore ?: return
+        val student = state.value.profile?.student_id ?: return
+        val owner = "$serverUrl\n$student"
+        if (owner == noticeAlertOwner) return
+        val saved = store.read(owner)
+        noticeAlertOwner = owner
+        mutableState.update { it.copy(noticeAlertsEnabled = saved.enabled,
+            noticeFilters = it.noticeFilters.copy(scopes = saved.scopes, departments = saved.departments)) }
+    }
+
+    fun setNoticeAlertsEnabled(enabled: Boolean) {
+        if (!noticeAlertsAvailable) return
+        saveNoticeAlerts(enabled, state.value.noticeFilters)
+        mutableState.update { it.copy(noticeAlertsEnabled = enabled) }
+    }
+
+    private fun saveNoticeAlerts(enabled: Boolean, filters: NoticeFilters) {
+        val owner = noticeAlertOwner ?: return
+        noticeAlertStore?.write(owner, NoticeAlertSettings(enabled, filters.scopes, filters.departments))
+    }
+    fun universityLife(
+        type: String = state.value.universityType,
+        department: String? = state.value.universityDepartment,
+        refreshDocumentId: Int? = null,
+        refresh: Boolean = false,
+        guidePage: Int = if (type == state.value.universityType) state.value.universityGuidePage else 1,
+    ) {
+        val active = state.value
+        if (closed || (refresh && active.universityLoading)) return
+        require(type in listOf("curriculum", "guide"))
+        val offline = devicePortal != null && !active.knuServerConnected
+        val cached = readContentCache()?.university
+        val ownDepartment = active.profile?.major?.takeIf { it.isNotBlank() }
+        val selectedDepartment = if (type == "guide") null else if (offline) ownDepartment ?: cached?.curriculumDepartment
+            else department ?: ownDepartment
+        val guidePages = if (type == "guide") cached?.storedGuidePages().orEmpty() else emptyMap()
+        val savedGuideTotal = guidePages.keys.maxOrNull() ?: 0
+        val selectedGuidePage = if (offline) guidePage.coerceIn(1, savedGuideTotal.coerceAtLeast(1)) else guidePage
+        val cachedPage = if (type == "guide") guidePages[selectedGuidePage]
+            else cached?.curriculum?.takeIf { cached.curriculumDepartment == selectedDepartment }
+        val request = ++universityRequest
+        universityJob?.cancel()
+        if (offline) {
+            mutableState.update { it.copy(universityType = type, universityDepartment = selectedDepartment,
+                universityLife = cachedPage ?: UniversityLifePage(),
+                universityGuidePage = selectedGuidePage, universityGuideTotalPages = savedGuideTotal,
+                universityLoaded = false, universityLoading = false, universityRefreshing = false, universityListError = null) }
+            return
+        }
+        val server = serverUrl
+        val token = api.store.token
+        fun current() = !closed && request == universityRequest && server == serverUrl && token == api.store.token
+        mutableState.update {
+            val changed = type != it.universityType || selectedDepartment != it.universityDepartment ||
+                (type == "guide" && selectedGuidePage != it.universityGuidePage)
+            it.copy(universityType = type, universityDepartment = selectedDepartment, universityLoaded = true,
+                universityLoading = true, universityRefreshing = refresh, universityListError = null,
+                universityGuidePage = selectedGuidePage, universityGuideTotalPages =
+                    if (it.universityType == "guide") it.universityGuideTotalPages else cachedPage?.total_pages ?: 0,
+                universityLife = if (changed) cachedPage ?: it.universityLife.copy(groups = emptyList()) else it.universityLife)
+        }
+        universityJob = scope.launch {
+            try {
+                val fallback = guideCatalogWithoutPagination?.takeIf { type == "guide" && !refresh }
+                val response = fallback ?: api.universityLife(type, selectedDepartment, selectedGuidePage.takeIf { type == "guide" })
+                if (!current()) return@launch
+                val page = if (type == "guide" && response.page == null) {
+                    guideCatalogWithoutPagination = response
+                    response.guidePageFromCatalog(selectedGuidePage)
+                } else {
+                    if (type == "guide") guideCatalogWithoutPagination = null
+                    response
+                }
+                mutableState.update { it.copy(universityLife = page, universityGuidePage = page.page ?: selectedGuidePage,
+                    universityGuideTotalPages = page.total_pages ?: 0) }
+                if (type == "guide") {
+                    val number = page.page ?: selectedGuidePage
+                    val total = page.total_pages ?: 0
+                    updateContentCache { cache ->
+                        val retained = cache.university.storedGuidePages().filterKeys { it in 1..total }
+                        val pages = if (number in 1..minOf(total, MAX_CACHED_UNIVERSITY_GUIDE_PAGES)) retained + (number to page)
+                            else retained
+                        cache.copy(university = cache.university.copy(guide = null, guidePages = pages))
+                    }
+                } else if (selectedDepartment != null && selectedDepartment == ownDepartment) {
+                    updateContentCache { it.copy(university = it.university.copy(curriculum = page, curriculumDepartment = selectedDepartment)) }
+                }
+                if (refreshDocumentId != null && page.groups.any { group -> group.documents.any { it.content_id == refreshDocumentId } }) {
+                    universityDocument(refreshDocumentId)
+                }
+            } catch (e: CancellationException) { throw e }
+            catch (e: Throwable) {
+                if (current()) {
+                    if (e is ApiException && e.status == 401) handleServerUnauthorized()
+                    else mutableState.update { it.copy(universityListError = e.userMessage()) }
+                }
+            } finally {
+                if (current()) mutableState.update { it.copy(universityLoading = false, universityRefreshing = false) }
+            }
+        }
+    }
+
+    private fun cacheUniversityDocument(document: UniversityDocumentDetail, ownCurriculum: Boolean = false) {
+        updateContentCache { cache ->
+            val university = cache.university
+            val ownId = if (ownCurriculum) document.content_id else university.ownCurriculumId
+            val documents = university.documents.toMutableMap().apply {
+                remove(document.content_id)
+                put(document.content_id, document)
+            }
+            val guideIds = documents.values.filter { it.document_type == "guide" }.map { it.content_id }
+            guideIds.dropLast(MAX_CACHED_GUIDE_DETAILS).forEach(documents::remove)
+            val otherIds = documents.values.filter { it.content_id != ownId && it.document_type != "guide" }.map { it.content_id }
+            otherIds.dropLast(MAX_OTHER_UNIVERSITY_DOCUMENTS).forEach(documents::remove)
+            cache.copy(university = university.copy(documents = documents, ownCurriculumId = ownId))
+        }
+    }
+
+    private fun prepareOwnCurriculumCache() {
+        val active = state.value
+        val profile = active.profile ?: return
+        val owner = contentOwner(profile.student_id) ?: return
+        val department = profile.major?.takeIf { it.isNotBlank() } ?: return
+        if (contentCacheStore == null || !active.knuServerConnected || universityCacheJob?.isActive == true) return
+        val token = api.store.token
+        fun current() = !closed && state.value.knuServerConnected && contentOwner() == owner && api.store.token == token
+        universityCacheJob = scope.launch {
+            try {
+                val page = api.universityLife("curriculum", department)
+                if (!current()) return@launch
+                updateContentCache { it.copy(university = it.university.copy(curriculum = page, curriculumDepartment = department)) }
+                val group = page.groups.firstOrNull { it.department == department }
+                val id = curriculumForStudent(group?.documents.orEmpty(), profile)?.content_id
+                if (id != null) {
+                    val detail = api.universityDocument(id)
+                    if (!current()) return@launch
+                    cacheUniversityDocument(detail, ownCurriculum = true)
+                    detail.page_image_url?.let { path -> withContext(Dispatchers.Default) { universityPageImage(path) } }
+                }
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { /* Keep the last available page. */ }
+        }
+    }
+
+    fun universityDocument(id: Int, fetchRemote: Boolean = true) {
+        if (closed) return
+        val request = ++universityDocumentRequest
+        universityDocumentJob?.cancel()
+        val cachedDoc = readContentCache()?.university?.documents?.get(id)
+        val remote = fetchRemote && (devicePortal == null || state.value.knuServerConnected)
+        mutableState.update { it.copy(universityDocument = cachedDoc
+            ?: it.universityDocument?.takeIf { document -> document.content_id == id },
+            universityDocumentLoadingId = id.takeIf { remote }, universityDocumentError = null) }
+        if (!remote) return
+        val server = serverUrl
+        val token = api.store.token
+        fun current() = !closed && request == universityDocumentRequest && server == serverUrl && token == api.store.token
+        universityDocumentJob = scope.launch {
+            try {
+                val document = api.universityDocument(id)
+                if (current()) {
+                    mutableState.update { it.copy(universityDocument = document) }
+                    cacheUniversityDocument(document)
+                }
+            } catch (e: CancellationException) { throw e }
+            catch (e: Throwable) {
+                if (current()) {
+                    if (e is ApiException && e.status == 401) {
+                        handleServerUnauthorized()
+                    } else if (state.value.universityDocument?.content_id != id) {
+                        mutableState.update { it.copy(universityDocumentError = e.userMessage()) }
+                    }
+                }
+            } finally {
+                if (current()) mutableState.update { it.copy(universityDocumentLoadingId = null) }
+            }
+        }
+    }
+    fun cachedUniversityPageImage(path: String): ByteArray? =
+        contentOwner()?.let { contentCacheStore?.readBytes(it, path) }
+    suspend fun universityPageImage(path: String): ByteArray {
+        val owner = contentOwner()
+        val server = serverUrl
+        return universityImageMutex.withLock {
+            if (owner != contentOwner() || server != serverUrl) throw CancellationException("University session changed")
+            owner?.let { contentCacheStore?.readBytes(it, path) }?.let { return@withLock it }
+            val bytes = api.universityPageImage(path)
+            currentCoroutineContext().ensureActive()
+            if (owner != null && owner == contentOwner()) contentCacheStore?.writeBytes(owner, path, bytes)
+            bytes
         }
     }
     fun chatSource(source: String) {
@@ -246,16 +1775,74 @@ class AppController(val api: KnuApi, val allowLocalHttp: Boolean) {
         if (!state.value.busy) {
             stateEpoch++
             openLatestOnEntry = false
-            mutableState.update { it.copy(messages = emptyList(), conversationId = null, conversationRevision = null) }
+            mutableState.update { it.copy(messages = emptyList(), chatActivities = emptyMap(), conversationId = null, conversationRevision = null) }
         }
     }
-    fun ask(question: String) = action {
+    private fun requireKnuServer() {
+        if (devicePortal != null && !state.value.knuServerConnected) {
+            throw IllegalArgumentException("KNU 서버 연결이 필요합니다.")
+        }
+    }
+    private fun serverAction(block: suspend () -> Unit) = action { requireKnuServer(); block() }
+
+    internal suspend fun awaitSchoolCredentials() { schoolCredentialsJob?.join() }
+
+    val counselingOnDevice get() = devicePortal is DeviceCounselingClient
+
+    suspend fun counselingAdvisors(refresh: Boolean): CounselingAdvisors =
+        requireNotNull(counseling { device, server, student -> device.counselingAdvisors(server, student, refresh) })
+
+    suspend fun searchCounselingAdvisors(name: String): CounselingAdvisors =
+        requireNotNull(counseling { device, server, student -> device.searchCounselingAdvisors(server, student, name) })
+
+    suspend fun counselingOptions(advisor: CounselingAdvisor?, mode: String): CounselingOptions =
+        counseling { device, server, student -> device.counselingOptions(server, student, advisor, mode) }
+            ?: api.counselingOptions(advisor, mode)
+
+    suspend fun counselingHistory(): CounselingRequests =
+        counseling { device, server, student -> device.counselingHistory(server, student) } ?: api.counselingHistory()
+
+    suspend fun cachedPortalCounselingHistory(): PortalCounselingHistory? =
+        counseling { device, server, student -> device.cachedPortalCounselingHistory(server, student) }
+
+    suspend fun portalCounselingHistory(
+        from: String?, to: String?, onHistory: (PortalCounselingHistory) -> Unit = {},
+    ): PortalCounselingHistory =
+        requireNotNull(counseling { device, server, student -> device.portalCounselingHistory(server, student, from, to, onHistory) })
+
+    suspend fun portalCounselingDetail(selection: PortalCounselingSelection): PortalCounselingDetail =
+        requireNotNull(counseling { device, server, student -> device.portalCounselingDetail(server, student, selection) })
+
+    suspend fun submitCounseling(application: CounselingApplication): CounselingReceipt =
+        counseling { device, server, student ->
+            scope.async { device.submitCounseling(server, student, application) }.await()
+        } ?: api.submitCounseling(application)
+
+    suspend fun confirmCounseling(id: String): CounselingReceipt =
+        counseling { device, server, student -> device.verifyCounseling(server, student, id) } ?: api.confirmCounseling(id)
+
+    internal fun requestCounselingReconnect() {
+        if (counselingOnDevice && state.value.authenticated && !state.value.profile?.student_id.isNullOrBlank()) {
+            mutableState.update { if (it.schoolReconnectKind != null) it else
+                it.copy(schoolReconnectKind = PORTAL_RECONNECT_ONLY, academicSyncIssue = "학교 포털을 다시 연결해 주세요.") }
+        }
+    }
+
+    private suspend fun <T> counseling(block: suspend (DeviceCounselingClient, String, String) -> T): T? {
+        val device = devicePortal as? DeviceCounselingClient ?: return null
+        val student = state.value.profile?.student_id
+        check(state.value.authenticated && !student.isNullOrBlank()) { "학교 계정으로 로그인해주세요." }
+        return block(device, serverUrl, student)
+    }
+
+    fun ask(question: String, reasoningEffort: String? = null) = action(chatTurn = true) {
+        requireKnuServer()
         openLatestOnEntry = false
         val q = question.trim()
-        require(q.isNotEmpty() && q.length <= 10000) { "질문은 1자 이상 10,000자 이하로 입력해주세요." }
+        require(q.isNotEmpty() && q.length <= MAX_CHAT_QUESTION_LENGTH) { "질문은 1자 이상 100,000자 이하로 입력해주세요." }
         require(!state.value.unsavedHistory) { "저장되지 않은 대화 기록을 먼저 저장해주세요." }
         require(state.value.messages.size < 10000) { "대화 원본의 저장 한도에 도달했습니다. 새 대화를 시작해주세요." }
-        if (!state.value.demo && state.value.conversationRevision != null) {
+        if (state.value.conversationRevision != null) {
             val latest = api.conversation(state.value.conversationId!!)
             if (latest.revision != state.value.conversationRevision) throw ApiException(409, "다른 기기에서 대화가 변경됐습니다. 대화 목록에서 다시 열어주세요.")
         }
@@ -264,24 +1851,40 @@ class AppController(val api: KnuApi, val allowLocalHttp: Boolean) {
         val id = state.value.conversationId ?: Uuid.random().toString()
         mutableState.update { it.copy(messages = before + ChatMessage("user", q)) }
         try {
-            val result = if (state.value.demo) {
-                delay(400)
-                ChatResponse("[데모 답변] 실제 AI나 학교 서버를 호출하지 않았습니다. 공지 탭에서 장학·수강·취업 공지 화면을 확인하고, 학사 탭에서 시간표·성적·LMS 예시를 살펴보세요. 실제 답변은 서버와 모델을 연결한 뒤 사용할 수 있습니다.")
-            } else api.chat(q, id, revision, Uuid.random().toString(), state.value.chatSource)
+            awaitSchoolCredentials()
+            val result = api.chat(q, id, revision, Uuid.random().toString(), state.value.chatSource, reasoningEffort) { output ->
+                mutableState.update { it.copy(chatOutput = output) }
+            }
             val saved = result.conversation
-            mutableState.update { it.copy(messages = saved?.messages ?: (it.messages + ChatMessage("assistant", result.answer)),
-                unsavedHistory = !it.demo && saved == null, conversationSource = it.chatSource,
-                conversationId = if (it.demo) null else saved?.id ?: id, conversationRevision = saved?.revision,
-                conversations = if (saved == null) it.conversations else listOf(saved.summary()) + it.conversations.filter { c -> c.id != saved.id }) }
-            if (!state.value.demo && saved == null) throw ApiException(502, "답변은 받았지만 서버의 저장 확인이 없습니다. 받은 기록을 저장한 뒤 다시 시도해주세요.")
+            mutableState.update {
+                val messages = saved?.messages ?: (it.messages + ChatMessage("assistant", result.answer))
+                val activity = it.chatOutput?.activity
+                val answer = messages.lastOrNull()
+                val activities = if (activity?.hasDetails == true && answer?.role == "assistant")
+                    it.chatActivities + (messages.lastIndex to (answer to activity)) else it.chatActivities
+                it.copy(messages = messages, chatActivities = activities, chatOutput = null,
+                    unsavedHistory = saved == null, conversationSource = it.chatSource,
+                    conversationId = saved?.id ?: id, conversationRevision = saved?.revision,
+                    hasOlderMessages = false, oldestMessageIndex = 0,
+                    conversations = if (saved == null) it.conversations else listOf(saved.summary()) + it.conversations.filter { c -> c.id != saved.id })
+            }
+            if (saved != null) saveCachedConversation(saved)
+            if (saved == null) throw ApiException(502, "답변은 받았지만 서버의 저장 확인이 없습니다. 받은 기록을 저장한 뒤 다시 시도해주세요.")
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Throwable) {
             if (!state.value.unsavedHistory) {
                 // A response can be lost after the server committed. Recover that UUID
                 // instead of blindly replaying the question or overwriting the history.
-                val saved = if (e !is CancellationException && !state.value.demo) runCatching { api.conversation(id) }.getOrNull() else null
-                mutableState.update { it.copy(messages = saved?.messages ?: before,
+                val saved = try { api.conversation(id, tail = CONVERSATION_TAIL_LIMIT) }
+                    catch (cancelled: CancellationException) { throw cancelled }
+                    catch (_: Exception) { null }
+                if (saved != null) saveCachedConversation(saved)
+                mutableState.update { it.copy(messages = saved?.messages ?: before, chatOutput = null,
                     conversationId = saved?.id ?: it.conversationId,
                     conversationRevision = saved?.revision ?: it.conversationRevision,
+                    hasOlderMessages = saved?.has_older ?: it.hasOlderMessages,
+                    oldestMessageIndex = saved?.oldest_index ?: it.oldestMessageIndex,
                     chatSource = saved?.source ?: it.chatSource, conversationSource = saved?.source ?: it.conversationSource,
                     conversations = if (saved == null) it.conversations else listOf(saved.summary()) + it.conversations.filter { c -> c.id != saved.id }) }
                 if (saved != null && saved.revision > revision && saved.messages.takeLast(2).firstOrNull() == ChatMessage("user", q) &&
@@ -300,84 +1903,354 @@ class AppController(val api: KnuApi, val allowLocalHttp: Boolean) {
         val title = current.messages.firstOrNull { it.role == "user" }?.content?.take(100) ?: "새 대화"
         val saved = api.saveConversation(id, title, current.conversationSource, current.messages,
             if (asNew) null else current.conversationRevision)
+        saveCachedConversation(saved)
         mutableState.update { it.copy(conversationId = saved.id, conversationRevision = saved.revision,
             unsavedHistory = false, conversations = (listOf(saved.summary()) + it.conversations.filter { c -> c.id != saved.id })) }
     }
-    fun retryHistory(asNew: Boolean = false) = action { if (state.value.unsavedHistory) persistHistory(asNew) }
-    fun loadHistory(append: Boolean = false) = action {
-        if (state.value.demo) return@action
+    fun retryHistory(asNew: Boolean = false) = serverAction { if (state.value.unsavedHistory) persistHistory(asNew) }
+    fun loadHistory(append: Boolean = false) = serverAction {
         val page = api.conversations(if (append) state.value.historyCursor else null)
-        if (!append) historyHeadIds = page.items.map { it.id }.toSet()
+        if (!append) {
+            saveChatIndex(page.items, page.next_cursor)
+            historyHeadIds = page.items.map { it.id }.toSet()
+        }
         mutableState.update { it.copy(conversations = if (append) (it.conversations + page.items).distinctBy { c -> c.id } else page.items, historyCursor = page.next_cursor) }
         if (!append) refreshCurrentHistory()
     }
     private suspend fun refreshCurrentHistory() {
         if (state.value.unsavedHistory) return
         val id = state.value.conversationId ?: return
-        val saved = try { api.conversation(id) } catch (e: ApiException) {
+        val saved = try { api.conversation(id, tail = CONVERSATION_TAIL_LIMIT) } catch (e: ApiException) {
             if (e.status != 404) throw e
-            mutableState.update { it.copy(messages = emptyList(), conversationId = null, conversationRevision = null,
+            deleteCachedConversation(id)
+            mutableState.update { it.copy(messages = emptyList(), chatActivities = emptyMap(), conversationId = null, conversationRevision = null,
+                hasOlderMessages = false, oldestMessageIndex = null,
                 message = "서버에서 삭제된 대화입니다. 새 대화를 시작할 수 있습니다.") }
             return
         }
+        saveCachedConversation(saved)
         mutableState.update { it.copy(messages = saved.messages, conversationRevision = saved.revision,
+            hasOlderMessages = saved.has_older, oldestMessageIndex = saved.oldest_index,
             chatSource = saved.source, conversationSource = saved.source) }
     }
-    fun openConversation(summary: ConversationSummary) = action {
+    fun openConversation(summary: ConversationSummary) {
         openLatestOnEntry = false
-        require(!state.value.unsavedHistory) { "현재 대화의 저장되지 않은 기록을 먼저 저장해주세요." }
-        val conversation = api.conversation(summary.id)
-        mutableState.update { it.copy(messages = conversation.messages, conversationId = conversation.id,
-            conversationRevision = conversation.revision, chatSource = conversation.source, conversationSource = conversation.source) }
+        val owner = contentOwner()
+        val cached = owner?.let { chatCacheStore?.readConversation(it, summary.id) }
+        if (cached != null && cached.revision == summary.revision && cached.messages.isNotEmpty()) {
+            saveCachedConversation(cached)
+            mutableState.update {
+                it.copy(
+                    messages = cached.messages,
+                    conversationId = cached.id,
+                    conversationOpenCount = it.conversationOpenCount + 1,
+                    chatActivities = if (it.conversationId == cached.id) it.chatActivities else emptyMap(),
+                    conversationRevision = cached.revision,
+                    hasOlderMessages = cached.has_older,
+                    oldestMessageIndex = cached.oldest_index,
+                    chatSource = cached.source,
+                    conversationSource = cached.source,
+                )
+            }
+            return
+        }
+        serverAction {
+            require(!state.value.unsavedHistory) { "현재 대화의 저장되지 않은 기록을 먼저 저장해주세요." }
+            val conversation = try {
+                api.conversation(summary.id, tail = CONVERSATION_TAIL_LIMIT)
+            } catch (e: ApiException) {
+                if (e.status == 404) deleteCachedConversation(summary.id)
+                throw e
+            }
+            saveCachedConversation(conversation)
+            mutableState.update { it.copy(messages = conversation.messages, conversationId = conversation.id,
+                conversationOpenCount = it.conversationOpenCount + 1,
+                chatActivities = if (it.conversationId == conversation.id) it.chatActivities else emptyMap(),
+                conversationRevision = conversation.revision,
+                hasOlderMessages = conversation.has_older, oldestMessageIndex = conversation.oldest_index,
+                chatSource = conversation.source, conversationSource = conversation.source) }
+        }
     }
-    fun deleteConversation(summary: ConversationSummary) = action {
+    fun loadOlderMessages() {
+        val current = state.value
+        if (closed || current.loadingOlderMessages || !current.hasOlderMessages) return
+        val id = current.conversationId ?: return
+        val beforeIndex = current.oldestMessageIndex ?: return
+        val server = serverUrl
+        val token = api.store.token
+        mutableState.update { it.copy(loadingOlderMessages = true) }
+        scope.launch {
+            try {
+                val older = api.conversation(id, beforeIndex = beforeIndex, limit = CONVERSATION_TAIL_LIMIT)
+                if (closed || server != serverUrl || token != api.store.token || state.value.conversationId != id) return@launch
+                var mergedConversation: Conversation? = null
+                mutableState.update { state ->
+                    if (state.conversationId != id) state
+                    else {
+                        val combined = older.messages + state.messages
+                        val shiftedActivities = state.chatActivities.mapKeys { (idx, _) -> idx + older.messages.size }
+                        mergedConversation = older.copy(messages = combined)
+                        state.copy(
+                            messages = combined,
+                            chatActivities = shiftedActivities,
+                            hasOlderMessages = older.has_older,
+                            oldestMessageIndex = older.oldest_index,
+                            loadingOlderMessages = false,
+                        )
+                    }
+                }
+                mergedConversation?.let(::saveCachedConversation)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                mutableState.update { it.copy(loadingOlderMessages = false) }
+            }
+        }
+    }
+    fun deleteConversation(summary: ConversationSummary) = serverAction {
         require(!state.value.unsavedHistory) { "저장되지 않은 기록을 먼저 저장해주세요." }
         api.deleteConversation(summary.id, summary.revision)
+        deleteCachedConversation(summary.id)
         mutableState.update { it.copy(conversations = it.conversations.filter { c -> c.id != summary.id },
             messages = if (it.conversationId == summary.id) emptyList() else it.messages,
+            chatActivities = if (it.conversationId == summary.id) emptyMap() else it.chatActivities,
             conversationId = if (it.conversationId == summary.id) null else it.conversationId,
-            conversationRevision = if (it.conversationId == summary.id) null else it.conversationRevision) }
+            conversationRevision = if (it.conversationId == summary.id) null else it.conversationRevision,
+            hasOlderMessages = if (it.conversationId == summary.id) false else it.hasOlderMessages,
+            oldestMessageIndex = if (it.conversationId == summary.id) null else it.oldestMessageIndex) }
     }
-    fun saveInterests(values: List<String>) = action {
-        require(values.size <= 6) { "관심사는 최대 6개까지 선택할 수 있습니다." }
-        val profile = if (state.value.demo) state.value.profile!!.copy(interests = values) else api.interests(values)
-        mutableState.update { it.copy(profile = profile, message = "관심사를 저장했습니다.") }
+    private fun loadInterestSettings(student: String? = state.value.profile?.student_id) {
+        val storage = interestStore ?: return
+        if (student == null) return
+        val owner = "$serverUrl\n$student"
+        if (owner == interestOwner) return
+        try {
+            localInterests = storage.read(owner)
+            interestOwner = owner
+            mutableState.update { it.copy(interestKeywords = localInterests.keywords,
+                noticeAlertCategories = localInterests.categories, noticeAlertFilter = localInterests.alertFilter) }
+        } catch (_: Exception) {
+            mutableState.update { it.copy(interestSyncMessage = "기기의 공지 알림 설정을 읽지 못했습니다.") }
+        }
     }
-    fun favorite(course: String) = action {
-        val selected = state.value.profile?.favorite_courses.orEmpty()
-        val values = if (course in selected) selected - course else selected + course
-        val profile = if (state.value.demo) state.value.profile!!.copy(favorite_courses = values) else api.favorites(values)
-        mutableState.update { it.copy(profile = profile) }
+
+    private fun persistInterests(owner: String, value: LocalInterestSettings) {
+        interestStore?.write(owner, value)
+        localInterests = value
+        mutableState.update { it.copy(interestKeywords = value.keywords,
+            noticeAlertCategories = value.categories, noticeAlertFilter = value.alertFilter) }
+    }
+
+    fun changeInterests(values: List<String>) = changeInterestSettings { settings ->
+        val keywords = normalizeInterests(values)
+        val added = keywords.any { it !in settings.keywords }
+        settings.copy(
+            keywords = keywords,
+            alertFilter = if (added) settings.alertFilter.copy(without_keywords = false) else settings.alertFilter,
+        )
+    }
+
+    fun setNoticeAlertFilters(categories: List<String>, departments: List<String>?, grades: List<Int>?) = changeInterestSettings { settings ->
+        settings.copy(
+            categories = noticeAlertCategories.filter(categories::contains),
+            alertFilter = settings.alertFilter.copy(departments = departments?.sorted(), grades = grades?.sorted()),
+        )
+    }
+
+    fun setNoticeAlertsWithoutKeywords(enabled: Boolean) = changeInterestSettings { settings ->
+        settings.copy(alertFilter = settings.alertFilter.copy(without_keywords = enabled))
+    }
+
+    private fun changeInterestSettings(edit: (LocalInterestSettings) -> LocalInterestSettings) {
+        loadInterestSettings()
+        val owner = interestOwner ?: return
+        try {
+            persistInterests(owner, edit(localInterests))
+            if (state.value.knuServerConnected) syncInterestSettings()
+        } catch (_: Exception) {
+            mutableState.update { it.copy(interestSyncMessage = "기기에 공지 알림 설정을 저장하지 못했습니다.") }
+        }
+    }
+
+    private fun syncInterestSettings(remote: RemoteInterestSettings? = null) {
+        val owner = interestOwner ?: return
+        val token = api.store.token ?: return
+        if (interestJob?.isActive == true) return
+        interestJob = scope.launch {
+            fun current() = owner == interestOwner && token == api.store.token && state.value.authenticated
+            try {
+                if (remote != null && remote.revision > (localInterests.revision ?: -1)) {
+                    persistInterests(owner, localInterests.receive(remote))
+                }
+                if (localInterests.pending) delay(350)
+                if (!current()) return@launch
+                repeat(3) {
+                    val before = localInterests
+                    val revision = before.revision ?: return@launch
+                    if (!before.pending) {
+                        mutableState.update { it.copy(interestSyncMessage = null) }
+                        return@launch
+                    }
+                    try {
+                        val saved = api.putInterestSettings(revision, before.keywords, before.categories, before.alertFilter)
+                        if (!current()) return@launch
+                        persistInterests(owner, localInterests.copy(
+                            base = before.keywords, baseCategories = before.categories, baseAlertFilter = before.alertFilter,
+                        ).receive(saved))
+                    } catch (e: ApiException) {
+                        if (e.status != 409) throw e
+                        val fresh = api.interestSettings()
+                        if (!current()) return@launch
+                        persistInterests(owner, localInterests.receive(fresh))
+                    }
+                }
+                mutableState.update { it.copy(interestSyncMessage = if (!localInterests.pending) null
+                    else "서버에 공지 알림 설정을 저장하지 못했어요.") }
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) {
+                if (current()) mutableState.update { it.copy(interestSyncMessage = "서버에 공지 알림 설정을 저장하지 못했어요.") }
+            }
+        }
+    }
+    fun refreshLmsFavorites() {
+        val portal = devicePortal ?: return
+        val active = state.value
+        val student = active.profile?.student_id?.takeIf { active.authenticated && !closed } ?: return
+        if (active.lmsFavoritesLoading || active.busy) return
+        val server = serverUrl
+        fun current() = !closed && serverUrl == server && state.value.authenticated && state.value.profile?.student_id == student
+        mutableState.update { it.copy(lmsFavoritesLoading = true) }
+        scope.launch {
+            try {
+                val ids = portal.courseFavoriteIds(student)
+                if (current()) applySchoolFavorites(portal, server, student, ids)
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { /* Keep the last confirmed favorites when the school is unavailable. */ }
+            finally { if (current()) mutableState.update { it.copy(lmsFavoritesLoading = false) } }
+        }
+    }
+
+    private fun applySchoolFavorites(portal: DevicePortalClient, server: String, student: String, ids: Set<Int>) {
+        mutableState.update { it.copy(localFavoriteCourseIds = ids) }
+        val cached = portal.cached(server, student)?.lms
+        if (cached != null && cached.favorite_course_ids?.toSet() != ids) {
+            portal.editLms(server, student) { it.withFavoriteIds(ids) }
+        }
+    }
+
+    fun favorite(courseId: Int) {
+        val current = state.value
+        val course = current.courses.firstOrNull { it.course_id == courseId } ?: return
+        val selected = courseId !in current.favoriteCourseIds
+        val portal = devicePortal
+        if (portal != null) {
+            val student = current.profile?.student_id?.takeIf { current.authenticated && !closed } ?: return
+            val server = serverUrl
+            val remaining = current.pendingLmsFavorites.filterNot { (id, _) -> id == courseId }
+            val pending = if ((courseId in current.confirmedFavoriteCourseIds) == selected && lmsFavoriteInFlight != courseId)
+                remaining else remaining + (courseId to selected)
+            mutableState.update { it.copy(pendingLmsFavorites = pending, lmsFavoriteError = null) }
+            sendQueuedLmsFavorites(portal, server, student)
+        } else action {
+            requireKnuServer()
+            val ids = if (selected) current.favoriteCourseIds + courseId else current.favoriteCourseIds - courseId
+            val names = current.courses.filter { it.course_id in ids }.map { it.course_name }.distinct()
+            val profile = api.favorites(names)
+            mutableState.update { it.copy(profile = profile, localFavoriteCourseIds = ids) }
+        }
+    }
+
+    private fun sendQueuedLmsFavorites(portal: DevicePortalClient, server: String, student: String) {
+        if (lmsFavoriteJob?.isActive == true) return
+        val session = lmsFavoriteSession
+        fun current() = !closed && session == lmsFavoriteSession && serverUrl == server &&
+            state.value.authenticated && state.value.profile?.student_id == student
+        lmsFavoriteJob = scope.launch {
+            while (current()) {
+                val request = state.value.pendingLmsFavorites.firstOrNull() ?: break
+                val (courseId, selected) = request
+                lmsFavoriteInFlight = courseId
+                var confirmed: Set<Int>? = null
+                try {
+                    val ids = portal.setCourseFavorite(student, courseId, selected)
+                    if (!current()) return@launch
+                    confirmed = ids
+                    applySchoolFavorites(portal, server, student, ids)
+                } catch (e: CancellationException) { throw e }
+                catch (_: Exception) { /* A newer selection for this course remains queued. */ }
+                finally { if (session == lmsFavoriteSession) lmsFavoriteInFlight = null }
+                if (!current()) return@launch
+                mutableState.update { active ->
+                    val latest = active.pendingLmsFavorites.firstOrNull { (id, _) -> id == courseId } ?: return@update active
+                    val rest = active.pendingLmsFavorites - latest
+                    val latestSelected = latest.second
+                    val matchesSchool = confirmed?.contains(courseId) == latestSelected
+                    if (latestSelected != selected && !matchesSchool) {
+                        return@update active.copy(pendingLmsFavorites = rest + latest)
+                    }
+                    val courseName = active.courses.firstOrNull { it.course_id == courseId }?.course_name ?: "강의"
+                    active.copy(
+                        pendingLmsFavorites = rest,
+                        lmsFavoriteError = if (matchesSchool) active.lmsFavoriteError
+                            else "${courseName} 즐겨찾기 변경을 확인하지 못했어요. 다시 눌러 시도해주세요.",
+                    )
+                }
+            }
+        }
     }
     fun taskDone(task: LmsTask) = action {
-        if (!state.value.demo) api.taskDone(task.id, !task.is_done)
+        if (editLocalLms { lms -> lms.copy(tasks = lms.tasks.map { if (it.id == task.id) it.copy(is_done = !task.is_done) else it }) }) return@action
+        requireKnuServer()
+        api.taskDone(task.id, !task.is_done)
         mutableState.update { it.copy(tasks = it.tasks.map { value -> if (value.id == task.id) value.copy(is_done = !task.is_done) else value }) }
     }
     fun deleteTask(task: LmsTask) = action {
-        if (!state.value.demo) api.deleteTask(task.id)
+        if (editLocalLms { lms -> lms.copy(tasks = lms.tasks.filter { it.id != task.id },
+            deleted_ids = (lms.deleted_ids + listOfNotNull(task.external_id)).distinct()) }) return@action
+        requireKnuServer()
+        api.deleteTask(task.id)
         mutableState.update { it.copy(tasks = it.tasks.filter { value -> value.id != task.id }) }
     }
-    fun loadModels(account: LlmAccount) = action {
-        val models = if (state.value.demo) listOf("demo-model") else api.accountModels(account.id).models
-        mutableState.update { it.copy(models = it.models + (account.id to models)) }
+    private suspend fun editLocalLms(edit: (DeviceLmsData) -> DeviceLmsData): Boolean {
+        val student = state.value.profile?.student_id ?: return false
+        val value = devicePortal?.editLms(serverUrl, student, edit) ?: return false
+        applyLocal(value)
+        uploadLocal(value)
+        return true
     }
-    fun selectModel(account: LlmAccount, model: String) = action {
-        if (!state.value.demo) api.selectModel(account.id, model)
+    internal suspend fun refreshChatModelList(accountId: String) {
+        requireKnuServer()
+        val server = serverUrl
+        val token = api.store.token
+        fun currentSession() = !closed && server == serverUrl && token == api.store.token
+        val models = try {
+            api.accountModels(accountId).models.distinct()
+        } catch (error: ApiException) {
+            currentCoroutineContext().ensureActive()
+            if (error.status == 401 && currentSession()) handleServerUnauthorized()
+            throw error
+        }
+        currentCoroutineContext().ensureActive()
+        if (currentSession()) mutableState.update { state ->
+            if (state.accounts.any { it.id == accountId }) state.copy(models = state.models + (accountId to models))
+            else state
+        }
+    }
+    fun selectModel(account: LlmAccount, model: String) = serverAction {
+        api.selectModel(account.id, model)
         mutableState.update { it.copy(accounts = it.accounts.map { a -> a.copy(active = a.id == account.id, model = if (a.id == account.id) model else a.model) }, message = "개인 대화 모델을 선택했습니다.") }
     }
-    fun addKey(provider: String, key: String) = action {
-        require(!state.value.demo) { "데모 모드에서는 실제 API 키를 연결하지 않습니다." }
+    fun addKey(provider: String, key: String) = serverAction {
         require(key.trim().length in 20..500) { "API 키 형식을 확인해주세요." }
         api.addKey(provider, key)
         val accounts = api.accounts()
         mutableState.update { it.copy(accounts = accounts.items, message = "계정이 연결됐습니다. 사용할 모델을 선택해주세요.") }
     }
-    fun removeAccount(account: LlmAccount) = action {
-        if (!state.value.demo) api.removeAccount(account.id)
+    fun removeAccount(account: LlmAccount) = serverAction {
+        api.removeAccount(account.id)
         mutableState.update { it.copy(accounts = it.accounts.filter { a -> a.id != account.id }, models = it.models - account.id) }
     }
-    fun startCodex() = action {
-        require(!state.value.demo) { "데모 모드에서는 실제 계정을 연결하지 않습니다." }
+    fun startCodex() = serverAction {
         codexJob?.cancel()
         val login = api.startCodex()
         mutableState.update { it.copy(codexLogin = login) }
@@ -402,19 +2275,60 @@ class AppController(val api: KnuApi, val allowLocalHttp: Boolean) {
             } catch (e: CancellationException) { throw e }
             catch (e: Throwable) {
                 if (e is ApiException && e.status == 401) {
-                    api.store.token = null
-                    mutableState.value = AppState(error = "세션이 만료되었습니다. 다시 로그인해주세요.")
+                    handleServerUnauthorized()
                 } else mutableState.update { it.copy(codexLogin = null, error = e.userMessage()) }
             }
         }
     }
     fun cancelCodex() { codexJob?.cancel(); mutableState.update { it.copy(codexLogin = null) } }
-    fun sync(kind: String, password: String?) = action {
-        if (state.value.demo) { mutableState.update { it.copy(message = "데모 자료입니다. 실제 동기화는 하지 않았습니다.") }; return@action }
-        val studentId = state.value.profile?.student_id ?: throw IllegalArgumentException("먼저 로그인해주세요.")
-        api.sync(kind, studentId, password) { step -> mutableState.update { it.copy(message = step) } }
-        loadAll()
-        mutableState.update { it.copy(message = "동기화를 완료했습니다.") }
+    fun refreshAcademic(section: PortalAcademicSection) {
+        val active = state.value
+        val student = active.profile?.student_id?.takeIf { active.authenticated && !closed } ?: return
+        devicePortal?.let { native ->
+            refreshDeviceAcademic(native, student, section)
+            return
+        }
+        serverAction {
+            mutableState.update { it.copy(manualAcademicSyncKind = section.name, manualAcademicSyncStage = "학사정보 확인 중…") }
+            try {
+                when (section) {
+                    PortalAcademicSection.Timetable -> {
+                        val timetable = api.timetable().timetable
+                        mutableState.update { it.copy(timetable = timetable) }
+                    }
+                    PortalAcademicSection.Grades, PortalAcademicSection.Credits -> {
+                        val portal = api.portal()
+                        mutableState.update {
+                            val refreshed = if (section == PortalAcademicSection.Grades) {
+                                it.portal.copy(grade_distribution = portal.grade_distribution, cumulative_grades = portal.cumulative_grades)
+                            } else it.portal.copy(graduation_credits = portal.graduation_credits)
+                            it.copy(portal = refreshed)
+                        }
+                    }
+                }
+            } finally {
+                mutableState.update { it.copy(manualAcademicSyncKind = null, manualAcademicSyncStage = null) }
+            }
+        }
     }
-    fun close() { closed = true; foreground = false; historyJob?.cancel(); scope.cancel(); api.client.close() }
+    fun sync(kind: String, password: String?) {
+        if (kind in listOf("portal", "lms") && devicePortal != null && state.value.authenticated) {
+            val sid = state.value.profile?.student_id ?: return
+            startDevicePortalSync(sid, password, kind)
+        } else syncServer(kind, password)
+    }
+    private fun syncServer(kind: String, password: String?) = action {
+        val studentId = state.value.profile?.student_id ?: throw IllegalArgumentException("먼저 로그인해주세요.")
+        val syncEpoch = stateEpoch
+        mutableState.update { it.copy(manualAcademicSyncKind = kind, manualAcademicSyncStage = "동기화 준비 중…") }
+        try {
+            api.sync(kind, studentId, password) { step ->
+                if (syncEpoch == stateEpoch) mutableState.update { it.copy(manualAcademicSyncStage = step) }
+            }
+            loadAll()
+        } finally {
+            if (syncEpoch == stateEpoch) mutableState.update { it.copy(manualAcademicSyncStage = null, manualAcademicSyncKind = null) }
+        }
+    }
+    fun close() { closed = true; foreground = false; homeVisible = false; devicePortal?.cancel(); historyJob?.cancel(); scope.cancel(); api.client.close() }
 }

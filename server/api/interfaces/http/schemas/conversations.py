@@ -1,15 +1,68 @@
 """Portable KNU PICK history contract; server owns identity and timestamps."""
 from datetime import datetime
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+MAX_HISTORY_MESSAGE_LENGTH = 100_000
 
 
 class HistoryMessage(BaseModel):
     model_config = ConfigDict(extra="forbid")
     role: Literal["user", "assistant"]
-    content: str = Field(min_length=1, max_length=100000)
+    content: str = Field(min_length=1, max_length=MAX_HISTORY_MESSAGE_LENGTH)
+
+
+class ToolActivity(BaseModel):
+    id: UUID
+    label: str = Field(min_length=1, max_length=120)
+    status: Literal["completed", "failed"]
+    text_before: str = Field(default="", max_length=MAX_HISTORY_MESSAGE_LENGTH, exclude_if=lambda text: not text)
+
+
+class TimelineItem(BaseModel):
+    seq: int = Field(ge=1)
+    id: str = Field(min_length=1, max_length=256)
+
+
+class TimelineText(TimelineItem):
+    type: Literal["text"]
+    phase: Literal["commentary", "partial_answer", "interim"]
+    text: str = Field(min_length=1, max_length=MAX_HISTORY_MESSAGE_LENGTH)
+
+
+class TimelineToolStarted(TimelineItem):
+    type: Literal["tool_started"]
+    label: str = Field(min_length=1, max_length=120)
+
+
+class TimelineToolFinished(TimelineItem):
+    type: Literal["tool_finished"]
+    status: Literal["completed", "failed"]
+
+
+class ContextUsage(BaseModel):
+    provider: str
+    model: str
+    window: int = Field(gt=0)
+    input_tokens: int | None = Field(default=None, ge=0)
+    estimated: bool = False
+
+
+class TimelineFinalAnswer(TimelineItem):
+    type: Literal["final_answer"]
+    duration_ms: int | None = Field(default=None, ge=0, exclude_if=lambda value: value is None)
+    context_usage: ContextUsage | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+ChatTimelineEvent = Annotated[TimelineText | TimelineToolStarted | TimelineToolFinished | TimelineFinalAnswer,
+                              Field(discriminator="type")]
+
+
+class SavedHistoryMessage(HistoryMessage):
+    tool_activity: list[ToolActivity] = Field(default_factory=list, exclude_if=lambda tools: not tools)
+    timeline: list[ChatTimelineEvent] = Field(default_factory=list, exclude_if=lambda events: not events)
 
 
 class ConversationWrite(BaseModel):
@@ -43,7 +96,10 @@ class ConversationSummary(BaseModel):
 
 
 class Conversation(ConversationSummary):
-    messages: list[HistoryMessage]
+    messages: list[SavedHistoryMessage]
+    total_messages: int | None = None
+    oldest_index: int | None = None
+    has_older: bool = False
 
 
 class ConversationPage(BaseModel):

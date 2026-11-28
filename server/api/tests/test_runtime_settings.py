@@ -13,11 +13,11 @@ def test_runtime_settings_roundtrip_and_secret_redaction(tmp_path, monkeypatch):
     })
     assert load_settings() == saved
     assert saved["crawl_enabled"] is False
-    assert public_settings(saved)["vlm"] == {
-        "provider": "openai", "model": "gpt-5-mini", "base_url": "", "has_api_key": True,
+    assert public_settings(saved)["refine"] == {
+        "provider": "openai", "model": "gpt-5-mini", "base_url": "", "has_api_key": True, "reasoning_effort": None,
     }
-    assert public_settings(saved)["refine"] == public_settings(saved)["vlm"]
-    assert json.loads(path.read_text())["vlm"]["api_key"] == "secret"
+    assert "vlm" not in public_settings(saved)
+    assert json.loads(path.read_text())["refine"]["api_key"] == "secret"
     assert path.stat().st_mode & 0o777 == 0o600
 
 
@@ -101,18 +101,18 @@ def test_runtime_settings_rejects_unknown_values(tmp_path, monkeypatch):
     saved = save_settings({"crawl_interval_hours": 5, "vlm": {"provider": "unknown"}})
     assert saved["crawl_enabled"] is False
     assert saved["crawl_interval_hours"] == 6
-    assert saved["vlm"]["provider"] in {"lmstudio", "ollama", "openai", "google", "openai-codex"}
+    assert saved["refine"]["provider"] in {"lmstudio", "ollama", "openai", "google", "openai-codex"}
 
 
 def test_runtime_settings_accepts_codex_oauth(tmp_path, monkeypatch):
     monkeypatch.setenv("KNU_MANAGER_SETTINGS_PATH", str(tmp_path / "manager.json"))
     saved = save_settings({
         "crawl_interval_hours": 6,
-        "vlm": {"provider": "openai-codex", "model": "gpt-5.6-sol", "base_url": "", "api_key": ""},
+        "refine": {"provider": "openai-codex", "model": "gpt-5.6-sol", "base_url": "", "api_key": ""},
     })
-    assert saved["vlm"]["provider"] == "openai-codex"
-    assert saved["vlm"]["model"] == "gpt-5.6-sol"
-    assert saved["refine"]["provider"] != "openai-codex"
+    assert saved["refine"]["provider"] == "openai-codex"
+    assert saved["refine"]["model"] == "gpt-5.6-sol"
+    assert "vlm" not in saved
 
 
 def test_refine_model_remains_independent_after_image_model_change(tmp_path, monkeypatch):
@@ -123,7 +123,7 @@ def test_refine_model_remains_independent_after_image_model_change(tmp_path, mon
     })
     changed = save_settings({**original, "vlm": {"provider": "google", "model": "image-only"}})
     assert changed["refine"] == original["refine"]
-    assert changed["vlm"]["model"] == "image-only"
+    assert "vlm" not in changed
 
 
 def test_codex_is_valid_for_refine_when_explicitly_selected(tmp_path, monkeypatch):
@@ -133,7 +133,7 @@ def test_codex_is_valid_for_refine_when_explicitly_selected(tmp_path, monkeypatc
     assert saved["refine"]["model"] == "gpt-5.6-sol"
 
 
-def test_crawl_mode_and_scope_survive_reload(tmp_path, monkeypatch):
+def test_crawl_scope_survives_reload_and_retired_version_option_is_discarded(tmp_path, monkeypatch):
     monkeypatch.setenv("KNU_MANAGER_SETTINGS_PATH", str(tmp_path / "manager.json"))
     saved = save_settings({
         "crawl_enabled": False,
@@ -154,6 +154,5 @@ def test_crawl_mode_and_scope_survive_reload(tmp_path, monkeypatch):
         "start_page": 2,
         "end_page": 6,
         "recent_days": 7,
-        "refresh_outdated_extraction": True,
         "source_codes": ["cse_notice", "main_notice"],
     }

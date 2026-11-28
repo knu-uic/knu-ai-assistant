@@ -7,7 +7,7 @@ from api.main import app
 
 @pytest.mark.real_auth
 def test_chat_passes_history_to_student_agent(monkeypatch):
-    import interfaces.http.web.chat as chat_mod
+    import interfaces.http.client.chat as chat_mod
 
     received = []
 
@@ -25,3 +25,22 @@ def test_chat_passes_history_to_student_agent(monkeypatch):
     assert response.status_code == 200
     assert response.json() == {"answer": "6월 1일부터입니다."}
     assert received == [("20260001", "언제?", [("user", "장학금 신청")])]
+
+
+@pytest.mark.real_auth
+def test_chat_accepts_long_first_request_up_to_the_history_message_limit(monkeypatch):
+    import interfaces.http.client.chat as chat_mod
+
+    async def echo_length(student_id, question, history):
+        assert not history
+        return str(len(question))
+
+    monkeypatch.setattr(chat_mod, "answer", echo_length)
+    with TestClient(app) as client:
+        token = create_portal_access_token("20260002")
+        headers = {"Authorization": f"Bearer {token}"}
+        accepted = client.post("/api/chat", json={"question": "가" * 84_000}, headers=headers)
+        rejected = client.post("/api/chat", json={"question": "가" * 100_001}, headers=headers)
+
+    assert accepted.status_code == 200 and accepted.json()["answer"] == "84000"
+    assert rejected.status_code == 422

@@ -41,11 +41,11 @@ def test_profile_rejects_incomplete_dataset(profile):
 
 def test_portal_home_identity_is_available_without_knuis():
     assert parse_portal_identity(
-        "202203236",
-        "한정우(202203236)님 환영합니다.",
+        "202200123",
+        "테스트학생(202200123)님 환영합니다.",
         "컴퓨터공학과 / 학부생",
     ) == {
-        "name": "한정우",
+        "name": "테스트학생",
         "major": "컴퓨터공학과",
         "academic_status": "학부생",
     }
@@ -54,7 +54,7 @@ def test_portal_home_identity_is_available_without_knuis():
 def test_portal_home_identity_rejects_another_student():
     with pytest.raises(RuntimeError):
         parse_portal_identity(
-            "202203236",
+            "202200123",
             "다른사람(202600001)님 환영합니다.",
             "컴퓨터공학과 / 학부생",
         )

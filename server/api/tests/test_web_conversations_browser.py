@@ -29,6 +29,7 @@ def test_web_server_history_and_failure_recovery(tmp_path):
         status, data = 200, {}
         try:
             if path == "/auth/portal-login":
+                assert route.request.post_data_json["automatic_todo_reauth"] is True
                 data = {"access_token": token}
             elif path == "/me":
                 data = {"student_id": "TEST", "name": "화면 테스트", "major": "컴퓨터공학과", "year": 3}
@@ -50,7 +51,7 @@ def test_web_server_history_and_failure_recovery(tmp_path):
                     data = {"school": {"available": True, "model": "mock"}}
             elif path == "/chat/stream":
                 body = route.request.post_data_json
-                assert "history" not in body
+                assert "history" not in body and "password" not in body
                 UUID(body["conversation_id"]); UUID(body["request_id"])
                 requests.append(body)
                 key = body["conversation_id"]
@@ -64,6 +65,8 @@ def test_web_server_history_and_failure_recovery(tmp_path):
                 c["revision"] += 1
                 conversations[key] = c
                 event = "event: answer\ndata: " + json.dumps({"answer": c["messages"][-1]["content"], "conversation": c}, ensure_ascii=False) + "\n\n"
+                if mode["reply"] == "reauth":
+                    event = "event: step\ndata: " + json.dumps({"label": "학교 계정을 다시 연결하고 있어요…"}) + "\n\n" + event
                 if mode["reply"] != "lost":
                     event += "event: done\ndata: {}\n\n"
                 route.fulfill(content_type="text/event-stream", body=event)
@@ -98,6 +101,12 @@ def test_web_server_history_and_failure_recovery(tmp_path):
         page.reload()
         page.get_by_role("button", name="AI 챗봇", exact=True).click()
         expect(page.get_by_text("저장된 답변: 맥락 이어서 질문", exact=True)).to_be_visible()
+
+        mode["reply"] = "reauth"
+        question.fill("LMS와 포털 리포트 확인"); question.press("Enter")
+        expect(page.get_by_text("저장된 답변: LMS와 포털 리포트 확인", exact=True)).to_be_visible()
+        expect(page.locator('input[type="password"]')).to_have_count(0)
+        assert len([r for r in requests if r["question"] == "LMS와 포털 리포트 확인"]) == 1
 
         # Other-device changes are displayed after an explicit server refresh.
         conversations[identity]["messages"] += [{"role": "user", "content": "다른 기기 질문"}, {"role": "assistant", "content": "다른 기기 답변"}]

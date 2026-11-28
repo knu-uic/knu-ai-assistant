@@ -87,6 +87,44 @@ def active_dataset_id() -> int:
     return int(existing["id"]) if existing else ensure_dataset(active, status="ready")
 
 
+def record_incremental_completion(conn, dataset_id: int) -> None:
+    """Record completion alongside an individual save/retry; bulk builds own state.
+
+    An attempt is complete only when every retained vector/search input in the
+    dataset succeeded. Keep this update in the same transaction as the vectors.
+    """
+    # Serialize metadata snapshots for concurrent saves of different notices.
+    # A separate statement takes a fresh READ COMMITTED snapshot after waiting.
+    # NO KEY UPDATE lets other transactions insert chunks referencing this row
+    # while serializing completion accounting; the dataset primary key is stable.
+    conn.execute('SELECT 1 FROM embedding_dataset WHERE embedding_dataset_id=%s FOR NO KEY UPDATE', (dataset_id,))
+    conn.execute(
+        """
+        WITH progress AS (
+            SELECT count(*)::int AS chunks, count(DISTINCT content_id)::int AS notices,
+                   COALESCE(bool_or(embedding IS NULL), false) AS missing_vector
+            FROM content_chunk WHERE embedding_dataset_id=%s
+        ), outcome AS (
+            SELECT p.*, p.missing_vector OR EXISTS (
+                SELECT 1 FROM content_chunk_search
+                WHERE embedding_dataset_id=%s AND (error IS NOT NULL OR embedding IS NULL)
+            ) AS failed FROM progress p
+        )
+        UPDATE embedding_dataset d
+        SET status=CASE WHEN o.failed THEN 'failed' ELSE 'ready' END,
+            completed_notices=o.notices, total_notices=o.notices, total_chunks=o.chunks,
+            completed_at=CASE WHEN o.failed THEN NULL ELSE now() END,
+            last_synced_at=now(), updated_at=now(),
+            error=CASE WHEN o.failed
+                THEN '일부 검색 입력 임베딩 실패. 원문과 성공 벡터는 보존되었습니다.'
+                ELSE NULL END
+        FROM outcome o
+        WHERE d.embedding_dataset_id=%s AND d.status<>'building'
+        """,
+        (dataset_id, dataset_id, dataset_id),
+    )
+
+
 def activate_dataset(dataset_id: int, *, api_key: str = "") -> dict:
     dataset = get_dataset(dataset_id)
     if not dataset:
@@ -122,6 +160,8 @@ def list_datasets() -> list[dict]:
                    ed.status, ed.completed_notices, ed.total_notices,
                    count(nc.chunk_id)::int AS actual_chunks,
                    (COALESCE(sum(pg_column_size(nc)), 0)::bigint
+                    + COALESCE((SELECT sum(pg_column_size(cs)) FROM content_chunk_search cs WHERE cs.embedding_dataset_id=ed.embedding_dataset_id),0)::bigint
+                    + COALESCE(pg_relation_size(to_regclass('idx_chunk_search_dataset_' || ed.embedding_dataset_id || '_hnsw')),0)
                     + COALESCE(pg_relation_size(to_regclass(
                         'idx_notice_chunk_dataset_' || ed.embedding_dataset_id || '_hnsw'
                       )), 0))::bigint AS bytes,
@@ -181,6 +221,8 @@ def delete_dataset(dataset_id: int) -> int:
                 sql.Identifier(f"idx_notice_chunk_dataset_{dataset_id}_hnsw")
             )
         )
+        conn.execute(sql.SQL("DROP INDEX IF EXISTS {}").format(
+            sql.Identifier(f"idx_chunk_search_dataset_{dataset_id}_hnsw")))
         conn.execute("DELETE FROM embedding_dataset WHERE embedding_dataset_id=%s", (dataset_id,))
         conn.commit()
     return int(count)
@@ -202,5 +244,9 @@ def ensure_search_index(dataset_id: int, dimension: int) -> str:
                 sql.SQL(str(dataset_id)),
             )
         )
+        conn.execute(sql.SQL("CREATE INDEX IF NOT EXISTS {} ON content_chunk_search USING hnsw "
+            "((embedding::vector({})) vector_cosine_ops) WHERE embedding_dataset_id = {}").format(
+            sql.Identifier(f"idx_chunk_search_dataset_{dataset_id}_hnsw"),
+            sql.SQL(str(dimension)),sql.SQL(str(dataset_id))))
         conn.commit()
     return "hnsw"

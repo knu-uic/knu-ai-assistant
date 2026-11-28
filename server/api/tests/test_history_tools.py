@@ -1,7 +1,7 @@
 import asyncio
 from uuid import uuid4
 
-from interfaces.http.web.history_tools import TOOLS
+from interfaces.http.client.chat import HISTORY_TOOLS as TOOLS
 from interfaces.mcp.server import _MCP_PRINCIPAL
 from db import conversations
 

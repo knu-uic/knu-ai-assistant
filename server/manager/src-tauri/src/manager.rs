@@ -13,12 +13,15 @@ use std::{
 };
 use tauri::{AppHandle, Manager};
 
+use crate::network::{self, NetworkSettings};
+use crate::gateway;
 use crate::standalone::{stop_child as stop_embedded_child, EmbeddedProcesses, StandaloneRuntime};
 
 const MAX_LOGS: usize = 1200;
 const DEVELOPMENT_API_PORT: u16 = 8000;
 
 struct Processes {
+    gateway: Option<Child>,
     api: Option<Child>,
     worker: Option<Child>,
     postgres: Option<Child>,
@@ -27,6 +30,7 @@ struct Processes {
 
 #[derive(Deserialize, Serialize, Default)]
 struct ManagedProcessIds {
+    gateway: Option<u32>,
     api: Option<u32>,
     worker: Option<u32>,
     postgres: Option<u32>,
@@ -36,6 +40,7 @@ struct ManagedProcessIds {
 impl ManagedProcessIds {
     fn from_processes(processes: &Processes) -> Self {
         Self {
+            gateway: processes.gateway.as_ref().map(Child::id),
             api: processes.api.as_ref().map(Child::id),
             worker: processes.worker.as_ref().map(Child::id),
             postgres: processes.postgres.as_ref().map(Child::id),
@@ -44,36 +49,49 @@ impl ManagedProcessIds {
     }
 
     fn is_empty(&self) -> bool {
-        self.api.is_none()
+        self.gateway.is_none() && self.api.is_none()
             && self.worker.is_none()
             && self.postgres.is_none()
             && self.redis.is_none()
     }
 }
 
+#[derive(Clone, Copy, Default, Serialize, PartialEq, Eq)]
+#[serde(rename_all="lowercase")]
+pub enum ServerOperation { #[default] Idle, Starting, Stopping }
+#[derive(Default)]
+struct Lifecycle {
+    operation: ServerOperation,
+    message: String,
+    error: Option<String>,
+    last_processes: (bool,bool,bool,bool),
+}
+fn lifecycle_stage(state:&ManagerState,message:&str) {
+    if let Ok(mut lifecycle)=state.lifecycle.lock(){
+        if lifecycle.operation!=ServerOperation::Idle{lifecycle.message=message.into();}
+    }
+}
+
 pub struct ManagerState {
+    lifecycle: Mutex<Lifecycle>,
     processes: Mutex<Processes>,
     logs: Arc<Mutex<VecDeque<String>>>,
     admin_token: String,
     root: PathBuf,
     python: PathBuf,
-    preferences_path: PathBuf,
     runtime_settings_path: PathBuf,
     data_root: PathBuf,
     standalone: Option<StandaloneRuntime>,
     standalone_error: Option<String>,
-    show_dock_icon: Mutex<bool>,
+    native_development: bool,
     transfer_active: Mutex<bool>,
-}
-
-#[derive(Deserialize, Serialize, Default)]
-#[serde(rename_all = "camelCase")]
-struct ManagerPreferences {
-    show_dock_icon: bool,
 }
 
 #[derive(Serialize)]
 pub struct RuntimeStatus {
+    operation: ServerOperation,
+    operation_message: String,
+    operation_error: Option<String>,
     running: bool,
     api_running: bool,
     worker_running: bool,
@@ -82,7 +100,6 @@ pub struct RuntimeStatus {
     server_root: String,
     python_path: String,
     logs: Vec<String>,
-    show_dock_icon: bool,
     deployment_mode: String,
     data_root: String,
     database_running: bool,
@@ -167,7 +184,30 @@ fn pipe_output(child: &mut Child, name: &'static str, logs: Arc<Mutex<VecDeque<S
 }
 
 impl ManagerState {
+    pub fn model_providers_paths(&self) -> Result<(PathBuf,PathBuf,PathBuf),String> {
+        let node=if let Some(runtime)=&self.standalone {runtime.node_path()}
+            else {PathBuf::from(env::var("KNU_AGENT_NODE").unwrap_or_else(|_|"node".into()))};
+        let development=self.root.join("server/manager/shared/model-providers/runtime.mjs");
+        let script=if development.is_file(){development}else{self.root.join("server/api/shared/model_providers/runtime.mjs")};
+        if !script.is_file(){return Err("모델 프로그램 실행 파일이 없습니다. 설치 패키지를 확인하세요.".into());}
+        Ok((node,script,self.data_root.join("model-providers")))
+    }
     pub fn new(app: &AppHandle) -> Self {
+        let repo = find_repo_root();
+        let development = if cfg!(debug_assertions)
+            && env::var_os("KNU_EMBEDDED_RUNTIME_ROOT").is_none()
+            && env::var("KNU_LEGACY_DEV").as_deref() != Ok("1")
+        {
+            crate::development::load(&repo).and_then(|config| config
+                .map(Some)
+                .ok_or_else(|| "독립 개발 환경이 준비되지 않았습니다. server/manager에서 npm run setup:dev를 실행하세요.".to_string()))
+        } else {
+            Ok(None)
+        };
+        let development_error = development.as_ref().err().cloned();
+        let development = development.ok().flatten();
+        // Invalid setup must not silently use system Python/production settings.
+        let native_development = development.is_some() || development_error.is_some();
         let configured_runtime = env::var("KNU_EMBEDDED_RUNTIME_ROOT")
             .ok()
             .map(PathBuf::from);
@@ -179,35 +219,43 @@ impl ManagerState {
         } else {
             None
         };
-        let runtime_root = configured_runtime.or(packaged_runtime);
-        let packaged = runtime_root.is_some();
-        let root = runtime_root
+        let runtime_root = development
             .as_ref()
-            .map(|path| path.join("knu"))
-            .unwrap_or_else(find_repo_root);
-        let python = python_for(&root, packaged);
-        let data_root = env::var("KNU_DATA_ROOT")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| {
-                app.path()
-                    .app_data_dir()
-                    .unwrap_or_else(|_| root.join(".knu-server-manager/data"))
-            });
-        let preferences_path = app
-            .path()
-            .app_config_dir()
-            .unwrap_or_else(|_| data_root.join("config"))
-            .join("manager.json");
-        let preferences = fs::read_to_string(&preferences_path)
-            .ok()
-            .and_then(|value| serde_json::from_str::<ManagerPreferences>(&value).ok())
-            .unwrap_or_default();
-        let runtime_settings_path = preferences_path
-            .parent()
-            .unwrap_or(&root)
-            .join("runtime-settings.json");
+            .map(|config| config.runtime_root.clone())
+            .or(configured_runtime)
+            .or(packaged_runtime);
+        let packaged = runtime_root.is_some();
+        let root = if native_development {
+            repo.clone()
+        } else {
+            runtime_root
+                .as_ref()
+                .map(|path| path.join("knu"))
+                .unwrap_or(repo.clone())
+        };
+        let python = development
+            .as_ref()
+            .map(|config| config.python_path.clone())
+            .unwrap_or_else(|| python_for(&root, packaged));
+        let data_root = if native_development {
+            crate::development::data_root(&repo)
+        } else {
+            env::var("KNU_DATA_ROOT")
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| {
+                    app.path()
+                        .app_data_dir()
+                        .unwrap_or_else(|_| root.join(".knu-server-manager/data"))
+                })
+        };
+        let settings_directory = if native_development {
+            data_root.join("config")
+        } else {
+            app.path().app_config_dir().unwrap_or_else(|_| data_root.join("config"))
+        };
+        let runtime_settings_path = settings_directory.join("runtime-settings.json");
         // 이전 개발 버전이 소스 아래 JSON을 새 앱 영구 설정으로 한 번만 이전한다.
-        if !runtime_settings_path.exists() {
+        if !native_development && !runtime_settings_path.exists() {
             let legacy_path = root.join("server/api/data/server-manager.json");
             if legacy_path.exists() {
                 if let Some(parent) = runtime_settings_path.parent() {
@@ -216,18 +264,33 @@ impl ManagerState {
                 let _ = fs::copy(legacy_path, &runtime_settings_path);
             }
         }
-        let (standalone, standalone_error) = if let Some(runtime_root) = runtime_root {
+        let bundled_caddy = if native_development {Some(repo.join("server/manager/.dev/caddy").join(if cfg!(windows){"caddy.exe"}else{"caddy"}))} else {runtime_root.as_ref().map(|path| path.join("caddy").join(if cfg!(windows){"caddy.exe"}else{"caddy"}))};
+        let (standalone, mut standalone_error) = if let Some(error) = development_error {
+            (None, Some(error))
+        } else if let Some(runtime_root) = runtime_root {
             match StandaloneRuntime::discover(runtime_root, data_root.clone()) {
-                Ok(runtime) => (Some(runtime), None),
+                Ok(runtime) => (Some(runtime.with_browser_root(
+                    development.as_ref().and_then(|config| config.browser_root.clone())
+                )), None),
                 Err(error) => (None, Some(error)),
             }
         } else {
             (None, None)
         };
         let logs = Arc::new(Mutex::new(VecDeque::new()));
+        if standalone_error.is_none() {
+            if let Some(binary) = bundled_caddy {
+                if let Err(error) = gateway::initialize(&data_root, &binary, gateway::detected_hosts()) {
+                    push_log(&logs, format!("[manager] bundled Caddy setup failed: {error}"));
+                    standalone_error = Some(error);
+                }
+            }
+        }
         recover_orphaned_processes(&data_root, &logs);
         Self {
+            lifecycle: Mutex::new(Lifecycle::default()),
             processes: Mutex::new(Processes {
+                gateway: None,
                 api: None,
                 worker: None,
                 postgres: None,
@@ -243,40 +306,19 @@ impl ManagerState {
             }),
             python,
             root,
-            preferences_path,
             runtime_settings_path,
             data_root,
             standalone,
             standalone_error,
-            show_dock_icon: Mutex::new(preferences.show_dock_icon),
+            native_development,
             transfer_active: Mutex::new(false),
         }
     }
 
-    fn set_show_dock_icon(&self, show: bool) -> Result<(), String> {
-        if let Some(parent) = self.preferences_path.parent() {
-            fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-        }
-        fs::write(
-            &self.preferences_path,
-            serde_json::to_vec_pretty(&ManagerPreferences {
-                show_dock_icon: show,
-            })
-            .map_err(|error| error.to_string())?,
-        )
-        .map_err(|error| error.to_string())?;
-        *self
-            .show_dock_icon
-            .lock()
-            .map_err(|_| "preference lock failed")? = show;
-        Ok(())
-    }
-
-    pub fn show_dock_icon(&self) -> bool {
-        self.show_dock_icon
-            .lock()
-            .map(|value| *value)
-            .unwrap_or(false)
+    fn network_path(&self) -> PathBuf { self.data_root.join("config/network.json") }
+    fn network_settings(&self) -> Result<NetworkSettings, String> {
+        let port = self.standalone.as_ref().map(|r| r.ports().api).unwrap_or(DEVELOPMENT_API_PORT);
+        network::load(&self.network_path(), port)
     }
 
     fn persist_process_ids(&self, processes: &Processes) {
@@ -301,6 +343,7 @@ impl ManagerState {
 impl Drop for ManagerState {
     fn drop(&mut self) {
         if let Ok(mut processes) = self.processes.lock() {
+            stop_child(&mut processes.gateway);
             stop_child(&mut processes.worker);
             stop_child(&mut processes.api);
             stop_embedded_child(&mut processes.redis);
@@ -328,6 +371,7 @@ fn recover_orphaned_processes(data_root: &Path, logs: &Arc<Mutex<VecDeque<String
     };
     let mut recovered = 0;
     for (role, pid) in [
+        ("gateway", ids.gateway),
         ("worker", ids.worker),
         ("api", ids.api),
         ("redis", ids.redis),
@@ -383,6 +427,7 @@ fn terminate_orphaned_process(_pid: u32, _role: &str, _data_root: &Path) -> bool
 
 fn managed_command_matches(role: &str, command: &str, data_root: &Path) -> bool {
     match role {
+        "gateway" => command.contains("caddy") && command.contains(&data_root.join("config/Caddyfile").to_string_lossy().to_string()),
         "worker" => command.contains("arq") && command.contains("workers.arq_worker"),
         "api" => command.contains("uvicorn") && command.contains("api.main:app"),
         "redis" => {
@@ -477,7 +522,10 @@ fn api_is_listening(port: u16) -> bool {
 }
 
 fn wait_for_api(child: &mut Child, port: u16) -> Result<(), String> {
-    for _ in 0..80 {
+    // Fresh portable environments need time for their first heavy imports.
+    // Poll readiness instead of sleeping for the whole startup allowance.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while Instant::now() < deadline {
         if let Ok(Some(status)) = child.try_wait() {
             return Err(format!(
                 "KNU API가 시작 중 종료되었습니다 ({status}). 서버 로그를 확인하세요."
@@ -488,7 +536,20 @@ fn wait_for_api(child: &mut Child, port: u16) -> Result<(), String> {
         }
         thread::sleep(Duration::from_millis(100));
     }
-    Err("KNU API가 8초 안에 준비되지 않았습니다. 서버 로그를 확인하세요.".into())
+    Err("KNU API가 60초 안에 준비되지 않았습니다. 서버 로그를 확인하세요.".into())
+}
+
+fn lifecycle_snapshot(processes:&Mutex<Processes>,lifecycle:&Mutex<Lifecycle>)->(ServerOperation,String,Option<String>,(bool,bool,bool,bool)) {
+    // Never block the window thread behind a startup/migration holding process state.
+    let mut lifecycle=lifecycle.lock().unwrap_or_else(|error|error.into_inner());
+    let (api_running,worker_running,database_running,redis_running)=if let Ok(mut p)=processes.try_lock(){
+        let snapshot=(child_running(&mut p.api),child_running(&mut p.worker),child_running(&mut p.postgres),child_running(&mut p.redis));
+        lifecycle.last_processes=snapshot;snapshot
+    }else{lifecycle.last_processes};
+    let operation=lifecycle.operation;
+    let operation_message=lifecycle.message.clone();
+    let operation_error=lifecycle.error.clone();
+    (operation,operation_message,operation_error,(api_running,worker_running,database_running,redis_running))
 }
 
 #[tauri::command]
@@ -498,24 +559,15 @@ pub fn runtime_status(state: tauri::State<ManagerState>) -> RuntimeStatus {
         .as_ref()
         .map(|runtime| runtime.ports().api)
         .unwrap_or(DEVELOPMENT_API_PORT);
-    let (api_running, worker_running, database_running, redis_running) =
-        if let Ok(mut p) = state.processes.lock() {
-            (
-                child_running(&mut p.api),
-                child_running(&mut p.worker),
-                child_running(&mut p.postgres),
-                child_running(&mut p.redis),
-            )
-        } else {
-            (false, false, false, false)
-        };
+    let (operation,operation_message,operation_error,(api_running,worker_running,database_running,redis_running)) = lifecycle_snapshot(&state.processes,&state.lifecycle);
     RuntimeStatus {
+        operation,operation_message,operation_error,
         running: api_running
             && worker_running
             && (state.standalone.is_none() || (database_running && redis_running)),
         api_running,
         worker_running,
-        url: format!("http://127.0.0.1:{api_port}"),
+        url: state.network_settings().map(|n| n.local_url()).unwrap_or_else(|_| format!("http://127.0.0.1:{api_port}")),
         admin_token: state.admin_token.clone(),
         server_root: state.root.display().to_string(),
         python_path: state.python.display().to_string(),
@@ -524,8 +576,9 @@ pub fn runtime_status(state: tauri::State<ManagerState>) -> RuntimeStatus {
             .lock()
             .map(|v| v.iter().cloned().collect())
             .unwrap_or_default(),
-        show_dock_icon: state.show_dock_icon(),
-        deployment_mode: if state.standalone.is_some() || state.standalone_error.is_some() {
+        deployment_mode: if state.native_development {
+            "native-development".into()
+        } else if state.standalone.is_some() || state.standalone_error.is_some() {
             "standalone".into()
         } else {
             "development".into()
@@ -534,31 +587,6 @@ pub fn runtime_status(state: tauri::State<ManagerState>) -> RuntimeStatus {
         database_running,
         redis_running,
     }
-}
-
-pub fn apply_dock_policy(app: &AppHandle, show: bool) {
-    #[cfg(target_os = "macos")]
-    {
-        let policy = if show {
-            tauri::ActivationPolicy::Regular
-        } else {
-            tauri::ActivationPolicy::Accessory
-        };
-        let _ = app.set_activation_policy(policy);
-    }
-    #[cfg(not(target_os = "macos"))]
-    let _ = (app, show);
-}
-
-#[tauri::command]
-pub fn set_show_dock_icon(
-    app: AppHandle,
-    state: tauri::State<ManagerState>,
-    show: bool,
-) -> Result<(), String> {
-    state.set_show_dock_icon(show)?;
-    apply_dock_policy(&app, show);
-    Ok(())
 }
 
 fn spawn_python(state: &ManagerState, args: &[&str], name: &'static str) -> Result<Child, String> {
@@ -573,10 +601,12 @@ fn spawn_python(state: &ManagerState, args: &[&str], name: &'static str) -> Resu
     if let Some(runtime) = &state.standalone {
         runtime.configure_command(&mut command);
     }
+    let network = state.network_settings()?;
     let mut child = command
         .args(args)
         .current_dir(api_root)
         .env("KNU_ADMIN_TOKEN", &state.admin_token)
+        .env("KNU_API_BASE_URL", network.local_url())
         .env("KNU_MANAGER_SETTINGS_PATH", &state.runtime_settings_path)
         // 설치형 WebView와 `tauri dev`의 Vite origin을 모두 허용한다.
         // 개발 origin이 빠지면 API가 정상이어도 WebView에서
@@ -673,6 +703,9 @@ fn transfer_notices(
     mode: &str,
     path: &Path,
 ) -> Result<NoticeTransferResult, String> {
+    if state.lifecycle.lock().map_err(|_|"server operation lock failed")?.operation!=ServerOperation::Idle {
+        return Err("서버 시작·종료가 끝난 뒤 데이터를 전송하세요.".into());
+    }
     {
         let mut active = state
             .transfer_active
@@ -696,6 +729,7 @@ fn transfer_notices(
             if !api_running || (state.standalone.is_some() && !database_running) {
                 return Err("서버를 먼저 실행한 뒤 공지 데이터를 전송하세요.".into());
             }
+            stop_child(&mut processes.gateway);
             stop_child(&mut processes.worker);
             if mode == "import" {
                 stop_child(&mut processes.api);
@@ -758,16 +792,155 @@ pub fn import_notice_data(
     transfer_notices(state.inner(), "import", &path).map(Some)
 }
 
+#[derive(Serialize)]
+#[serde(rename_all="camelCase")]
+pub struct NetworkStatus {
+    settings: NetworkSettings,
+    local_url: String,
+    client_urls: Vec<String>,
+    mcp_urls: Vec<String>,
+    api_running: bool,
+    gateway_running: bool,
+    certificate_path: Option<String>,
+}
+fn network_status(state: &ManagerState) -> Result<NetworkStatus,String> {
+    let settings=state.network_settings()?;
+    let local_url=settings.local_url();
+    let gateway=gateway::load(&state.data_root)?;
+    let client_urls=gateway.as_ref().map(|g|g.urls()).unwrap_or_default();
+    let certificate_path=gateway.as_ref().filter(|g|g.internal_tls).map(|_|state.data_root.join("caddy/pki/authorities/local/root.crt").display().to_string());
+    let gateway_running=state.processes.try_lock().map(|mut p|child_running(&mut p.gateway)).unwrap_or(false);
+    let mcp_urls=client_urls.iter().map(|url|format!("{url}/api/mcp/")).collect();
+    let api_running=state.processes.try_lock().map(|mut p|child_running(&mut p.api)).unwrap_or(false);
+    Ok(NetworkStatus{settings,local_url,client_urls,mcp_urls,api_running,gateway_running,certificate_path})
+}
 #[tauri::command]
-pub fn start_server(state: tauri::State<ManagerState>) -> Result<(), String> {
-    start_managed_server(state.inner())
+pub fn get_network_settings(state:tauri::State<ManagerState>)->Result<NetworkStatus,String>{network_status(state.inner())}
+
+fn launch_api(state:&ManagerState,settings:&NetworkSettings)->Result<Child,String>{
+    if !network::port_available(settings){return Err(format!("{}번 포트를 다른 서비스가 사용 중입니다. 포트를 바꾸거나 해당 서비스를 종료하세요.",settings.port));}
+    let args=settings.api_args();
+    let refs:Vec<&str>=args.iter().map(String::as_str).collect();
+    spawn_python(state,&refs,"api")
+}
+fn launch_gateway(state:&ManagerState,port:u16)->Result<Option<Child>,String>{
+    let Some(config)=gateway::load(&state.data_root)? else{return Ok(None)};
+    if TcpStream::connect_timeout(&SocketAddr::from(([127,0,0,1],config.https_port)),Duration::from_millis(100)).is_ok() || std::net::TcpListener::bind(("0.0.0.0",config.https_port)).is_err(){return Err(format!("Caddy HTTPS {}번 포트를 다른 서비스가 사용 중입니다.",config.https_port));}
+    let path=gateway::write_config(&config,&state.data_root,port)?;
+    let mut child=Command::new(&config.binary_path).args(["run","--adapter","caddyfile","--config"]).arg(&path)
+        .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e|format!("Caddy 시작 실패: {e}"))?;
+    pipe_output(&mut child,"caddy",state.logs.clone());
+    // Verify the listener belongs to this newly spawned sidecar, not an existing service.
+    for _ in 0..100 {
+        if let Some(code)=child.try_wait().map_err(|e|e.to_string())? {return Err(format!("Caddy 시작 실패 ({code}). 로그를 확인하세요."));}
+        if TcpStream::connect_timeout(&SocketAddr::from(([127,0,0,1],config.https_port)),Duration::from_millis(100)).is_ok(){return Ok(Some(child))}
+        thread::sleep(Duration::from_millis(50));
+    }
+    let _=child.kill();let _=child.wait();Err("Caddy HTTPS 시작 시간이 초과되었습니다.".into())
+}
+#[tauri::command]
+pub fn save_network_settings(state:tauri::State<ManagerState>,settings:NetworkSettings)->Result<NetworkStatus,String>{
+    apply_network_settings(state.inner(),settings)
+}
+fn apply_network_settings(state:&ManagerState,mut settings:NetworkSettings)->Result<NetworkStatus,String>{
+    if state.lifecycle.lock().map_err(|_|"server operation lock failed")?.operation!=ServerOperation::Idle {
+        return Err("서버 시작·종료가 끝난 뒤 네트워크 설정을 변경하세요.".into());
+    }
+    settings.validate()?;
+    if let Some(g)=gateway::load(&state.data_root)?{g.caddyfile(&state.data_root,settings.port)?;}
+    let old=state.network_settings()?;
+    if old==settings{
+        // Saving the displayed default explicitly pins the port for future launches.
+        network::save(&state.network_path(),&settings)?;
+        return network_status(state);
+    }
+    let mut p=state.processes.lock().map_err(|_|"process state lock failed")?;
+    let running=child_running(&mut p.api);
+    if (!running || old.port!=settings.port) && !network::port_available(&settings){return Err(format!("{}번 포트를 다른 서비스가 사용 중입니다.",settings.port));}
+    network::save(&state.network_path(),&settings)?;
+    if let Some(runtime)=&state.standalone {
+        if let Err(error)=runtime.set_api_port(settings.port){
+            network::save(&state.network_path(),&old)?;
+            return Err(error);
+        }
+    }
+    if running {
+        // Only the API changes. Keep the crawler, database and Redis running.
+        stop_child(&mut p.gateway);
+        stop_child(&mut p.api);
+        let result=launch_api(state,&settings).and_then(|mut child|{
+            match wait_for_api(&mut child,settings.port){Ok(())=>Ok(child),Err(error)=>{let _=child.kill();let _=child.wait();Err(error)}}
+        });
+        match result {
+            Ok(child)=>{
+                p.api=Some(child);
+                match launch_gateway(state,settings.port){Ok(child)=>p.gateway=child,Err(error)=>{
+                    stop_child(&mut p.api);network::save(&state.network_path(),&old)?;
+                    if let Some(runtime)=&state.standalone{runtime.set_api_port(old.port)?;}
+                    if let Ok(mut child)=launch_api(state,&old){if wait_for_api(&mut child,old.port).is_ok(){p.api=Some(child)}else{let _=child.kill();let _=child.wait();}}
+                    if p.api.is_some(){if let Ok(child)=launch_gateway(state,old.port){p.gateway=child;}}
+                    state.persist_process_ids(&p);return Err(format!("Caddy 적용 실패로 이전 설정을 복원했습니다: {error}"));
+                }}
+            },
+            Err(error)=>{
+                network::save(&state.network_path(),&old)?;
+                if let Some(runtime)=&state.standalone{runtime.set_api_port(old.port)?;}
+                if let Ok(mut child)=launch_api(state,&old){if wait_for_api(&mut child,old.port).is_ok(){p.api=Some(child)}else{let _=child.kill();let _=child.wait();}}
+                if p.api.is_some(){if let Ok(child)=launch_gateway(state,old.port){p.gateway=child;}}
+                state.persist_process_ids(&p);
+                return Err(format!("네트워크 적용 실패로 이전 설정을 복원했습니다: {error}"));
+            }
+        }
+    }
+    state.persist_process_ids(&p);drop(p);
+    push_log(&state.logs,format!("[manager] server network settings applied on port {}",settings.port));
+    network_status(state)
 }
 
+async fn dispatch_server_operation(app:AppHandle,starting:bool)->Result<(),String>{
+    {
+        let state=app.state::<ManagerState>();
+        let mut lifecycle=state.lifecycle.lock().map_err(|_|"server operation lock failed")?;
+        if lifecycle.operation!=ServerOperation::Idle{return Err("서버 상태 변경이 진행 중입니다.".into());}
+        lifecycle.operation=if starting{ServerOperation::Starting}else{ServerOperation::Stopping};
+        lifecycle.message=if starting{"실행 환경을 확인하고 있습니다."}else{"서버 프로세스를 종료하고 있습니다."}.into();
+        lifecycle.error=None;
+    }
+    let worker_app=app.clone();
+    let result=tauri::async_runtime::spawn_blocking(move||{
+        let state=worker_app.state::<ManagerState>();
+        if starting{start_managed_server(state.inner())}else{stop_managed_server(state.inner(),true)}
+    }).await.map_err(|error|format!("서버 작업 실행 실패: {error}")).and_then(|result|result);
+    let state=app.state::<ManagerState>();
+    if let Ok(mut lifecycle)=state.lifecycle.lock(){
+        lifecycle.operation=ServerOperation::Idle;lifecycle.message.clear();lifecycle.error=result.as_ref().err().cloned();
+    }
+    if let Err(error)=&result{push_log(&state.logs,format!("[manager] {error}"));}
+    result
+}
+#[tauri::command]
+pub async fn start_server(app:AppHandle)->Result<(),String>{dispatch_server_operation(app,true).await}
+
 pub(crate) fn start_managed_server(state: &ManagerState) -> Result<(), String> {
+    lifecycle_stage(state,"실행 환경과 네트워크 설정을 확인하고 있습니다.");
+    let gateway_hosts_changed=gateway::refresh_auto_hosts(&state.data_root)?;
+    let mut network_settings=state.network_settings()?;
+    network_settings.validate()?;
+    if let Some(g)=gateway::load(&state.data_root)?{g.caddyfile(&state.data_root,network_settings.port)?;}
+    if state.native_development {
+        let config = crate::development::load(&state.root)?
+            .ok_or("개발 실행 환경 설정이 없어졌습니다. npm run setup:dev를 실행하세요.")?;
+        if config.python_path != state.python {
+            return Err(
+                "개발 실행 도구가 변경되었습니다. Manager 개발 앱을 다시 실행하세요.".into(),
+            );
+        }
+    }
     let mut p = state
         .processes
         .lock()
         .map_err(|_| "process state lock failed")?;
+    if gateway_hosts_changed {stop_child(&mut p.gateway);}
     if !state.python.exists() && state.python.components().count() > 1 {
         return Err(format!(
             "Python runtime not found: {}",
@@ -781,6 +954,7 @@ pub(crate) fn start_managed_server(state: &ManagerState) -> Result<(), String> {
         if !child_running(&mut p.postgres) || !child_running(&mut p.redis) {
             stop_embedded_child(&mut p.redis);
             stop_embedded_child(&mut p.postgres);
+            lifecycle_stage(state,"데이터베이스와 Redis를 시작하고 있습니다.");
             let EmbeddedProcesses { postgres, redis } = runtime.start(&state.logs)?;
             p.postgres = postgres;
             p.redis = redis;
@@ -794,6 +968,7 @@ pub(crate) fn start_managed_server(state: &ManagerState) -> Result<(), String> {
             );
         }
     }
+    lifecycle_stage(state,"데이터베이스 구조를 확인하고 있습니다.");
     if let Err(error) = migrate_database(state) {
         if state.standalone.is_some() {
             stop_embedded_child(&mut p.redis);
@@ -803,35 +978,22 @@ pub(crate) fn start_managed_server(state: &ManagerState) -> Result<(), String> {
         return Err(error);
     }
     if !child_running(&mut p.api) {
-        let api_port = if let Some(runtime) = &state.standalone {
-            runtime.prepare_api_port(&state.logs)?
-        } else {
-            DEVELOPMENT_API_PORT
-        };
-        if api_is_listening(api_port) {
-            if state.standalone.is_some() {
-                stop_embedded_child(&mut p.redis);
-                stop_embedded_child(&mut p.postgres);
-                state.persist_process_ids(&p);
-            }
-            return Err(format!(
-                "{api_port}번 포트에서 다른 서비스가 이미 실행 중입니다."
-            ));
+        lifecycle_stage(state,"KNU API를 시작하고 응답을 기다리고 있습니다.");
+        stop_child(&mut p.gateway);
+        let mut network = state.network_settings()?;
+        if let Some(runtime) = &state.standalone {
+            if state.network_path().exists() { runtime.set_api_port(network.port)?; }
+            else { network.port = runtime.prepare_api_port(&state.logs)?; }
         }
-        let api_port_string = api_port.to_string();
-        let api = spawn_python(
-            state,
-            &[
-                "-m",
-                "uvicorn",
-                "api.main:app",
-                "--host",
-                "127.0.0.1",
-                "--port",
-                &api_port_string,
-            ],
-            "api",
-        )?;
+        let api_port = network.port;
+        let api = match launch_api(state, &network) {
+            Ok(api) => api,
+            Err(error) => {
+                if state.standalone.is_some() { stop_embedded_child(&mut p.redis); stop_embedded_child(&mut p.postgres); }
+                state.persist_process_ids(&p);
+                return Err(error);
+            }
+        };
         p.api = Some(api);
         state.persist_process_ids(&p);
         let api_ready = p
@@ -849,7 +1011,16 @@ pub(crate) fn start_managed_server(state: &ManagerState) -> Result<(), String> {
             return Err(error);
         }
     }
+    if !child_running(&mut p.gateway) {
+        lifecycle_stage(state,"HTTPS 게이트웨이를 시작하고 있습니다.");
+        match launch_gateway(state,state.network_settings()?.port){
+            Ok(child)=>p.gateway=child,
+            Err(error)=>{state.persist_process_ids(&p);return Err(error);}
+        }
+        state.persist_process_ids(&p);
+    }
     if !child_running(&mut p.worker) {
+        lifecycle_stage(state,"크롤러 워커를 시작하고 있습니다.");
         // Redis is persistent, so a manager crash can leave ARQ's in-progress
         // marker and the crawl lock behind. No manager-owned worker is alive at
         // this point; clear only that transient job state before replacement.
@@ -864,6 +1035,7 @@ pub(crate) fn start_managed_server(state: &ManagerState) -> Result<(), String> {
                 state.persist_process_ids(&p);
             }
             Err(error) => {
+                stop_child(&mut p.gateway);
                 if let Some(mut api) = p.api.take() {
                     let _ = api.kill();
                 }
@@ -888,6 +1060,118 @@ mod tests {
     use super::*;
     use std::net::TcpListener;
 
+    /// Explicit opt-in: only a fresh temporary DB is touched. This exercises
+    /// the same Manager start/stop functions used by the desktop UI.
+    #[test]
+    #[ignore = "requires npm run setup:dev and a matching native runtime"]
+    fn native_development_smoke_with_fresh_data_and_live_source() {
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let root = manifest.ancestors().nth(3).unwrap().to_path_buf();
+        let config = crate::development::load(&root)
+            .unwrap()
+            .expect("Run npm run setup:dev first");
+        let data = env::temp_dir().join(format!("knu-native-smoke-{}", rand::random::<u64>()));
+        fs::create_dir_all(&data).unwrap();
+        let state = ManagerState {
+            lifecycle: Mutex::new(Lifecycle::default()),
+            processes: Mutex::new(Processes {
+                gateway: None,
+                api: None,
+                worker: None,
+                postgres: None,
+                redis: None,
+            }),
+            logs: Arc::new(Mutex::new(VecDeque::new())),
+            admin_token: "native-smoke-test-only".into(),
+            root: root.clone(),
+            python: config.python_path,
+            runtime_settings_path: data.join("config/runtime-settings.json"),
+            standalone: Some(
+                StandaloneRuntime::discover(config.runtime_root, data.clone()).unwrap()
+                    .with_browser_root(config.browser_root),
+            ),
+            data_root: data.clone(),
+            standalone_error: None,
+            native_development: true,
+            transfer_active: Mutex::new(false),
+        };
+        // No automatic crawling, models or user credentials are needed.
+        fs::write(
+            &state.runtime_settings_path,
+            r#"{"auto_crawl_enabled":false}"#,
+        )
+        .unwrap();
+        let result = (|| -> Result<(), String> {
+            start_managed_server(&state)?;
+            let runtime = state.standalone.as_ref().unwrap();
+            let port = runtime.ports().api;
+            let mut command = Command::new(&state.python);
+            runtime.configure_command(&mut command);
+            let probe = command.current_dir(root.join("server/api"))
+                .args(["-B", "-c", &format!(
+                    r#"import asyncio, json, os, pathlib, sys, time, urllib.request
+import api.main
+import psycopg
+import redis
+from db.schema import DB_URL
+from api.context_engine import estimate_request
+from playwright.sync_api import sync_playwright
+assert pathlib.Path(api.main.__file__).resolve() == pathlib.Path('api/main.py').resolve()
+assert '.venv' not in sys.executable
+base = 'http://127.0.0.1:{port}'
+health = json.load(urllib.request.urlopen(base + '/api/health', timeout=10))
+print('Health:', health)
+request = urllib.request.Request(base + '/api/admin/status', headers={{'Authorization': 'Bearer native-smoke-test-only'}})
+status = json.load(urllib.request.urlopen(request, timeout=15))
+assert status['status'] == 'ok'
+assert status['notice_count'] == status['account_count'] == status['review_count'] == 0
+print('ASYNC_DATABASE_QUERY_OK')
+with psycopg.connect(DB_URL) as connection:
+    assert connection.execute('SELECT count(*) FROM schema_migrations').fetchone()[0] >= 19
+    assert connection.execute('SELECT count(*) FROM users').fetchone()[0] == 0
+    assert connection.execute('SELECT count(*) FROM content').fetchone()[0] == 0
+loop_factory = asyncio.new_event_loop
+if sys.platform == 'win32':
+    import winloop
+    loop_factory = winloop.new_event_loop
+with asyncio.Runner(loop_factory=loop_factory) as runner:
+    estimate = runner.run(estimate_request([{{'role': 'user', 'content': '테스트'}}], 'mock', 8000))
+assert estimate['tokens'] > 0 and estimate['budget']['inputBudget'] > 0
+print('ASYNC_NODE_CONTEXT_ENGINE_OK')
+with sync_playwright() as playwright:
+    browser = playwright.chromium.launch(headless=True)
+    page = browser.new_page()
+    page.set_content('<html><title>native-smoke</title><body>테스트</body></html>')
+    assert page.title() == 'native-smoke'
+    browser.close()
+print('PACKAGED_BROWSER_OK')
+client = redis.Redis.from_url(os.environ['REDIS_URL'], socket_timeout=5)
+deadline = time.monotonic() + 30
+while not client.get('arq:queue:health-check') and time.monotonic() < deadline:
+    time.sleep(0.1)
+assert client.get('arq:queue:health-check'), 'Worker health check was not ready'
+print('LIVE_SOURCE_AND_FRESH_DATABASE_AND_WORKER_OK')
+"#
+                )]).output().map_err(|error| error.to_string())?;
+            if !probe.status.success() {
+                return Err(String::from_utf8_lossy(&probe.stderr).into_owned());
+            }
+            println!("{}", String::from_utf8_lossy(&probe.stdout));
+            Ok(())
+        })();
+        let stop = shutdown_managed_server(&state);
+        if let Err(error) = &result {
+            eprintln!("Smoke failure: {error}");
+            for line in state.logs.lock().unwrap().iter() {
+                eprintln!("{line}");
+            }
+        }
+        assert!(stop.is_ok());
+        // Temporary smoke DB only; never the installed app or .dev/data DB.
+        fs::remove_dir_all(&data).unwrap();
+        result.unwrap();
+    }
+
     #[test]
     fn locates_client_server_repository_from_manager_and_mobile() {
         let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -903,6 +1187,22 @@ mod tests {
     }
 
     #[test]
+    fn startup_status_does_not_wait_for_the_process_lock() {
+        let processes=Arc::new(Mutex::new(Processes{gateway:None,api:None,worker:None,postgres:None,redis:None}));
+        let lifecycle=Arc::new(Mutex::new(Lifecycle{operation:ServerOperation::Starting,message:"API 준비 중".into(),last_processes:(true,false,true,true),..Default::default()}));
+        let startup=processes.lock().unwrap();
+        let (sender,receiver)=std::sync::mpsc::channel();
+        let status_processes=processes.clone();let status_lifecycle=lifecycle.clone();
+        let reader=thread::spawn(move||{let _=sender.send(lifecycle_snapshot(&status_processes,&status_lifecycle));});
+        let result=receiver.recv_timeout(Duration::from_millis(250));
+        // Release before joining so a regression fails instead of hanging the test suite.
+        drop(startup);reader.join().unwrap();
+        let (operation,message,_,snapshot)=result.expect("status waited behind startup's process lock");
+        assert!(operation==ServerOperation::Starting);
+        assert_eq!(message,"API 준비 중");assert_eq!(snapshot,(true,false,true,true));
+    }
+
+    #[test]
     fn detects_a_listening_tcp_socket() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
@@ -910,11 +1210,69 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires KNU_NETWORK_TEST_PYTHON with uvicorn and FastAPI"]
+    fn network_changes_restart_only_api_and_restore_failed_configuration() {
+        use std::net::TcpListener;
+        let python=PathBuf::from(env::var("KNU_NETWORK_TEST_PYTHON").expect("set test Python"));
+        let root=env::temp_dir().join(format!("knu-network-manager-{}",rand::random::<u64>()));
+        fs::create_dir_all(root.join("server/api/api")).unwrap();
+        let source=PathBuf::from(env!("CARGO_MANIFEST_DIR")).ancestors().nth(3).unwrap().join("server/api");
+        fs::write(root.join("server/api/api/main.py"),format!("import sys\nsys.path.insert(0, {:?})\n{}",source.display().to_string(),include_str!("../../tests/gateway-fixture.py"))).unwrap();
+        let free_port=|| {let listener=TcpListener::bind("127.0.0.1:0").unwrap();listener.local_addr().unwrap().port()};
+        let port=free_port();
+        let state=ManagerState {
+            lifecycle:Mutex::new(Lifecycle::default()),
+            processes:Mutex::new(Processes{gateway:None,api:None,worker:None,postgres:None,redis:None}),logs:Arc::new(Mutex::new(VecDeque::new())),
+            admin_token:"network-test-only".into(),root:root.clone(),python,runtime_settings_path:root.join("runtime-settings.json"),data_root:root.clone(),
+            standalone:None,standalone_error:None,native_development:false,transfer_active:Mutex::new(false),
+        };
+        if let Ok(binary)=env::var("KNU_NETWORK_TEST_CADDY") {
+            let mut config=gateway::initialize(&root,&PathBuf::from(binary),vec!["127.0.0.1".into(),"localhost".into()]).unwrap();
+            config.https_port=free_port();
+            config.auto_hosts=false;
+            fs::write(root.join("config/gateway.json"),serde_json::to_vec(&config).unwrap()).unwrap();
+        }
+        let old=NetworkSettings{port,..Default::default()};
+        network::save(&state.network_path(),&old).unwrap();
+        let mut child=launch_api(&state,&old).unwrap();wait_for_api(&mut child,port).unwrap();
+        let original_pid=child.id();state.processes.lock().unwrap().api=Some(child);
+        state.processes.lock().unwrap().gateway=launch_gateway(&state,port).unwrap();
+        let check_gateway=|| {
+        if let Some(config)=gateway::load(&root).unwrap(){
+            let check=Command::new(&state.python).args(["-c",include_str!("../../tests/check-gateway-https.py")])
+                .arg(root.join("caddy/pki/authorities/local/root.crt")).arg(&config.urls()[0]).status().unwrap();
+            assert!(check.success());
+        }
+        };
+        check_gateway();
+        let worker=Command::new(&state.python).args(["-c","import time;time.sleep(60)"]).spawn().unwrap();
+        let worker_pid=worker.id();state.processes.lock().unwrap().worker=Some(worker);
+        let new=NetworkSettings{port:free_port(),..Default::default()};
+        let snapshot=apply_network_settings(&state,new.clone()).unwrap();assert!(snapshot.api_running);assert_eq!(snapshot.settings,new);
+        assert_ne!(state.processes.lock().unwrap().api.as_ref().unwrap().id(),original_pid);
+        if gateway::load(&root).unwrap().is_some(){assert!(network_status(&state).unwrap().gateway_running);}
+        check_gateway();
+
+        let occupied=TcpListener::bind("127.0.0.1:0").unwrap();
+        let busy=NetworkSettings{port:occupied.local_addr().unwrap().port(),..new.clone()};assert!(apply_network_settings(&state,busy).is_err());assert_eq!(state.network_settings().unwrap(),new);
+        fs::write(root.join("server/api/fail-once"), "test").unwrap();
+        let failing=NetworkSettings{port:free_port(),..new.clone()};
+        assert!(apply_network_settings(&state,failing).is_err());
+        let recovered=network_status(&state).unwrap();assert!(recovered.api_running);assert_eq!(recovered.settings,new);
+        if gateway::load(&root).unwrap().is_some(){assert!(recovered.gateway_running);}
+        check_gateway();
+        {let mut p=state.processes.lock().unwrap();let worker=p.worker.as_mut().unwrap();assert_eq!(worker.id(),worker_pid);assert!(worker.try_wait().unwrap().is_none());}
+        drop(state);fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn orphan_recovery_only_matches_manager_owned_commands() {
         let data_root = PathBuf::from("/tmp/KNU Server Manager data");
+        assert!(managed_command_matches("gateway", &format!("caddy run --config {}", data_root.join("config/Caddyfile").display()), &data_root));
+        assert!(!managed_command_matches("gateway", "caddy run --config /other/Caddyfile", &data_root));
         assert!(managed_command_matches(
             "postgres",
-            "/Applications/KNU Server Manager.app/Contents/Resources/runtime/postgres/bin/postgres -D /tmp/KNU Server Manager data/postgres -p 55433",
+            &format!("postgres -D {} -p 55433", data_root.join("postgres").display()),
             &data_root,
         ));
         assert!(managed_command_matches(
@@ -943,9 +1301,7 @@ fn stop_child(child: &mut Option<Child>) {
 }
 
 #[tauri::command]
-pub fn stop_server(state: tauri::State<ManagerState>) -> Result<(), String> {
-    stop_managed_server(state.inner(), true)
-}
+pub async fn stop_server(app:AppHandle)->Result<(),String>{dispatch_server_operation(app,false).await}
 
 pub(crate) fn shutdown_managed_server(state: &ManagerState) -> Result<(), String> {
     stop_managed_server(state, false)
@@ -960,6 +1316,7 @@ fn stop_managed_server(state: &ManagerState, cleanup_crawl: bool) -> Result<(), 
         || child_running(&mut p.api)
         || child_running(&mut p.redis)
         || child_running(&mut p.postgres);
+    stop_child(&mut p.gateway);
     stop_child(&mut p.worker);
     if cleanup_crawl && had_managed_process {
         cleanup_interrupted_crawl(state);

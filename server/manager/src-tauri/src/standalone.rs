@@ -60,6 +60,7 @@ impl EmbeddedProcesses {
 
 pub struct StandaloneRuntime {
     runtime_root: PathBuf,
+    browser_root: PathBuf,
     data_root: PathBuf,
     postgres: PathBuf,
     initdb: PathBuf,
@@ -71,6 +72,9 @@ pub struct StandaloneRuntime {
 }
 
 impl StandaloneRuntime {
+    pub fn node_path(&self) -> PathBuf {
+        self.runtime_root.join("node/bin").join(executable("node"))
+    }
     pub fn discover(runtime_root: PathBuf, data_root: PathBuf) -> Result<Self, String> {
         let postgres = runtime_root
             .join("postgres/bin")
@@ -82,6 +86,7 @@ impl StandaloneRuntime {
             ));
         }
         let runtime = Self {
+            browser_root: runtime_root.join("knu/.playwright"),
             initdb: runtime_root.join("postgres/bin").join(executable("initdb")),
             createdb: runtime_root
                 .join("postgres/bin")
@@ -116,6 +121,13 @@ impl StandaloneRuntime {
         &self.data_root
     }
 
+    pub fn with_browser_root(mut self, root: Option<PathBuf>) -> Self {
+        if let Some(root) = root {
+            self.browser_root = root;
+        }
+        self
+    }
+
     pub fn ports(&self) -> RuntimePorts {
         self.ports.lock().map(|ports| *ports).unwrap_or_default()
     }
@@ -144,6 +156,13 @@ impl StandaloneRuntime {
             );
         }
         Ok(selected)
+    }
+
+    pub fn set_api_port(&self, port: u16) -> Result<(), String> {
+        let updated = RuntimePorts { api: port, ..self.ports() };
+        save_ports(&self.data_root, updated)?;
+        *self.ports.lock().map_err(|_| "port lock failed")? = updated;
+        Ok(())
     }
 
     pub fn prepare_api_port(&self, logs: &Arc<Mutex<VecDeque<String>>>) -> Result<u16, String> {
@@ -175,10 +194,11 @@ impl StandaloneRuntime {
         command
             // Python must not add cache files to the sealed macOS app bundle.
             .env("PYTHONDONTWRITEBYTECODE", "1")
-            .env(
-                "KNU_CONTEXT_NODE",
-                self.runtime_root.join("node/bin").join(executable("node")),
-            )
+            // Korean/emoji logs must also work through Windows' piped output,
+            // independently of the user's legacy console code page.
+            .env("PYTHONUTF8", "1")
+            .env("PYTHONIOENCODING", "utf-8")
+            .env("KNU_AGENT_NODE", self.node_path())
             .env("RUNTIME_ENV", "local")
             .env(
                 "DATABASE_URL",
@@ -219,12 +239,8 @@ impl StandaloneRuntime {
                 "OPENAI_COMPAT_BASE_URL",
                 env_or("OPENAI_COMPAT_BASE_URL", "http://127.0.0.1:11434/v1"),
             )
-            .env("VLM_PROVIDER", env_or("VLM_PROVIDER", "ollama"))
+            .env("LLM_PROVIDER", env_or("LLM_PROVIDER", "ollama"))
             .env("LLM_MODEL", env_or("LLM_MODEL", "gemma4:12b-mlx"))
-            .env(
-                "DOCUMENT_IMAGE_ANALYSIS_ENABLED",
-                env_or("DOCUMENT_IMAGE_ANALYSIS_ENABLED", "true"),
-            )
             .env(
                 "NOTICE_POLL_ENABLED",
                 env_or("NOTICE_POLL_ENABLED", "false"),
@@ -237,14 +253,14 @@ impl StandaloneRuntime {
             )
             .env(
                 "PLAYWRIGHT_BROWSERS_PATH",
-                self.runtime_root.join("knu/.playwright"),
-            )
-            .env(
-                "PADDLE_PDX_CACHE_HOME",
-                self.runtime_root.join("knu/.paddlex"),
-            )
-            .env("PADDLE_PDX_MODEL_SOURCE", "BOS")
-            .env("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True");
+                &self.browser_root,
+            );
+        #[cfg(target_os = "macos")]
+        command.env("PLAYWRIGHT_NODEJS_PATH", self.node_path());
+        let fcm_credentials = self.data_root.join("config/notice-push-credentials.json");
+        if fcm_credentials.is_file() {
+            command.env("KNU_FCM_CREDENTIALS", fcm_credentials);
+        }
 
         let mut path_entries = vec![
             self.runtime_root.join("postgres/bin"),
@@ -338,23 +354,28 @@ impl StandaloneRuntime {
         ensure_port_free(port, "PostgreSQL")?;
         let mut command = Command::new(&self.postgres);
         self.configure_command(&mut command);
+        command.args([
+            "-D",
+            &data.to_string_lossy(),
+            "-h",
+            "127.0.0.1",
+            "-p",
+            &port.to_string(),
+        ]);
+        // All Manager connections use loopback TCP. Disable unused Unix
+        // sockets so long repository/temp paths cannot prevent startup.
+        #[cfg(not(target_os = "windows"))]
+        command.args(["-c", "unix_socket_directories="]);
         let mut child = command
-            .args([
-                "-D",
-                &data.to_string_lossy(),
-                "-h",
-                "127.0.0.1",
-                "-p",
-                &port.to_string(),
-                "-k",
-                &self.data_root.join("postgres-socket").to_string_lossy(),
-            ])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("내장 PostgreSQL을 시작하지 못했습니다: {e}"))?;
         pipe_output(&mut child, "postgres", logs.clone());
-        wait_for_port(&mut child, port, "PostgreSQL", Duration::from_secs(15))?;
+        if let Err(error) = wait_for_port(&mut child, port, "PostgreSQL", Duration::from_secs(15)) {
+            stop_child(&mut Some(child));
+            return Err(error);
+        }
         Ok(child)
     }
 
@@ -410,17 +431,25 @@ impl StandaloneRuntime {
         let port = self.ports().redis;
         ensure_port_free(port, "Redis")?;
         let data = self.data_root.join("redis");
+        let redis_directory = if cfg!(target_os = "windows") {
+            ".".to_string()
+        } else {
+            data.to_string_lossy().into_owned()
+        };
         fs::create_dir_all(&data).map_err(|e| e.to_string())?;
         let mut command = Command::new(&self.redis);
         self.configure_command(&mut command);
         let mut child = command
+            // Relative paths also work with the Windows Cygwin Redis port;
+            // Windows drive paths passed to --dir do not.
+            .current_dir(&data)
             .args([
                 "--bind",
                 "127.0.0.1",
                 "--port",
                 &port.to_string(),
                 "--dir",
-                &data.to_string_lossy(),
+                &redis_directory,
                 "--appendonly",
                 "yes",
                 "--protected-mode",
@@ -431,7 +460,10 @@ impl StandaloneRuntime {
             .spawn()
             .map_err(|e| format!("내장 Redis를 시작하지 못했습니다: {e}"))?;
         pipe_output(&mut child, "redis", logs.clone());
-        wait_for_port(&mut child, port, "Redis", Duration::from_secs(10))?;
+        if let Err(error) = wait_for_port(&mut child, port, "Redis", Duration::from_secs(10)) {
+            stop_child(&mut Some(child));
+            return Err(error);
+        }
         Ok(child)
     }
 }
@@ -641,6 +673,7 @@ mod tests {
     fn packaged_python_does_not_write_into_the_signed_bundle() {
         let runtime = StandaloneRuntime {
             runtime_root: PathBuf::from("/runtime"),
+            browser_root: PathBuf::from("/runtime/knu/.playwright"),
             data_root: PathBuf::from("/data"),
             postgres: PathBuf::from("postgres"),
             initdb: PathBuf::from("initdb"),
@@ -659,6 +692,19 @@ mod tests {
         runtime.configure_command(&mut command);
         assert!(command.get_envs().any(|(name, value)| {
             name == "PYTHONDONTWRITEBYTECODE" && value == Some(std::ffi::OsStr::new("1"))
+        }));
+        assert!(command.get_envs().any(|(name, value)| {
+            name == "PYTHONIOENCODING" && value == Some(std::ffi::OsStr::new("utf-8"))
+        }));
+        #[cfg(target_os = "macos")]
+        assert!(command.get_envs().any(|(name, value)| {
+            name == "PLAYWRIGHT_NODEJS_PATH" && value == Some(runtime.node_path().as_os_str())
+        }));
+        let runtime = runtime.with_browser_root(Some(PathBuf::from("/dev/browsers")));
+        let mut command = Command::new("python");
+        runtime.configure_command(&mut command);
+        assert!(command.get_envs().any(|(name, value)| {
+            name == "PLAYWRIGHT_BROWSERS_PATH" && value == Some(std::ffi::OsStr::new("/dev/browsers"))
         }));
     }
 

@@ -28,3 +28,7 @@ hf_cache/
 crawl_result/
 output/
 debugtools/
+office_engine/build/
+third_party/rhwp/build/
+third_party/rhwp/target/
+third_party/hwp2hwpx/

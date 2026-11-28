@@ -17,7 +17,8 @@ test("portable Node symlinks survive removal of the extraction directory", async
     await fs.symlink("../lib/node_modules/npm/bin/npm-cli.js", path.join(source, "bin/npm"));
     await copyPortableNode(source, destination);
     await fs.rm(source, { recursive: true });
-    assert.equal(await fs.readlink(path.join(destination, "bin/npm")), "../lib/node_modules/npm/bin/npm-cli.js");
+    assert.equal(path.normalize(await fs.readlink(path.join(destination, "bin/npm"))),
+      path.normalize("../lib/node_modules/npm/bin/npm-cli.js"));
     assert.equal(await fs.readFile(path.join(destination, "bin/npm"), "utf8"), "// npm");
     assert.equal(await fs.readFile(path.join(destination, "bin/node"), "utf8"), "test binary");
   } finally {
@@ -34,14 +35,21 @@ test("stage only server/api, preserving code but excluding credentials, data and
     const files = {
       "server/api/api/main.py": "# API entry",
       "server/api/database.py": "# legitimate source, not the data directory",
-      "server/api/third_party/codmes-context-engine/bridge.mjs": "// bridge",
+      "server/api/shared/agent_runtime/worker.mjs": "// bridge",
+      "server/api/third_party/rhwp/build/knu-hwp-reader": "native reader",
+      "server/api/third_party/rhwp/build/upstream/src/lib.rs": "build source",
+      "server/api/third_party/rhwp/target/cache": "build cache",
+      "server/api/third_party/hwp2hwpx/build/old.jar": "obsolete converter",
       "server/api/.env.example": "# public configuration template",
       "server/api/.env": "TEST_SECRET=not-a-real-secret",
       "server/api/data/private.json": "{}",
       "server/api/.secrets/private.json": "{}",
       "server/api/api/__pycache__/main.pyc": "cache",
+      "server/api/.pycache/python/example.pyc": "portable bytecode cache",
       "server/api/.pytest_cache/state": "cache",
       "server/manager/package.json": "{}",
+      "server/manager/shared/model-providers/runtime.mjs": "// standalone model setup",
+      "server/manager/shared/model-providers/installation.mjs": "// automatic installation",
       "client/web/package.json": "{}",
     };
     for (const [relative, text] of Object.entries(files)) {
@@ -51,10 +59,12 @@ test("stage only server/api, preserving code but excluding credentials, data and
     }
     await fs.mkdir(appRoot, { recursive: true });
     await copyApiSource(repoRoot, appRoot);
-    for (const relative of ["api/main.py", "database.py", "third_party/codmes-context-engine/bridge.mjs", ".env.example"]) {
+    assert.equal(await fs.readFile(path.join(appRoot,"server/api/shared/model_providers/runtime.mjs"),"utf8"),"// standalone model setup");
+    assert.equal(await fs.readFile(path.join(appRoot,"server/api/shared/model_providers/installation.mjs"),"utf8"),"// automatic installation");
+    for (const relative of ["api/main.py", "database.py", "shared/agent_runtime/worker.mjs", ".env.example", "third_party/rhwp/build/knu-hwp-reader"]) {
       assert.equal(await fs.readFile(path.join(appRoot, "server/api", relative), "utf8"), files[`server/api/${relative}`]);
     }
-    for (const relative of ["server/manager", "client", "server/api/.env", "server/api/data", "server/api/.secrets", "server/api/api/__pycache__", "server/api/.pytest_cache"]) {
+    for (const relative of ["server/manager", "client", "server/api/.env", "server/api/data", "server/api/.secrets", "server/api/api/__pycache__", "server/api/.pycache", "server/api/.pytest_cache", "server/api/third_party/rhwp/build/upstream", "server/api/third_party/rhwp/target", "server/api/third_party/hwp2hwpx"]) {
       await assert.rejects(fs.access(path.join(appRoot, relative)), { code: "ENOENT" });
     }
     assert.equal(await fs.readFile(path.join(repoRoot, "server/api/.env"), "utf8"), files["server/api/.env"]);

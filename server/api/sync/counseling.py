@@ -13,7 +13,7 @@ from sync.knuis_sync import (
     open_menu,
     wait_and_click_in_any_frame,
 )
-from sync.portal_auth import _browser_context_options
+from sync.portal_auth import PortalLoginRejected, _browser_context_options
 
 _MENU_ID = "1000000248"
 _FRAME_ID = "WEESDV0060"
@@ -27,6 +27,10 @@ _ADVISOR_TABS = (
 )
 _ADVISOR_ROWS = 10
 _SLOT_ROWS = 200
+
+
+class CounselingSelectionError(RuntimeError):
+    """The portal no longer offers the chosen professor, time, or topic."""
 
 
 def _webcrea_id(value: str) -> str:
@@ -110,8 +114,6 @@ def _has_submitted_counseling(
     context, advisor: str, mode: str, date: str | None, title: str, content: str
 ) -> bool:
     """Confirm persistence from the portal's counseling inquiry grid."""
-    if not date:
-        return False
     page = next((page for page in context.pages if page.locator("#LeftFrame").count()), None)
     if page is None or not open_menu(page, _INQUIRY_MENU_ID, timeout_sec=10):
         return False
@@ -131,7 +133,7 @@ def _has_submitted_counseling(
     if frame is None:
         return False
     _webcrea_click(frame, "F_TOPMENU.BTN_SRCH")
-    expected_date = _slot_date(date).replace("-", "")
+    expected_date = _slot_date(date).replace("-", "") if mode == "visit" and date else None
     expected_mode = "G4B001" if mode == "visit" else "G4B002"
     deadline = time.time() + 10
     while time.time() < deadline:
@@ -146,7 +148,7 @@ def _has_submitted_counseling(
             rows.get("CNSL_TTL", [])[index] == title
             and rows.get("ASK_CTNT", [])[index] == content
             and rows.get("KOR_NM", [])[index] == _advisor_name(advisor)
-            and rows.get("CNSL_DTTM", [])[index] == expected_date
+            and (expected_date is None or rows.get("CNSL_DTTM", [])[index] == expected_date)
             and rows.get("CNSL_TYPE_CD", [])[index] == expected_mode
             for index in range(count)
         ):
@@ -184,6 +186,9 @@ def _open_counseling_page(context):
     page.goto(DEFAULT_PORTAL_URL, wait_until="load", timeout=20_000)
     page.reload(wait_until="load", timeout=20_000)
 
+    if any(frame.locator('[id="frmIlban.sg_pwd"]').count() for frame in page.frames):
+        raise PortalLoginRejected("포털 세션이 만료되었습니다.")
+
     deadline = time.time() + 15
     while time.time() < deadline and page.locator("#LeftFrame").count() == 0:
         if _has_system_button(page):
@@ -200,6 +205,8 @@ def _open_counseling_page(context):
                     page, 'img[alt="통합정보시스템"]', timeout_sec=5
                 )
             if not clicked:
+                if any(frame.locator('[id="frmIlban.sg_pwd"]').count() for frame in page.frames):
+                    raise PortalLoginRejected("포털 세션이 만료되었습니다.")
                 raise RuntimeError("통합정보시스템 진입 버튼을 찾지 못했습니다.")
         page = next_page.value
         page.wait_for_load_state("load")
@@ -219,7 +226,7 @@ def _open_counseling_page(context):
             break
         page.wait_for_timeout(500)
     else:
-        raise RuntimeError("통합정보시스템 세션이 만료되었습니다. 포털을 다시 연결해주세요.")
+        raise PortalLoginRejected("통합정보시스템 세션이 만료되었습니다.")
 
     if not open_menu(page, _MENU_ID, timeout_sec=10):
         raise RuntimeError("상담신청 메뉴를 열지 못했습니다.")
@@ -345,10 +352,11 @@ def _slots(frame) -> list[dict]:
     return slots
 
 
-def _select_advisor(frame, advisor: str) -> None:
-    matches = [item for item in _advisor_entries(frame) if item["name"] == advisor]
+def _select_advisor(frame, advisor: str, department: str | None = None) -> None:
+    matches = [item for item in _advisor_entries(frame) if item["name"] == advisor
+               and (department is None or item.get("department") == department)]
     if len(matches) != 1:
-        raise RuntimeError(f"선택한 상담교수를 찾지 못했습니다: {advisor}")
+        raise CounselingSelectionError("상담이 가능한 교수를 다시 선택해 주세요.")
     for selector, group in _ADVISOR_TABS:
         if group == matches[0]["group"]:
             frame.locator(selector).click()
@@ -375,7 +383,7 @@ def _select_slot(frame, date: str, time_text: str) -> None:
     date, time_text = _slot_date(date), _slot_time(time_text)
     matches = [item for item in _slots(frame) if item["date"] == date and item["time"] == time_text]
     if len(matches) != 1:
-        raise RuntimeError(f"선택한 상담 일시를 찾지 못했습니다: {date} {time_text}")
+        raise CounselingSelectionError("선택한 시간이 예약 목록에서 사라졌습니다. 예약 가능 시간을 다시 조회해 주세요.")
     row = matches[0]["row"]
     try:
         frame.evaluate(
@@ -399,7 +407,7 @@ def _select_topics(frame, topics: list[str]) -> None:
                 available[label] = f"G2.{column}{row}"
     missing = [topic for topic in topics if topic not in available]
     if missing:
-        raise RuntimeError(f"지원하지 않는 상담 주제입니다: {', '.join(missing)}")
+        raise CounselingSelectionError("선택할 수 있는 상담 주제가 바뀌었습니다. 주제를 다시 선택해 주세요.")
     for topic in topics:
         _webcrea_click(frame, available[topic])
 
@@ -416,14 +424,15 @@ def _open_advisor_search(context, frame):
     raise RuntimeError("상담교수 검색 창을 열지 못했습니다.")
 
 
-def _choose_advisor(context, frame, advisor: str, search_frame=None) -> int:
+def _choose_advisor(context, frame, advisor: str, search_frame=None, department: str | None = None) -> int:
     advisor = _advisor_name(advisor)
     before = _advisors(frame)
     search_frame = search_frame or _open_advisor_search(context, frame)
-    _select_advisor(search_frame, advisor)
+    _select_advisor(search_frame, advisor, department)
     deadline = time.time() + 5
     while time.time() < deadline:
-        selected = [item for item in _advisors(frame) if item["name"] == advisor]
+        selected = [item for item in _advisors(frame) if item["name"] == advisor
+                    and (not department or not item.get("department") or item["department"] == department)]
         added = [item for item in selected if item not in before]
         if len(added) == 1:
             return added[0]["row"]
@@ -449,6 +458,8 @@ def prepare_online_counseling(
     storage_state: dict,
     advisor: str | None = None,
     mode: str = "online",
+    *,
+    advisor_department: str | None = None,
 ) -> dict:
     """Read advisors and topics; visit mode additionally reads selectable visit slots."""
     with sync_playwright() as playwright:
@@ -463,7 +474,7 @@ def prepare_online_counseling(
             if not advisors:
                 raise RuntimeError("상담교수를 확인하지 못했습니다.")
             if advisor is not None:
-                advisor_row = _choose_advisor(context, frame, advisor, search_frame)
+                advisor_row = _choose_advisor(context, frame, advisor, search_frame, advisor_department)
                 _select_mode(frame, mode, advisor_row)
                 page.wait_for_timeout(500)
                 slots = [
@@ -499,6 +510,9 @@ def submit_online_counseling(
     title: str,
     content: str,
     topics: list[str],
+    *,
+    before_save,
+    advisor_department: str | None = None,
 ) -> dict:
     """Save one selected online or visit counseling request."""
     with sync_playwright() as playwright:
@@ -508,7 +522,7 @@ def submit_online_counseling(
                 storage_state=storage_state, **_browser_context_options()
             )
             page, frame = _open_counseling_page(context)
-            advisor_row = _choose_advisor(context, frame, advisor)
+            advisor_row = _choose_advisor(context, frame, advisor, department=advisor_department)
             _select_mode(frame, mode, advisor_row)
             page.wait_for_timeout(500)
             if mode == "visit":
@@ -524,6 +538,7 @@ def submit_online_counseling(
             save_frame = _find_frame_with_id(context, "F_TOPMENU.BTN_SAVE")
             if save_frame is None:
                 raise RuntimeError("상담신청 저장 버튼을 찾지 못했습니다.")
+            before_save()
             _webcrea_click(save_frame, "F_TOPMENU.BTN_SAVE")
             confirm_frame = _wait_for_frame(context, "frmBtn5.btnOk")
             if confirm_frame is None:
@@ -543,5 +558,16 @@ def submit_online_counseling(
                 "time": time_text,
                 "topics": topics,
             }
+        finally:
+            browser.close()
+
+
+def check_counseling_submission(student_id, storage_state, *, advisor, mode, date, title, content, **_):
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        try:
+            context = browser.new_context(storage_state=storage_state, **_browser_context_options())
+            _open_counseling_page(context)
+            return {"submitted": _has_submitted_counseling(context, advisor, mode, date, title, content)}
         finally:
             browser.close()

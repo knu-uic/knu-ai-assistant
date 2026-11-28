@@ -40,7 +40,7 @@ def test_notice_scope_keeps_general_notices_for_explicit_department_and_grade(
     connection = _Connection()
     monkeypatch.setattr(documents, "sync_pool", _Pool(connection))
 
-    documents.list_content_for_scan(department="경영학과", grade=2)
+    documents.list_content_for_scan(departments=["경영학과"], grades=[2])
 
     count_query, count_params = connection.calls[0]
     assert "s.department = '공통'" in count_query
@@ -48,7 +48,7 @@ def test_notice_scope_keeps_general_notices_for_explicit_department_and_grade(
     assert "ad.kind = 'department'" in count_query
     assert "NOT EXISTS" in count_query
     assert "ag.kind = 'grade'" in count_query
-    assert count_params == ["경영학과", "경영학과", "2학년", "2"]
+    assert count_params == [["경영학과"], ["경영학과"], ["2학년", "2"]]
 
 
 def test_content_scan_uses_normalized_content_type(monkeypatch):
@@ -65,31 +65,8 @@ def test_content_scan_uses_normalized_content_type(monkeypatch):
     assert count_params == ["academic"]
 
 
-def test_application_url_lookup_only_returns_valid_web_links(monkeypatch):
-    from db import documents
 
-    class Result:
-        def fetchall(self):
-            return [
-                ("notice-1", "https://forms.gle/example"),
-                ("notice-2", "javascript:alert(1)"),
-                ("notice-3", "https://bad.test/with space"),
-                ("notice-4", None),
-            ]
-
-    class Connection:
-        def execute(self, query, params):
-            assert "n.content_type = 'notice'" in str(query)
-            assert set(params[0]) == {"notice-1", "notice-2", "notice-3", "notice-4"}
-            return Result()
-
-    monkeypatch.setattr(documents, "sync_pool", _Pool(Connection()))
-    assert documents.get_notice_application_urls(
-        ["notice-1", "notice-2", "notice-3", "notice-4"]
-    ) == {"notice-1": "https://forms.gle/example"}
-
-
-def test_outdated_completed_url_is_refreshed_only_when_requested(monkeypatch):
+def test_completed_url_is_not_recollected_by_extraction_version(monkeypatch):
     from db import documents
 
     url = "https://example.test/bbs/X/1/artclView.do"
@@ -108,8 +85,8 @@ def test_outdated_completed_url_is_refreshed_only_when_requested(monkeypatch):
 
         def execute(self, query, params):
             self.calls.append((str(query), params))
-            if "SELECT url, status, extraction_version" in str(query):
-                return Result([(url, "completed", "notice-v4", posted_at)])
+            if "SELECT url, status" in str(query):
+                return Result([(url, "completed")])
             return Result()
 
         def commit(self):
@@ -119,12 +96,5 @@ def test_outdated_completed_url_is_refreshed_only_when_requested(monkeypatch):
 
     connection = Connection()
     monkeypatch.setattr(documents, "sync_pool", _Pool(connection))
-    assert documents.select_crawl_records(
-        1, [record], refresh_outdated_extraction=False
-    ) == []
-
-    connection = Connection()
-    monkeypatch.setattr(documents, "sync_pool", _Pool(connection))
-    assert documents.select_crawl_records(
-        1, [record], refresh_outdated_extraction=True
-    ) == [record]
+    assert documents.select_crawl_records(1, [record]) == []
+    assert all("extraction_version" not in query for query, _ in connection.calls)
