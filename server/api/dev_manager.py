@@ -46,6 +46,9 @@ def configure(data: Path, runtime: Path):
     node = os.environ.get("KNU_CONTEXT_NODE") or (str(runtime / "node/bin/node") if (runtime / "node/bin/node").is_file() else shutil.which("node"))
     if node:
         values["KNU_CONTEXT_NODE"] = node
+    sender = data / "config/notice-push-credentials.json"
+    if sender.is_file():
+        values["KNU_FCM_CREDENTIALS"] = str(sender)
     os.environ.update(values)
     return data, runtime
 

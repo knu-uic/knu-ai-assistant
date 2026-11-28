@@ -10,9 +10,11 @@ from typing import Callable
 from bs4 import BeautifulSoup
 
 from parsers.curriculum import parse, render_text
+from extractors.attachments import pdf_extraction_identity
+from parsers.curriculum_ranges import resolve_documents
 
 
-_PARSE_CACHE_VERSION = 1
+_PARSE_CACHE_VERSION = 6
 
 
 @dataclass(frozen=True)
@@ -20,6 +22,7 @@ class CurriculumDocumentConfig:
     label: str
     pdf_url: str
     cache_path: Path
+    revision_group: str | None = None
 
 
 @dataclass(frozen=True)
@@ -40,6 +43,7 @@ class CurriculumConfig:
 
 class CurriculumCrawler:
     KIND = "academic"
+    ACADEMIC_TYPE = "curriculum"
 
     def __init__(self, config: CurriculumConfig):
         self.config = config
@@ -159,9 +163,19 @@ class CurriculumCrawler:
             return None
         if (
             payload.get("version") != _PARSE_CACHE_VERSION
+            or payload.get("extraction_identity") != pdf_extraction_identity()
             or payload.get("sha256") != document_hash
             or not isinstance(payload.get("parsed"), dict)
         ):
+            return None
+        if any(not Path(asset.get("storage_path") or "").is_file() for asset in payload["parsed"].get("derived_assets", [])):
+            return None
+        # Cached text is insufficient: the editor needs the page's cell structure.
+        from office_engine.blocks import normalize
+        try:
+            for page in payload['parsed'].get('years', []):
+                normalize(page['document'])
+        except (KeyError, TypeError, ValueError):
             return None
         return payload["parsed"]
 
@@ -177,6 +191,7 @@ class CurriculumCrawler:
             json.dumps(
                 {
                     "version": _PARSE_CACHE_VERSION,
+                    "extraction_identity": pdf_extraction_identity(),
                     "sha256": document_hash,
                     "parsed": parsed,
                 },
@@ -192,13 +207,14 @@ class CurriculumCrawler:
     ) -> list[dict]:
         documents = self._documents()
         results = []
+        bundles = []
         for document in documents:
             document_path = self._download_document(document)
             suffix = document_path.suffix.lower()
 
             if suffix != ".pdf":
                 raise RuntimeError(
-                    f"[{self.SOURCE_CODE}] 좌표 기반 교육과정 파서는 PDF만 지원합니다: "
+                    f"[{self.SOURCE_CODE}] 페이지 기반 교육과정 파서는 PDF만 지원합니다: "
                     f"{document_path}. 비PDF 문서는 정확한 전용 구조 파서가 필요합니다."
                 )
 
@@ -224,9 +240,12 @@ class CurriculumCrawler:
                 raise RuntimeError(
                     f"[{self.SOURCE_CODE}] {document.label} 파싱된 연도 데이터 없음"
                 )
-
-            # 모든 입학년도별 페이지를 개별 문서로 분리하여 RAG에 적재
-            for item in years:
+            bundles.append({'document': document, 'document_path': document_path, 'document_hash': document_hash, 'parsed': parsed})
+        for bundle in resolve_documents(bundles, self.SOURCE_CODE):
+            document = bundle['document']; document_path = bundle['document_path']
+            document_hash = bundle['document_hash']; parsed = bundle['parsed']; years = parsed['years']
+            # 적용 연도별 페이지를 개별 학사문서로 저장한다. 임베딩은 하지 않는다.
+            for page_index, item in enumerate(years):
                 year_label = item.get("year_label") or document.label
                 title = f"{self.SOURCE_NAME} ({year_label})"
                 content = render_text(item).strip()
@@ -238,6 +257,18 @@ class CurriculumCrawler:
                     f"&page={item['page_number']}"
                 )
 
+                original = {**(parsed.get('source_asset') or {}),
+                    "kind":"attachment_pdf","filename":document.label+("" if document.label.lower().endswith('.pdf') else '.pdf'),
+                    "source_url":document.pdf_url,"mime_type":"application/pdf","raw_bytes":document_path.read_bytes() if page_index==0 else None,
+                    "extra":{"curriculum_source":True,"document":(parsed.get('source_asset') or {}).get('document') or
+                        {"format":"pdf","page_count":parsed.get('page_count'),"page_basis":"pdf_pages","pagination_status":"available"}}}
+                figures = [{**asset,"source_url":document.pdf_url,
+                            "extracted_text":(asset.get('analysis') or {}).get('searchText',''),
+                            "extra":{**(asset.get('extra') or {}),"parentAttachment":original['filename'],
+                                "sha256":asset.get('sha256'),"width":asset.get('width'),"height":asset.get('height'),
+                                "figure":asset.get('figure'),"analysis":asset.get('analysis')}} for asset in parsed.get('derived_assets',[])
+                           if (asset.get('figure') or {}).get('pageNumber')==item['page_number']]
+                review = item.get('range_status') in {'unknown','conflict'} or bool(item.get('range_conflicts'))
                 results.append({
                     "title": title,
                     "date": "",
@@ -246,26 +277,32 @@ class CurriculumCrawler:
                     "attachment_names": [],
                     "attachment_contents": [],
                     "url": doc_url,
-                    "assets": [],
+                    "assets": ([original] if page_index==0 else []) + figures,
+                    "review_required": review,
+                    "review_reason": "curriculum_intake_unresolved_or_conflicting" if review else None,
                     "pre_refined": True,
                     "replace_by_source": False,
                     "metadata": {
                         "title": title,
                         "content": content,
-                        "summary": f"{self.SOURCE_NAME}의 {year_label} 교육과정표입니다. 전공 교과목, 학점, 이수 구분 등 교육과정 정보를 확인할 수 있습니다.",
-                        "target": ["전체"],
-                        "start_date": None,
-                        "end_date": None,
+                        "summary": "",
                         "category": "수강",
                         "url": doc_url,
                     },
                     "extra": {
+                        "retrieval_mode": "curriculum_sql",
+                        "content_format": "blocks",
+                        "document": item.get("document"),
+                        "curriculum_version": parsed.get('version', 4),
                         "curriculum": item,
                         "latest_year": year_label,
                         "applicable_years": applicable_years,
                         "document_type": ".pdf",
                         "document_label": document.label,
                         "page_url": self.config.page_url,
+                        "source_pdf_url": document.pdf_url,
+                        "source_sha256": document_hash,
+                        "page_count": parsed.get('page_count'),
                     },
                 })
 

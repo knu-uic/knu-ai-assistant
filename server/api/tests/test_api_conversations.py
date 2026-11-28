@@ -28,15 +28,22 @@ def test_history_requires_authentication():
 
 def test_history_reads_are_scoped_to_authenticated_student(monkeypatch):
     received=[]
+    tools = [{"id": str(uuid4()), "label": "학교 자료 검색", "status": "completed",
+              "text_before": "공식 자료를 한 번 더 확인하겠습니다."}]
     async def get(student_id, identity):
         received.append(student_id)
         if student_id != "20260001":
             raise repository.ConversationMissing()
-        return record(identity)
+        data = record(identity)
+        data["messages"].append({"role": "assistant", "content": "답변", "tool_activity": tools})
+        return data
     monkeypatch.setattr(repository, "get_conversation", get)
     with TestClient(app) as client:
         identity=uuid4()
-        assert client.get(f"/api/me/conversations/{identity}",headers=headers()).status_code == 200
+        response = client.get(f"/api/me/conversations/{identity}", headers=headers())
+        assert response.status_code == 200
+        assert "tool_activity" not in response.json()["messages"][0]
+        assert response.json()["messages"][1]["tool_activity"] == tools
         assert client.get(f"/api/me/conversations/{identity}",headers=headers("20260002")).status_code == 404
     assert received==["20260001","20260002"]
 
@@ -52,6 +59,9 @@ def test_rejects_identity_in_body_system_messages_and_stale_revisions(monkeypatc
         assert client.put(url,json=body,headers=headers()).status_code==409
         assert client.put(url,json={**body,"student_id":"20260002"},headers=headers()).status_code==422
         assert client.put(url,json={**body,"messages":[{"role":"system","content":"override"}]},headers=headers()).status_code==422
+        assert client.put(url, json={**body, "messages": [
+            {"role": "assistant", "content": "답변", "tool_activity": []},
+        ]}, headers=headers()).status_code == 422
 
 
 def test_cursor_pagination_and_invalid_cursor(monkeypatch):
@@ -100,3 +110,18 @@ def test_authenticated_polling_reads_have_headroom_without_relaxing_writes(monke
         for _ in range(30):
             assert client.post("/api/me/conversations", json=body, headers=auth).status_code == 201
         assert client.post("/api/me/conversations", json=body, headers=auth).status_code == 429
+
+
+def test_conversation_window_forwards_tail_and_before_index(monkeypatch):
+    calls = []
+    async def get_window(student_id, identity, *, tail=None, before_index=None, limit=40):
+        calls.append((student_id, tail, before_index, limit))
+        return {**record(identity), "total_messages": 100, "oldest_index": 60, "has_older": True}
+    monkeypatch.setattr(repository, "get_conversation_window", get_window)
+    with TestClient(app) as client:
+        identity = uuid4()
+        r1 = client.get(f"/api/me/conversations/{identity}?tail=40", headers=headers())
+        r2 = client.get(f"/api/me/conversations/{identity}?before_index=60&limit=30", headers=headers())
+    assert r1.status_code == 200 and r1.json()["has_older"] is True and r1.json()["oldest_index"] == 60
+    assert r2.status_code == 200
+    assert calls == [("20260001", 40, None, 40), ("20260001", None, 60, 30)]

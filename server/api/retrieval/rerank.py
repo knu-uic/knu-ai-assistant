@@ -24,7 +24,7 @@ from retrieval.reranker_runtime import local_model_path
 
 @lru_cache(maxsize=2)
 def _reranker_model(model: str, max_length: int):
-    """CrossEncoder singleton wrapper."""
+    """Cached local cross-encoder, using MLX on Apple Silicon."""
     if local_model_path(model) is None:
         raise RuntimeError("로컬 리랭커 모델이 설치되지 않았습니다.")
     return _get_reranker(model, max_length)

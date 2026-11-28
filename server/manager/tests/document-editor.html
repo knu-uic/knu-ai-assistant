@@ -1,0 +1,28 @@
+<!doctype html><html lang="ko"><head><meta charset="utf-8"></head><body><script type="module">
+import {generateJSON} from '@tiptap/core';
+import StarterKit from '@tiptap/starter-kit';
+import {TableKit} from '@tiptap/extension-table';
+import {openDocumentEditor} from '/src/document-editor.ts';
+const approved=new URLSearchParams(location.search).has('approved');
+const curriculumMode=new URLSearchParams(location.search).has('curriculum');
+let state={document_type:curriculumMode?'curriculum':'notice',source_department:curriculumMode?'컴퓨터공학과':null,content_id:1,source_token:'0'.repeat(64),version:approved?2:0,status:approved?'published':'unmodified',published_version:approved?2:null,draft:{title:'교육과정 편집 검증',summary:'',body_html:'<p>교육과정</p><table><tr><th colspan="2">교직과목</th></tr><tr><td>교과목</td><td>학점</td></tr><tr><td>◇ 교육학개론</td><td>3</td></tr></table>',assets:[],curriculum:{admission_year_start:2026,admission_year_end:2029,admission_type:'freshman'}}};
+if(!curriculumMode)state.draft.curriculum=null;
+state.draft.body_preview=state.draft.body_html;
+state.draft.body_editor=generateJSON(state.draft.body_html,[StarterKit,TableKit]);delete state.draft.body_html;
+if(new URLSearchParams(location.search).has('source-blocks'))state.draft.body_editor={type:'doc',content:[
+ {type:'paragraph',attrs:{block_id:'text-1',source:{page_number:2}},content:[{type:'text',text:'앞 원문'}]},
+ {type:'sourceImage',attrs:{block_id:'image-1',source:{page_number:2},image:{label:'그림 1',sha256:'a'.repeat(64)}}},
+ {type:'paragraph',attrs:{block_id:'text-2',source:{page_number:2}},content:[{type:'text',text:'뒤 원문'}]}
+]};
+const metadata={posted_at:'2026-09-29',audience:{grade_scope:'all',grades:[],department_scope:'all',department_codes:[],student_level_scope:'all',student_levels:[],enrollment_scope:'all',enrollment_statuses:[],evidence:[]},periods:[],application:{}};
+if(new URLSearchParams(location.search).has('populated')){
+  metadata.audience.student_level_scope='specified';metadata.audience.student_levels=['graduate','undergraduate'];
+  metadata.audience.evidence=[{field:'student_levels',source_text:'충남 지역 대학 학부생 및 대학원생을 모집하오니'}];
+  metadata.periods=[{kind:'application',starts_on:'2026-09-29',ends_on:null,source_text:'공고일로부터 선착순 25명',inferred_year:false}];
+  metadata.application={method:'구글 폼 접수',contact:'첨단분말소재부품센터'};
+}
+if(!curriculumMode&&!new URLSearchParams(location.search).has('missing-metadata'))state.draft.notice_metadata=metadata;
+window.calls=[];
+try{await openDocumentEditor(1,async(path,init)=>{window.calls.push({path,method:init?.method,body:init?.body?JSON.parse(init.body):null});if(init?.method==='PUT'){state={...state,version:state.version+1,status:'draft',draft:JSON.parse(init.body)}}if(path.endsWith('/publish'))state={...state,published_version:state.version,status:'published'};return structuredClone(state)},()=>{});}catch(error){window.editorError=String(error)}
+window.ready=true;
+</script></body></html>

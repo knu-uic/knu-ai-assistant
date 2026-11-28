@@ -97,8 +97,8 @@ def _env_bool(name: str, default: bool) -> bool:
 
 # Image extraction has a separate output budget (tokens, not characters).
 # Ollama also receives an explicit context size instead of its server default.
-VLM_MAX_OUTPUT_TOKENS = max(1, _env_int("VLM_MAX_OUTPUT_TOKENS", 4096))
-VLM_CONTEXT_WINDOW_TOKENS = max(1, _env_int("VLM_CONTEXT_WINDOW_TOKENS", 8192))
+VLM_MAX_OUTPUT_TOKENS = max(1, _env_int("VLM_MAX_OUTPUT_TOKENS", 8192))
+VLM_CONTEXT_WINDOW_TOKENS = max(1, _env_int("VLM_CONTEXT_WINDOW_TOKENS", 16384))
 VLM_TIMEOUT_SECONDS = max(1, _env_int("VLM_TIMEOUT_SECONDS", 240))
 LOCAL_LLM_TIMEOUT_SECONDS = max(1, _env_int("LOCAL_LLM_TIMEOUT_SECONDS", 180))
 
@@ -129,6 +129,18 @@ RERANK_CANDIDATES = _env_int(
     "RERANK_CANDIDATES",
     50,
 )
+
+# Only compare diversity within this reranker-score band. Not a probability.
+SEARCH_DIVERSITY_MARGIN = _env_float('SEARCH_DIVERSITY_MARGIN', 0.0)
+SEARCH_KEYWORD_BOOST = _env_float('SEARCH_KEYWORD_BOOST', 0.0)
+if not 0 <= SEARCH_KEYWORD_BOOST <= 1:
+    raise ValueError('SEARCH_KEYWORD_BOOST must be between 0 and 1')
+if not 0 <= SEARCH_DIVERSITY_MARGIN <= 1:
+    raise ValueError('SEARCH_DIVERSITY_MARGIN must be between 0 and 1')
+SEARCH_CHUNKS_PER_DOCUMENT = _env_int('SEARCH_CHUNKS_PER_DOCUMENT', 3)
+SEARCH_CHUNK_LIMIT = _env_int('SEARCH_CHUNK_LIMIT', 15)
+if not 1 <= SEARCH_CHUNKS_PER_DOCUMENT <= 50 or not 1 <= SEARCH_CHUNK_LIMIT <= 50:
+    raise ValueError('SEARCH_CHUNKS_PER_DOCUMENT and SEARCH_CHUNK_LIMIT must be between 1 and 50')
 
 RERANK_TOP_N = _env_int(
     "RERANK_TOP_N",

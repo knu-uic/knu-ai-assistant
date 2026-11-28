@@ -72,7 +72,7 @@ def test_counseling_topics_are_read_and_selected_by_visible_label():
     assert _topics(frame) == ["학업", "진로상담"]
     _select_topics(frame, ["진로상담"])
     assert frame.checked == ["G2.TWO0"]
-    with pytest.raises(RuntimeError, match="지원하지 않는"):
+    with pytest.raises(RuntimeError, match="상담 주제가 바뀌었습니다"):
         _select_topics(frame, ["없는 주제"])
 
 

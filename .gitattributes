@@ -1,0 +1,6 @@
+# Preserve the original vendored SDK and license bytes for checksum validation.
+server/api/shared/agent_runtime/lmstudio-sdk.NOTICES.txt -text whitespace=cr-at-eol
+server/api/shared/agent_runtime/lmstudio-sdk.bundle.mjs -text whitespace=-blank-at-eol
+server/manager/shared/model-providers/providers.ts -text whitespace=-blank-at-eof
+server/api/shared/agent_runtime/*.mjs -text
+server/manager/shared/model-providers/* -text

@@ -9,7 +9,7 @@ import httpx
 
 from api.codex_oauth import (
     CODEX_CLIENT_ID, CODEX_ISSUER, CODEX_MODELS_URL, CODEX_TOKEN_URL,
-    CODEX_FALLBACK_MODELS, _codex_headers, _decode_jwt, _jwt_expires_soon,
+    parse_codex_catalog, _codex_headers, _decode_jwt, _jwt_expires_soon,
 )
 from api.crypto import decrypt_secret, encrypt_secret
 from db.pool import pool
@@ -166,9 +166,7 @@ async def models_for_account(student_id: str, account_id: str) -> list[str]:
         account = await refresh_codex(student_id, account)
         response = await client.get(CODEX_MODELS_URL, headers=_codex_headers(account["secret"]))
         response.raise_for_status()
-        models = [str(item.get("slug")) for item in response.json().get("models", [])
-                  if item.get("slug") and str(item.get("visibility") or "").lower() not in {"hide", "hidden"}]
-        return list(dict.fromkeys(models)) or list(CODEX_FALLBACK_MODELS)
+        return [entry['slug'] for entry in parse_codex_catalog(response.json())]
 
 
 def codex_secret(tokens: dict) -> tuple[str, dict]:

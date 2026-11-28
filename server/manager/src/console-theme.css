@@ -1,0 +1,99 @@
+.server-console main{padding:28px 32px}
+.server-console #view{max-width:1280px}
+.server-console nav button{display:flex;align-items:center;gap:11px;border-radius:7px;font-size:13px}
+.console-nav-icon{display:flex;opacity:.72}.console-nav-icon svg{width:17px;height:17px}
+.server-console main button{border-radius:6px;font-size:12px}
+.console-header,.console-banner{background:#172d25;border:1px solid #233e31;border-radius:12px;color:#edf5f0;padding:24px 28px;margin:0 0 20px;max-width:1280px}
+.console-header[hidden]{display:none}
+header.console-header{align-items:center;gap:20px;flex-wrap:wrap}
+.console-heading,.console-banner-top,.console-title,.console-banner-actions{display:flex;align-items:center;gap:14px}
+.console-banner-top{justify-content:space-between;gap:20px}
+.console-heading>svg,.console-title>svg{width:38px;height:38px;padding:9px;border:1px solid #456052;border-radius:9px;color:#b7d1c2;flex-shrink:0}
+.console-eyebrow{font-size:9px;letter-spacing:.15em;color:#9ab8a7;font-weight:650}
+.console-header h1,.console-banner h2{font-size:20px;font-weight:650;letter-spacing:-.025em;margin:3px 0 0;line-height:1.4}
+.console-header .page-heading p,.console-banner p{margin:7px 0 0;font-size:12px;color:#a3b6aa;line-height:1.6}
+.console-header .header-actions{margin-left:auto;gap:14px}
+.console-icon-button{display:inline-flex;align-items:center;justify-content:center;width:30px;height:30px;min-width:30px;padding:6px;background:transparent;color:#b2c9bb;border:1px solid #496153;border-radius:6px;cursor:pointer}
+.console-icon-button svg{width:16px;height:16px}
+.console-icon-button:hover{background:#2a4738;border-color:#749b82;color:#e3f4e9}
+.console-icon-button:disabled{opacity:.5;cursor:wait}
+.console-icon-button:focus-visible{outline:2px solid #9ad3b1;outline-offset:3px}
+.console-badge{display:inline-flex;align-items:center;gap:7px;border:1px solid #526054;border-radius:5px;padding:6px 9px;color:#c7cfc9;font-size:11px;white-space:nowrap}
+.console-badge::before{content:'';width:6px;height:6px;border-radius:50%;background:currentColor}
+.console-badge.on{color:#b1e9c9;border-color:#3c6851;background:#234433}
+.console-banner .power{min-width:auto;height:auto;padding:9px 13px;border:1px solid #4d775f;background:#2e6746;color:#e5f7ec;font-size:12px}
+.console-banner .power.stop{color:#dbe9df;background:transparent;border-color:#56705f}
+.console-metrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));margin-top:24px;padding-top:21px;border-top:1px solid #354b40}
+.console-metrics.four{grid-template-columns:repeat(4,minmax(0,1fr))}
+.console-metrics>div{display:flex;flex-direction:column;align-items:flex-start;gap:10px;padding-left:24px;border-left:1px solid #354b40;min-width:0}
+.console-metrics>div:first-child{padding-left:0;border-left:0}
+.console-metrics span{font-size:11px;color:#a3b6aa}
+.console-metrics strong{font-size:15px;font-weight:600;color:#e0eee5;line-height:1.4}
+.server-console .panel,.server-console .stats article{border-radius:12px;border-color:#dce4de;box-shadow:none}
+.server-console .panel>h3,.server-console .panel>.list-head h3{font-size:14px;letter-spacing:-.015em}
+.server-console .stats{gap:16px;margin:0 0 20px}
+.server-console .stats article{padding:20px 24px}
+.server-console .stats strong{font:500 25px/1.3 ui-monospace,SFMono-Regular,Menlo,monospace;color:#244732}
+.server-console .stats span{font-size:11px;color:#7b897f}
+.server-console .form{gap:18px}
+.server-console .form input,.server-console .form select,.server-console .list-head input{border-radius:6px;border-color:#ced9d1;background:#fafcfb;font-size:12px}
+.server-console .section-tabs{gap:4px;border-bottom:1px solid #dce4de;margin-bottom:20px;padding:0 0 10px;flex-wrap:wrap}
+.server-console .section-tabs button{background:transparent;color:#7b897f;border:1px solid transparent;font-size:12px;padding:8px 14px}
+.server-console .section-tabs button.active{color:#255b3b;background:#e5eee8;border-color:#d3e1d7}
+.server-console .logs{background:#15271f;border-radius:8px;font-size:11px;line-height:1.8;min-height:400px}
+.server-console .header-stat,.server-console .header-stat.crawl{border-radius:6px;background:#213d2e;border-color:#44614e;color:#e2ede6;min-width:140px}
+.server-console .header-stat.crawl{min-width:190px}
+.server-console .header-stat small,.server-console .header-stat span,.server-console .header-stat strong>b{color:#a6bdad}
+.server-console .crawl-queue-popover{color:#21352c}
+.console-environment{margin-top:20px;border-top:1px solid #e3eae4;padding-top:16px}
+.console-environment summary{cursor:pointer;font-size:12px;color:#6c7e70}
+.console-environment dl{margin-top:16px}
+@media(max-width:1150px){.console-header .page-heading p{max-width:300px}.server-console .header-stat{min-width:110px}.server-console .header-stat.crawl{min-width:150px}.console-header .management-summary{gap:5px}.console-header .header-actions{width:100%;justify-content:space-between;margin-top:4px}.console-banner-actions{gap:9px}.console-title>svg{display:none}}
+@media(max-width:760px){.server-console main{padding:20px}.console-header,.console-banner{padding:20px}.console-banner-top{align-items:flex-start;flex-wrap:wrap}.console-banner-actions{margin-left:auto}.console-metrics>div{padding-left:12px}.console-metrics span{font-size:10px}.console-metrics strong{font-size:13px}}
+#page-icon{display:flex}#page-icon>svg{width:38px;height:38px;padding:9px;border:1px solid #456052;border-radius:9px;color:#b7d1c2}
+.server-console main[data-page="network"] #view{max-width:1140px}
+
+.server-console .notice-data-heading h3{font-size:15px}.server-console .notice-transfer-actions button{font-size:11px;padding:9px 12px}
+.console-spinner{width:12px;height:12px;border:2px solid #9bc8ad55;border-top-color:#d2eedc;border-radius:50%;animation:console-spin .8s linear infinite;display:inline-block;flex-shrink:0}
+.console-banner .power.is-busy{display:inline-flex;align-items:center;gap:8px;opacity:1;cursor:default;background:#294936;color:#c9dfd1;border-color:#4b6b56}
+.console-badge.is-pending{color:#e5d6a6;border-color:#776a42;background:#423e2c}
+.console-operation{border-top:1px solid #354b40;margin-top:20px;padding-top:15px;color:#b3cdbd;font-size:12px;line-height:1.7}
+.console-operation.is-error{color:#efb6ad}
+.console-operation[hidden]{display:none}
+.dot.busy{background:#d5be79;box-shadow:0 0 0 4px #d5be791a}
+@keyframes console-spin{to{transform:rotate(360deg)}}
+@media(prefers-reduced-motion:reduce){.console-spinner{animation:none}}
+
+/* Shared compact page header: same geometry as Data Management. */
+.server-console main{padding:16px 20px}
+.server-console #view,.server-console main[data-page="network"] #view{max-width:none}
+.server-console .console-header,.server-console .console-banner,.server-console .net-overview{
+ min-height:84px;padding:12px 16px;margin:0 0 10px;max-width:none;box-sizing:border-box;
+}
+.server-console header.console-header{flex-wrap:nowrap;gap:12px}
+.server-console .console-header .page-heading p{display:none}
+.server-console .console-header .header-actions{width:auto;margin-top:0;margin-left:auto;gap:10px}
+.server-console .console-header .header-stat{padding:6px 9px;min-width:120px}
+.server-console .console-header .header-stat.crawl{min-width:160px}
+.server-console .console-banner-top{min-height:58px;gap:12px}
+.server-console .console-title>svg{display:block}
+.server-console .console-banner-actions{gap:10px}
+.server-console .console-metrics,.server-console .net-service-grid{
+ margin:0 0 16px;padding:12px 16px;border:1px solid #dce4de;border-radius:8px;background:#fff;
+}
+.server-console .console-metrics>div,.server-console .net-service-grid>div{gap:5px;padding-left:18px;border-left-color:#dce4de;min-width:0}
+.server-console .console-metrics>div:first-child,.server-console .net-service-grid>div:first-child{padding-left:0}
+.server-console .console-metrics span,.server-console .net-service-label{color:#77887d}
+.server-console .console-metrics strong,.server-console .net-state,.server-console .net-service-port{color:#294d38;font-size:14px}
+.server-console .net-console{max-width:none;gap:0}
+.server-console .net-console>.net-card,.server-console .net-settings-grid{margin-bottom:16px}
+.server-console .net-overview-group{position:relative}
+.server-console .net-overview{display:flex;align-items:center}
+.server-console .net-service-heading{min-height:58px;width:100%;padding-right:42px}
+.server-console .net-service-title h2{font-size:20px;line-height:1.4}
+.server-console .net-console .net-refresh{top:27px;right:16px}
+@media(max-width:800px){
+ .server-console header.console-header,.server-console .console-banner-top{flex-wrap:wrap}
+ .server-console .console-banner-actions{margin-left:auto}
+ .server-console .console-metrics>div,.server-console .net-service-grid>div{padding-left:10px}
+}

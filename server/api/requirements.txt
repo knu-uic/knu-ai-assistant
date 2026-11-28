@@ -1,3 +1,4 @@
+--extra-index-url https://download.pytorch.org/whl/cpu
 psycopg[binary,pool]
 pgvector
 fastapi
@@ -7,6 +8,8 @@ python-dotenv
 pydantic
 
 httpx
+google-auth
+requests
 
 # 인증 (포털 인증 세션 JWT)
 pyjwt
@@ -24,18 +27,15 @@ cryptography
 # LangChain (크롤링·임베딩 모델 런타임)
 # - langchain-openai: LM Studio가 OpenAI 호환 API라서 필요
 # - langchain-google-genai: provider를 google로 바꿀 때 사용
-langchain
 langchain-core
-langchain-community
 langchain-google-genai
 langchain-openai
-langchain-postgres
-langsmith
 
 # 임베딩 / 리랭킹
-sentence-transformers
-transformers
-torch
+sentence-transformers; sys_platform != "darwin" or (platform_machine != "arm64" and platform_machine != "aarch64")
+transformers==5.22.1
+torch==2.15.0; sys_platform == "darwin" and platform_machine != "arm64" and platform_machine != "aarch64"
+torch==2.15.0+cpu; sys_platform != "darwin"
 
 # 크롤링
 # - playwright: 동적 페이지 / 로그인 / JS 렌더링 처리
@@ -49,27 +49,22 @@ beautifulsoup4
 lxml
 
 # 첨부파일 처리
-# - opendataloader-pdf: PDF → 마크다운/표 추출 (ODL, Java 11+ 필요 — Dockerfile에 JRE 설치)
-# - pdf2image: 스캔 PDF를 이미지로 렌더링 (VLM OCR 폴백)
-# - openpyxl/xlrd/python-pptx: XLSX/XLS/PPTX 구조 추출
-# - HWP 5.x: syhwp로 문단·표·수식 구조화 + olefile BinData 원본 추출
-# macOS 로컬에서 pdf2image를 쓰려면:
-#   brew install poppler
-opendataloader-pdf
-openpyxl
-xlrd
-python-pptx
+# - PyMuPDF4LLM/Layout: 디지털 본문·표·그림 좌표. 스캔은 MinerU Pro.
+# - Office 여섯 형식: 공통 LibreOffice UNO 엔진
+# - HWP/HWPX: 번들된 rhwp Rust 코어로 직접 구조 추출 (Python 래퍼 없음)
+# - olefile: HWP 원본 텍스트 레코드의 가벼운 교차 검증
 pypdf>=5,<7
-pymupdf>=1.24
-pdf2image
+pymupdf==1.28.2
+pymupdf4llm==1.28.2
+psutil>=5.9
 olefile==0.47
-syhwp==0.0.7
 
-# 이미지/OCR 처리
+# 문서 OCR: Apple Silicon은 MLX, 다른 환경은 기존 Transformers 실행.
 pillow
-# 스캔 PDF 표: 한국어 OCR + 경량 셀 구조 모델. 서버매니저/Docker 빌드가
-# 모델 파일까지 미리 받아 독립 실행 시 네트워크 다운로드가 발생하지 않게 한다.
-paddlepaddle==3.3.1
-winloop==0.6.1; sys_platform == "win32"
-paddleocr==3.7.0
-paddlex[ocr]==3.7.2
+mineru-vl-utils==2.0.8
+mlx==0.32.4; sys_platform == "darwin" and (platform_machine == "arm64" or platform_machine == "aarch64")
+mlx-vlm==0.7.12; sys_platform == "darwin" and (platform_machine == "arm64" or platform_machine == "aarch64")
+accelerate>=1.5.1; sys_platform != "darwin" or (platform_machine != "arm64" and platform_machine != "aarch64")
+opencv-python-headless>=4.10,<5
+torchvision==0.29.2; sys_platform == "darwin" and platform_machine != "arm64" and platform_machine != "aarch64"
+torchvision==0.29.2+cpu; sys_platform != "darwin"

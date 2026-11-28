@@ -4,8 +4,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import asyncio
 
-from process_lock import exclusive_file_lock
+from process_lock import exclusive_file_lock, async_exclusive_file_lock
 
 
 class ProcessLockTests(unittest.TestCase):
@@ -46,3 +47,32 @@ class ProcessLockTests(unittest.TestCase):
                     if child.poll() is None:
                         child.kill()
                     child.communicate()
+
+
+class AsyncProcessLockTests(unittest.IsolatedAsyncioTestCase):
+    async def test_async_wait_does_not_block_loop_and_shares_sync_lock(self):
+        with tempfile.TemporaryDirectory(prefix="knu-async-lock-") as directory:
+            lock=Path(directory)/"inference.lock"
+            entered=asyncio.Event()
+            async def contender():
+                async with async_exclusive_file_lock(lock):
+                    entered.set()
+            with exclusive_file_lock(lock):
+                task=asyncio.create_task(contender())
+                await asyncio.sleep(.08)
+                self.assertFalse(entered.is_set())
+            await asyncio.wait_for(task,2)
+            self.assertTrue(entered.is_set())
+
+    async def test_cancelled_wait_never_leaks_lock(self):
+        with tempfile.TemporaryDirectory(prefix="knu-cancel-lock-") as directory:
+            lock=Path(directory)/"inference.lock"
+            async def contender():
+                async with async_exclusive_file_lock(lock):
+                    pass
+            with exclusive_file_lock(lock):
+                task=asyncio.create_task(contender())
+                await asyncio.sleep(.08)
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError): await task
+            await asyncio.wait_for(contender(),2)

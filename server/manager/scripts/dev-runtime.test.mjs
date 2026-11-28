@@ -4,7 +4,6 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fingerprint, validateRuntime, pythonRelative, downloadChecked } from './dev-runtime.mjs';
-import { applyUnifiedPatch } from './prepare-hwp-converter.mjs';
 import { windowsArchives } from './build-windows-runtime.mjs';
 
 async function fixture(platform, arch) {
@@ -12,7 +11,7 @@ async function fixture(platform, arch) {
   const suffix = platform === 'win32' ? '.exe' : '';
   const paths = [pythonRelative(platform), ...['postgres/bin/postgres', 'postgres/bin/initdb', 'postgres/bin/createdb',
     'postgres/bin/psql', 'postgres/bin/pg_dump', 'redis/bin/redis-server', 'java/bin/java', 'node/bin/node'].map(x => x + suffix),
-  'knu/server/api/requirements.txt', 'knu/server/api/third_party/hwp2hwpx/build/hwp2hwpx-patched.jar',
+  'knu/server/api/requirements.txt',
   `postgres/lib/vector.${platform === 'win32' ? 'dll' : platform === 'darwin' ? 'dylib' : 'so'}`,
   'postgres/share/extension/vector.control'];
   for (const relative of paths) {
@@ -52,12 +51,6 @@ test('dependency fingerprint changes for dependencies, not live source files', (
   assert.notEqual(fingerprint('fastapi==1\n'), fingerprint('fastapi==2\n'));
 });
 
-test('HWP patch applies on Windows CRLF and refuses mismatched upstream code', () => {
-  const patch = '--- a\n+++ b\n@@ -1,2 +1,3 @@\n first\n-old\n+new\n+extra\n';
-  assert.equal(applyUnifiedPatch('first\r\nold\r\n', patch), 'first\nnew\nextra\n');
-  assert.throws(() => applyUnifiedPatch('first\nchanged\n', patch), /context mismatch/);
-});
-
 test('download rejects insecure input before fetching or creating a file', async () => {
   await assert.rejects(downloadChecked('http://example.invalid/a', '/never-written', 'a'.repeat(64)), /HTTPS/);
 });
@@ -74,4 +67,25 @@ test('verified downloads stream to disk and discard checksum failures', async ()
     await assert.rejects(downloadChecked('https://example.invalid/runtime.zip', invalid, '0'.repeat(64), fetchFixture), /SHA-256 mismatch/);
     await assert.rejects(fs.access(invalid), { code: 'ENOENT' });
   } finally { await fs.rm(temporary, { recursive: true, force: true }); }
+});
+
+test('a Caddy-enabled runtime cannot omit its binary or license', async () => {
+  const root = await fixture('darwin', 'arm64');
+  try {
+    await fs.writeFile(path.join(root, 'runtime-manifest.json'), JSON.stringify({schemaVersion:1,platform:'darwin',arch:'arm64',python:'3.12',required:['caddy']}));
+    await assert.rejects(validateRuntime(root,'darwin','arm64'),/ENOENT/);
+    await fs.mkdir(path.join(root,'caddy'));
+    await fs.writeFile(path.join(root,'caddy/caddy'),'fixture');
+    await assert.rejects(validateRuntime(root,'darwin','arm64'),/ENOENT/);
+    await fs.writeFile(path.join(root,'caddy/LICENSE'),'Apache License fixture');
+    assert.ok(await validateRuntime(root,'darwin','arm64'));
+  } finally { await fs.rm(root,{recursive:true,force:true}); }
+});
+
+test('a runtime requiring built-in MinerU rejects missing model artifacts before launch',async()=>{
+  const root=await fixture('darwin','arm64');
+  try{
+    await fs.writeFile(path.join(root,'runtime-manifest.json'),JSON.stringify({schemaVersion:1,platform:'darwin',arch:'arm64',python:'3.12',required:['mineru-pro']}));
+    await assert.rejects(validateRuntime(root,'darwin','arm64'),/MinerU model path/);
+  }finally{await fs.rm(root,{recursive:true,force:true});}
 });

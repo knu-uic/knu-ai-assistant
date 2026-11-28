@@ -1,3 +1,4 @@
+import pytest
 from api.runtime_settings import load_settings, save_settings
 from embedding import rebuild
 
@@ -45,7 +46,9 @@ def test_incomplete_ready_dataset_is_rebuilt(monkeypatch):
     assert started == [(target, 8)]
 
 
-def test_rebuild_keeps_old_rows_until_target_is_complete(tmp_path, monkeypatch):
+@pytest.mark.parametrize("failed_input", [False, True])
+@pytest.mark.parametrize("source_changed", [False, True])
+def test_rebuild_keeps_old_rows_until_target_is_complete(tmp_path, monkeypatch, failed_input, source_changed):
     monkeypatch.setenv("KNU_MANAGER_SETTINGS_PATH", str(tmp_path / "manager.json"))
     save_settings({
         "embedding": {
@@ -75,10 +78,16 @@ def test_rebuild_keeps_old_rows_until_target_is_complete(tmp_path, monkeypatch):
             statements.append((normalized, params))
             if "pg_try_advisory_lock" in normalized:
                 return Result(row=(True,))
+            if "SELECT title,COALESCE(body_content" in normalized:
+                return Result(row=("공지", "changed" if source_changed else "x" * 400))
             if "SELECT content_id, title" in normalized:
                 return Result(rows=[(7, "공지", "x" * 400)])
             if "FROM content_asset" in normalized:
                 return Result(rows=[])
+            if "SELECT count(*) FROM content_chunk_search" in normalized:
+                return Result(row=(1 if failed_input else 0,))
+            if "INSERT INTO content_chunk" in normalized and "RETURNING chunk_id" in normalized:
+                return Result(row=(42,))
             if "SELECT count(*) FROM content_chunk" in normalized:
                 return Result(row=(2,))
             return Result()
@@ -126,9 +135,9 @@ def test_rebuild_keeps_old_rows_until_target_is_complete(tmp_path, monkeypatch):
 
     rebuild._run_rebuild(target)
 
-    assert load_settings()["embedding"]["model"] == "new-model"
-    assert rebuild.rebuild_status()["state"] == "complete"
-    assert sum("INSERT INTO content_chunk" in query for query, _ in statements) == 2
+    assert load_settings()["embedding"]["model"] == ("old-model" if failed_input or source_changed else "new-model")
+    assert rebuild.rebuild_status()["state"] == ("failed" if failed_input or source_changed else "complete")
+    assert sum("INSERT INTO content_chunk " in query for query, _ in statements) == (0 if source_changed else 2)
     assert not any(
         "DELETE FROM content_chunk" in query and params[-1] == 11
         for query, params in statements

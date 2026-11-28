@@ -1,4 +1,6 @@
+from office_engine.blocks import build, table_from_html
 from pathlib import Path
+import hashlib
 
 from crawlers.methods import curriculum_page
 from crawlers.methods.curriculum_page import (
@@ -6,6 +8,35 @@ from crawlers.methods.curriculum_page import (
     CurriculumCrawler,
     CurriculumDocumentConfig,
 )
+
+
+def test_same_url_pdf_with_appended_2027_page_reparses_all_years(monkeypatch,tmp_path):
+    """Use real PDF bytes and the native parser; never change the live source."""
+    import pymupdf
+    def pdf(years):
+        with pymupdf.open() as doc:
+            for year in years:
+                page=doc.new_page()
+                page.insert_text((40,50),f'{year}학년도 입학자 적용',fontname='korea',fontsize=16)
+                page.insert_text((40,90),'교육과정표 테스트 전공필수 과목명 학점 학기 및 이수구분 안내',fontname='korea',fontsize=12)
+            return doc.tobytes()
+    old,new=pdf([2025,2026]),pdf([2025,2026,2027])
+    payload={'data':old};path=tmp_path/'curriculum.pdf'
+    crawler=CurriculumCrawler(CurriculumConfig('test_curriculum','테스트학과 교과과정표','테스트학과',
+        'https://example.test','https://example.test/curriculum.pdf','https://example.test/curriculum',path))
+    def download(document):document.cache_path.write_bytes(payload['data']);return document.cache_path
+    monkeypatch.setattr(crawler,'_download_document',download)
+    actual_parse=curriculum_page.parse;calls=[]
+    def parse(file):calls.append(file);return actual_parse(file)
+    monkeypatch.setattr(curriculum_page,'parse',parse)
+    assert len(crawler.crawling())==2
+    payload['data']=new
+    result=crawler.crawling()
+    assert len(calls)==2 and len(result)==3
+    assert [item['extra']['curriculum']['admission_year_start'] for item in result]==[2025,2026,2027]
+    assert [item['replace_by_source'] for item in result]==[True,False,False]
+    assert all(item['extra']['source_sha256']==hashlib.sha256(new).hexdigest() for item in result)
+    assert len(crawler.crawling())==3 and len(calls)==2
 
 
 def test_multiple_curriculum_documents_are_kept_in_one_source(monkeypatch, tmp_path):
@@ -114,6 +145,10 @@ def test_unchanged_curriculum_pdf_reuses_parse_cache(monkeypatch, tmp_path):
     document_hash = crawler._file_sha256(cache_path)
     assert document_hash is not None
     crawler._store_parse_cache(cache_path, document_hash, parsed)
+    assert crawler._load_parse_cache(cache_path, document_hash) is None
+    for item in parsed['years']:
+        item['document']=build([{'kind':'table','table':table_from_html('<table><tr><th>과목</th><th>학점</th></tr><tr><td>프로그래밍</td><td>3</td></tr></table>')}])
+    crawler._store_parse_cache(cache_path, document_hash, parsed)
 
     def fail_if_parsed(_path):
         raise AssertionError("unchanged PDF must reuse its parse cache")
@@ -202,6 +237,8 @@ def test_only_changed_pdf_is_parsed_in_multi_document_source(monkeypatch, tmp_pa
     }
     unchanged_hash = crawler._file_sha256(unchanged_path)
     assert unchanged_hash is not None
+    for item in cached_parse['years']:
+        item['document']=build([{'kind':'text','text':item.get('markdown_table','')}])
     crawler._store_parse_cache(unchanged_path, unchanged_hash, cached_parse)
 
     def download(document):

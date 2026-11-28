@@ -86,7 +86,7 @@ def test_real_sql_isolation_revision_import_turn_atomicity_and_locks(monkeypatch
                 await repository.get_conversation("a",body.id)
             # Real KNU -> real Node engine -> mocked provider -> real PostgreSQL,
             # including compaction persisted and reused on the next device/turn.
-            import interfaces.http.web.chat as chat
+            import interfaces.http.client.chat as chat
             from api.chat_context import CURRENT_TURN
             source_messages=[{"role":"user" if i%2==0 else "assistant","content":"가"*160} for i in range(40)]
             source_messages[0]["content"]="전공은 컴퓨터공학이고 장학금 안내를 원합니다."

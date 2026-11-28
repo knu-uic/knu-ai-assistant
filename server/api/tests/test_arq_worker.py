@@ -32,12 +32,12 @@ def test_crawl_progress_tracks_source_page_notice_and_attachment():
 
     source = progress["sources"]["cse"]
     page = source["pages"]["1"]
-    notice = page["notices"]["https://example.test/1"]
+    notice = progress["notices"]["https://example.test/1"]
     attachment = notice["attachments"]["guide.pdf"]
     assert source["discovered"] == 1
     assert source["processed"] == 1
     assert source["saved"] == 1
-    assert page["processed"] == 1
+    assert page["total"] == 1
     assert notice["document_id"] == 17
     assert attachment["status"] == "complete"
     assert attachment["size"] == 2048
@@ -67,8 +67,9 @@ def test_crawl_progress_tracks_source_page_notice_and_attachment():
         "discovered_increment": 1,
     })
     assert progress["discovered"] == 1
-    assert not progress["sources"]["cse"]["pages"]["None"]["notices"]
-    assert progress["sources"]["cse"]["pages"]["1"]["notices"]["https://example.test/1"]["queue_order"] == 1
+    assert len(progress["notices"]) == 1
+    assert all("notices" not in p for p in progress["sources"]["cse"]["pages"].values())
+    assert progress["notices"]["https://example.test/1"]["queue_order"] == 1
 
 
 def test_crawl_queue_order_is_stable_across_pages_and_resume():
@@ -90,9 +91,9 @@ def test_crawl_queue_order_is_stable_across_pages_and_resume():
     _merge_crawl_progress(progress, first_page)
 
     pages = progress["sources"]["cse"]["pages"]
-    assert pages["1"]["notices"]["https://example.test/1"]["queue_order"] == 1
-    assert pages["1"]["notices"]["https://example.test/2"]["queue_order"] == 2
-    assert pages["2"]["notices"]["https://example.test/3"]["queue_order"] == 3
+    assert progress["notices"]["https://example.test/1"]["queue_order"] == 1
+    assert progress["notices"]["https://example.test/2"]["queue_order"] == 2
+    assert progress["notices"]["https://example.test/3"]["queue_order"] == 3
 
 
 def test_legacy_hwp_progress_is_restored_as_substeps(monkeypatch):
@@ -227,6 +228,7 @@ def test_notice_crawl_stop_is_a_clean_result(monkeypatch):
 
 
 def test_notice_crawl_pause_resumes_without_losing_progress(monkeypatch):
+    monkeypatch.setattr("db.document_jobs.unfinished_count", lambda: 0)
     writes = []
 
     class AsyncRedis:
@@ -235,6 +237,12 @@ def test_notice_crawl_pause_resumes_without_losing_progress(monkeypatch):
 
         async def delete(self, *_keys):
             pass
+
+        async def exists(self, _key):
+            return False
+
+        async def lindex(self, *_args):
+            return None
 
     class SyncRedis:
         pause_checks = 0
@@ -254,10 +262,12 @@ def test_notice_crawl_pause_resumes_without_losing_progress(monkeypatch):
             pass
 
     def run_ingest(_request, _redis, publish_progress, write_progress):
+        notice = {"event": "notice_status", "source_code": "main_notice", "status": "complete"}
+        publish_progress({**notice, "url": "https://example.test/first"})
         write_progress({"status": "paused", "phase": "paused"})
         write_progress({"status": "running", "phase": "details"})
-        publish_progress({"phase": "details", "processed_increment": 1})
-        return {"inserted": 1}
+        publish_progress({**notice, "url": "https://example.test/second"})
+        return {"inserted": 2}
 
     monkeypatch.setattr(arq_worker.redis_sync, "from_url", lambda _url: SyncRedis())
     monkeypatch.setattr(arq_worker, "save_crawl_progress", lambda _value: None)
@@ -265,14 +275,17 @@ def test_notice_crawl_pause_resumes_without_losing_progress(monkeypatch):
 
     result = asyncio.run(poll_notices({"redis": AsyncRedis(), "job_id": "manual"}, {}))
 
-    states = [__import__("json").loads(value)["status"] for value in writes]
-    assert result == {"inserted": 1}
-    assert "paused" in states
-    assert states[-1] == "complete"
-    assert __import__("json").loads(writes[-1])["processed"] == 1
+    snapshots = [__import__("json").loads(value) for value in writes]
+    assert result == {"inserted": 2, "pending_documents": 0}
+    paused = next(snapshot for snapshot in snapshots if snapshot["status"] == "paused")
+    assert paused["processed"] == 1
+    assert snapshots[-1]["status"] == "complete"
+    assert snapshots[-1]["processed"] == 2
+    assert set(snapshots[-1]["notices"]) == {"https://example.test/first", "https://example.test/second"}
 
 
 def test_retry_keeps_the_persisted_notice_list(monkeypatch):
+    monkeypatch.setattr("db.document_jobs.unfinished_count", lambda: 0)
     import copy
 
     request = {
@@ -342,9 +355,9 @@ def test_retry_keeps_the_persisted_notice_list(monkeypatch):
     asyncio.run(poll_notices({"redis": AsyncRedis(), "job_id": "resumed"}, request, True))
 
     running = next(value for value in snapshots if value["status"] == "running")
-    assert running["discovered"] == 18
-    assert running["processed"] == 2
-    assert running["sources"]["cse_notice"]["pages"]["1"]["notices"][
+    assert running["discovered"] == 1
+    assert running["processed"] == 0
+    assert running["notices"][
         "https://example.test/1"
     ]["title"] == "복원할 공지"
 
@@ -361,7 +374,6 @@ def test_scheduled_poll_uses_recent_seven_day_scope(monkeypatch):
         "start_page": 2,
         "end_page": 4,
         "recent_days": 7,
-        "refresh_outdated_extraction": True,
         "source_codes": ["cse_notice"],
     }
     monkeypatch.setattr(arq_worker, "load_settings", lambda: {
@@ -436,3 +448,85 @@ def test_keep_portal_session_persists_refreshed_state(monkeypatch):
 
     assert result == {"success": True}
     assert saved == [("20260001", {"cookies": ["fresh"]})]
+
+
+def test_exact_notice_callbacks_without_page_update_the_existing_row():
+    progress = {"sources": {"main": {"pages": {"1": {"page": 1, "notices": {
+        "url": {"url": "url", "status": "pending", "attachments": {}}
+    }}}}}}
+    for status in ("processing", "ready", "refining", "complete"):
+        _merge_crawl_progress(progress, {"event": "notice_status", "source_code": "main",
+            "url": "url", "page": None, "status": status})
+    assert progress["processed"] == progress["saved"] == progress["discovered"] == 1
+    pages = progress["sources"]["main"]["pages"]
+    assert list(pages) == ["1"]
+    assert progress["notices"]["url"]["status"] == "complete"
+    assert all("notices" not in p for p in pages.values())
+
+
+def test_old_duplicate_completed_and_ready_rows_are_reconciled():
+    snapshot = {"status": "complete", "processed": 0, "saved": 0, "sources": {"main": {
+        "pages": {"1": {"page": 1, "notices": {"url": {"status": "complete", "document_id": 42}}},
+                  "None": {"page": None, "notices": {"url": {"status": "ready"}}}}}}}
+    crawl_progress.normalize_notice_progress(snapshot)
+    assert snapshot["processed"] == snapshot["saved"] == snapshot["discovered"] == 1
+    pages = snapshot["sources"]["main"]["pages"]
+    assert snapshot["notices"]["url"]["document_id"] == 42
+    assert len(snapshot["notices"]) == 1
+    assert all("notices" not in p for p in pages.values())
+    crawl_progress.normalize_notice_progress(snapshot)
+    assert snapshot["processed"] == 1
+
+
+def test_url_identity_survives_unknown_and_changed_page_metadata():
+    progress = {}
+    _merge_crawl_progress(progress, {"event":"notice_status","source_code":"main","url":"url","page":None,"status":"processing"})
+    state = progress["notices"]["url"]
+    for page in (1, None, 2, None):
+        _merge_crawl_progress(progress, {"event":"notice_status","source_code":"main","url":"url","page":page,"status":"refining"})
+        assert progress["notices"]["url"] is state
+        assert len(progress["notices"]) == 1
+        assert progress["saved"] == 0  # Refinement is not a committed save.
+    assert "page" not in state
+    _merge_crawl_progress(progress, {"event":"notice_status","source_code":"main","url":"url","status":"complete","stage":"저장 완료"})
+    assert progress["saved"] == 1
+    for status in ("ready", "processing", "refining", None):
+        _merge_crawl_progress(progress, {"event":"notice_status","source_code":"main","url":"url","status":status,"stage":"늦게 도착한 대기"})
+        assert state["status"] == "complete" and state["stage"] == "저장 완료"
+    assert progress["processed"] == progress["discovered"] == 1
+
+
+def test_failed_url_can_retry_without_creating_another_state():
+    progress = {}
+    for status in ("processing", "failed", "processing", "complete"):
+        _merge_crawl_progress(progress, {"event":"notice_status","source_code":"main","url":"url","status":status})
+        assert len(progress["notices"]) == 1
+        assert progress["notices"]["url"]["status"] == status
+    assert progress["saved"] == 1 and progress["failed"] == 0
+
+
+def test_completed_attachment_resumes_notice_by_url_without_board_page(monkeypatch):
+    from db import document_jobs
+    monkeypatch.setattr(document_jobs,'pending_ids',lambda:[])
+    monkeypatch.setattr(document_jobs,'ready_notices',lambda:[('main_notice','https://example.test/notice')])
+    calls=[]
+    class Redis:
+        async def exists(self,key):return False
+        async def enqueue_job(self,*args,**kwargs):calls.append(args)
+    asyncio.run(arq_worker.dispatch_document_analysis({'redis':Redis()}))
+    assert calls==[('poll_notices',{'source_codes':['main_notice'],'notice_urls':['https://example.test/notice']})]
+
+
+def test_failed_subprocess_marks_current_notice_once_and_keeps_completed_attachments():
+    progress={'current_url':'active','notices':{},'sources':{},'failed':0}
+    for url,status in [('done','complete'),('active','refining'),('queued','pending')]:
+        _merge_crawl_progress(progress,{'event':'notice_status','source_code':'main','url':url,'status':status,'title':url})
+    progress['notices']['active']['attachments']={'a.pdf':{'name':'a.pdf','status':'complete'}}
+    for _ in range(2):
+        _merge_crawl_progress(progress,{'status':'failed','phase':'failed','error':'embedding rejected'})
+    assert progress['notices']['active']['status']=='failed'
+    assert progress['notices']['active']['error']=='embedding rejected'
+    assert progress['notices']['active']['attachments']['a.pdf']['status']=='complete'
+    assert progress['notices']['done']['status']=='complete'
+    assert progress['notices']['queued']['status']=='pending'
+    assert progress['failed']==1

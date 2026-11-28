@@ -1,0 +1,12 @@
+[package]
+name = "knu-hwp-reader"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+rhwp = { path = "build/upstream", default-features = false }
+serde_json = "1"
+encoding_rs = "0.8.35"
+
+[profile.release]
+strip = true

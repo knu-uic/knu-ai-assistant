@@ -137,6 +137,22 @@ def _wait_for_canvas_session(context, page: Page, lms_url: str, timeout: int) ->
     return False
 
 
+def reuse_portal_login(storage_state: dict, state_path: Path) -> bool:
+    """Try the university's LMS SSO redirect with an already verified portal session."""
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        try:
+            context = browser.new_context(storage_state=storage_state)
+            page = context.new_page()
+            page.goto(DEFAULT_LMS_URL, wait_until="domcontentloaded", timeout=15_000)
+            if not _wait_for_canvas_session(context, page, DEFAULT_LMS_URL, 8):
+                return False
+            context.storage_state(path=str(state_path))
+            return True
+        finally:
+            browser.close()
+
+
 def _login_with_credentials(
     *,
     url: str,
@@ -231,19 +247,19 @@ def _login_with_credentials(
                 # '새로운 액세스 토큰' 버튼 대기 및 클릭
                 page.wait_for_selector(".add_access_token_link", timeout=10000)
                 page.click(".add_access_token_link")
-                
+
                 # 목적 입력 대기 및 입력
                 page.wait_for_selector("#access_token_purpose", timeout=5000)
                 page.fill("#access_token_purpose", "KNU Student Assistant")
-                
+
                 # Generate Token 버튼 클릭
                 page.click("button.submit_button")
-                
+
                 # 생성된 토큰 스트링 대기 및 획득
                 page.wait_for_selector(".visible_token", timeout=10000)
                 token = page.locator(".visible_token").inner_text()
                 token = token.strip()
-                
+
                 if token:
                     token_path = state_path.parent / "lms_canvas_token.txt"
                     token_path.write_text(token, encoding="utf-8")

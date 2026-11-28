@@ -317,16 +317,11 @@ def sync_university_data(
     result: dict = {"portal": None, "lms": None}
     try:
         result["portal"] = run_portal_sync(
-            student_id,
-            storage_state=storage_state,
-            on_step=lambda stage: _set_sync_stage(student_id, stage),
-            initial_profile=portal_profile,
+            student_id, storage_state=storage_state,
+            on_step=lambda stage: _set_sync_stage(student_id, stage), initial_profile=portal_profile,
         )
         if not result["portal"].get("success"):
-            _set_portal_error(
-                student_id,
-                result["portal"].get("message") or "포털 데이터 동기화에 실패했습니다.",
-            )
+            _set_portal_error(student_id, result["portal"].get("message") or "포털 데이터 동기화에 실패했습니다.")
         try:
             result["lms"] = sync_lms_data(student_id, password)
         except Exception as error:

@@ -1,3 +1,10 @@
+import pytest
+
+@pytest.fixture(autouse=True)
+def isolate_editorial_reads(monkeypatch):
+    # These pipeline unit tests stub storage; editorial protection has separate database tests.
+    monkeypatch.setattr("db.documents.is_editorial_protected", lambda url: False)
+
 def test_time_based_archive_still_runs_when_crawl_returns_no_items(monkeypatch):
     import pipelines.ingest as ingest
 
@@ -29,15 +36,13 @@ def test_time_based_archive_still_runs_when_crawl_returns_no_items(monkeypatch):
     monkeypatch.setattr(
         ingest,
         "archive_documents",
-        lambda retention_months, protected_urls: archived.append(
-            (retention_months, protected_urls)
-        ),
+        lambda protected_urls: archived.append(protected_urls),
     )
     monkeypatch.setattr(ingest, "upsert_source", lambda **kwargs: 1)
 
     result = ingest.run_ingest()
 
-    assert archived == [(24, set())]
+    assert archived == [set()]
     assert result == {
         "crawled": 0,
         "inserted": 0,
@@ -47,7 +52,8 @@ def test_time_based_archive_still_runs_when_crawl_returns_no_items(monkeypatch):
     }
 
 
-def test_review_required_item_keeps_notice_and_original_assets_but_marks_review(monkeypatch):
+@pytest.mark.parametrize("embedding_failed", [False, True])
+def test_review_required_item_keeps_notice_and_original_assets_but_marks_review(monkeypatch, embedding_failed):
     import pipelines.ingest as ingest
 
     item = {
@@ -99,6 +105,7 @@ def test_review_required_item_keeps_notice_and_original_assets_but_marks_review(
         series_key = None
         periods = []
         audiences = []
+        audience = None
         application = None
         extraction_confidence = 0.5
 
@@ -107,12 +114,12 @@ def test_review_required_item_keeps_notice_and_original_assets_but_marks_review(
     monkeypatch.setattr(ingest, "insert_document", lambda **kwargs: 77)
     monkeypatch.setattr(ingest, "insert_assets", lambda notice_id, assets: inserted_assets.extend(assets))
     monkeypatch.setattr(ingest, "insert_chunks", lambda *args: None)
-    monkeypatch.setattr(ingest, "embed_document_chunks", lambda **kwargs: [])
+    monkeypatch.setattr(ingest, "embed_document_chunks", lambda **kwargs: [(0,"original table",None,"attachment","table.xlsx",{"_search_segments":[{"error":"context limit exceeded"}]})] if embedding_failed else [])
     monkeypatch.setattr(ingest, "clear_extraction_review", lambda url: (_ for _ in ()).throw(AssertionError("review must remain")))
 
     result = ingest.run_ingest()
 
-    assert reviewed == [(9, item)]
+    assert reviewed == [(9, item)] * (2 if embedding_failed else 1)
     assert result["review"] == 1
     assert result["inserted"] == 1
     assert inserted_assets == item["assets"]
@@ -164,6 +171,7 @@ def test_paged_notice_is_checkpointed_before_llm_refinement(monkeypatch):
         series_key = None
         periods = []
         audiences = []
+        audience = None
         application = None
         extraction_confidence = 0.9
 
@@ -261,6 +269,7 @@ def test_paged_notice_resumes_from_checkpoint_without_downloading_again(monkeypa
         series_key = None
         periods = []
         audiences = []
+        audience = None
         application = None
         extraction_confidence = 0.9
 
@@ -291,3 +300,22 @@ def test_paged_notice_resumes_from_checkpoint_without_downloading_again(monkeypa
 
     assert result["inserted"] == 1
     assert completed == [item["url"]]
+def test_document_resume_reads_stable_url_without_requiring_old_list_page(monkeypatch):
+    from pipelines import ingest
+    from unittest.mock import Mock
+    url = "https://example.test/old-notice"
+    item = {"url": url, "title": "Ready attachment"}
+    crawler = Mock()
+    crawler.crawl_detail.return_value = item
+    saved = []
+    monkeypatch.setattr("db.document_jobs.resume_notice", lambda url: None)
+    monkeypatch.setattr(ingest, "mark_crawl_url_stage", lambda *args: None)
+    checkpoints = {url: {"kind": "detail", "attachments": {}}}
+    result = list(ingest._resume_detail_urls(crawler, [url, "https://other.test"], checkpoints, saved.append,
+                                            pinned_urls={url}))
+    assert result == saved == [item]
+    crawler.crawling.assert_not_called()
+    assert crawler.crawl_detail.call_args.args == (url,)
+    assert crawler.crawl_detail.call_args.kwargs["detail_checkpoint"] == checkpoints[url]
+    assert crawler.crawl_detail.call_args.kwargs["is_pinned"]
+    assert ingest.CrawlOptions.from_value({"notice_urls": [url]}).notice_urls == (url,)

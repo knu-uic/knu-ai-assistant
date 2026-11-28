@@ -92,9 +92,9 @@ def portal_session_student_ids() -> list[str]:
         r.close()
 
 
-def delete_portal_session(student_id: str) -> None:
+def delete_school_sessions(student_id: str) -> None:
     r = _client()
     try:
-        r.delete(_portal_key(student_id))
+        r.delete(_portal_key(student_id), _key(f"portal:{student_id}"))
     finally:
         r.close()

@@ -78,6 +78,18 @@ def portal_student_id(principal: str) -> str | None:
     return student_id or None
 
 
+def portal_session_id(token: str, student_id: str) -> str | None:
+    """Get the signed session ID for this student. Credential reads also check revocation."""
+    try:
+        payload = jwt.decode(token, _secret(), algorithms=["HS256"])
+    except jwt.InvalidTokenError:
+        return None
+    session_id = payload.get("sid")
+    if payload.get("sub") == f"{_PORTAL_SUBJECT_PREFIX}{student_id}":
+        return session_id if isinstance(session_id, str) and session_id else None
+    return None
+
+
 def require_user(
     credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
 ) -> str:

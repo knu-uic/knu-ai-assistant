@@ -5,11 +5,7 @@ on:
   pull_request:
     paths:
       - 'server/manager/**'
-      - 'server/api/requirements.txt'
-      - 'server/api/model.py'
-      - 'server/api/process_lock.py'
-      - 'server/api/tests/test_process_lock.py'
-      - 'server/api/third_party/hwp2hwpx/**'
+      - 'server/api/**'
       - '.github/workflows/knu-native-development.yml'
 
 permissions:
@@ -22,7 +18,7 @@ jobs:
       matrix:
         os: [macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     defaults:
       run:
         working-directory: server/manager
@@ -31,6 +27,12 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22.23.1'
+      - name: Install LibreOffice (macOS)
+        if: runner.os == 'macOS'
+        run: brew install --cask libreoffice
+      - name: Install LibreOffice (Windows)
+        if: runner.os == 'Windows'
+        run: choco install libreoffice-fresh --yes --no-progress
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -53,8 +55,22 @@ jobs:
         with:
           path: server/manager/native-runtime/win32-x64
           key: ${{ steps.windows-native.outputs.cache-primary-key }}
-      - name: Cross-process Python inference lock
+      - name: Python inference lock and native recognizer ownership
         run: npm run check:python-native
+      - name: Native Office structure, chart data and picture overlays
+        run: npm run check:office-native
+      - name: HWP/HWPX native reader, original order and chunk provenance
+        run: npm run check:hwp-native
+      - name: Cache pinned Windows document model
+        if: runner.os == 'Windows'
+        uses: actions/cache@v4
+        with:
+          path: server/manager/.dev/document-model-smoke
+          key: knu-document-windows-v1-${{ hashFiles('server/api/parsers/mineru_runtime.py') }}
+      - name: Actual Windows CPU OCR and recognizer shutdown
+        if: runner.os == 'Windows'
+        timeout-minutes: 25
+        run: npm run check:document-model-native
       - name: Unit and TypeScript tests
         run: npm run check
       - name: Fresh database, live source, packaged tools, clean shutdown

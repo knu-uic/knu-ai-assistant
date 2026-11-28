@@ -5,6 +5,7 @@ from datetime import date, datetime
 from interfaces.http.schemas.notices import NoticeItem
 from interfaces.http.schemas.search import SearchResult
 from api.figures import related_figures
+from notice_deadlines import notice_today
 
 
 def _iso(x):
@@ -29,7 +30,7 @@ def _strlist(x) -> list[str]:
     return []
 
 
-def _deadline(end_date) -> tuple[str | None, str | None]:
+def _deadline(end_date, as_of: date | None = None) -> tuple[str | None, str | None]:
     if end_date is None:
         return None, None
     if isinstance(end_date, datetime):
@@ -41,7 +42,7 @@ def _deadline(end_date) -> tuple[str | None, str | None]:
             value = date.fromisoformat(str(end_date))
         except ValueError:
             return f"~ {end_date}", "accent"
-    remaining = (value - date.today()).days
+    remaining = (value - (as_of or notice_today())).days
     if remaining < 0:
         return "마감", "neutral"
     if remaining == 0:
@@ -53,13 +54,14 @@ def _deadline(end_date) -> tuple[str | None, str | None]:
     return f"~ {value.isoformat()}", "accent"
 
 
-def notice_from_list_row(row) -> NoticeItem:
+def notice_from_list_row(row, *, as_of: date | None = None) -> NoticeItem:
     (url, title, content, posted_at, start_date, end_date, category,
      target, _topics, _code, source_name, _kind, department, *rest) = row
     summary = rest[0] if rest else None
-    deadline_label, deadline_tone = _deadline(end_date)
+    deadline_label, deadline_tone = _deadline(end_date, as_of)
     return NoticeItem(
         url=url, title=title, content=content, summary=summary,
+        content_id=rest[1] if len(rest) > 1 else None,
         posted_at=_iso(posted_at), start_date=_iso(start_date), end_date=_iso(end_date),
         category=category, target=_strlist(target),
         source_name=source_name, department=department,

@@ -11,3 +11,4 @@ def test_health_returns_ok_and_min_app_version():
     assert body["status"] == "ok"
     # 기본값 — MIN_APP_VERSION env로 조절
     assert body["min_app_version"] == "1.0.0"
+    assert body["device_portal_todo"] is True

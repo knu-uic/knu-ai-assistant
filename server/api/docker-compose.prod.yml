@@ -31,7 +31,7 @@ services:
       context: .
       dockerfile: Dockerfile.api
     restart: "no"
-    command: python -m db.migrate
+    command: python -c "from db.schema import init_db; init_db()"
     env_file:
       - .env
     environment:
