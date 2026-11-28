@@ -4,20 +4,27 @@ import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import kotlinx.serialization.json.Json
+import kr.ac.kongju.knupick.data.DevicePortalUploadReceipt
+import kr.ac.kongju.knupick.data.DevicePortalUploadStore
 import kr.ac.kongju.knupick.data.SessionStore
 import java.security.KeyStore
+import java.security.MessageDigest
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
-/** Only the KNU JWT is persisted, encrypted by a non-exportable Android Keystore key. */
-class AndroidSessionStore(context: Context) : SessionStore {
+/** The KNU JWT is encrypted by a non-exportable Android Keystore key. */
+class AndroidSessionStore(private val context: Context) : SessionStore, DevicePortalUploadStore {
     private val prefs = context.getSharedPreferences("knu_pick_session", Context.MODE_PRIVATE)
     private val alias = "knu_pick_session_v1"
     override var serverUrl: String
-        get() = prefs.getString("server", null) ?: if (BuildConfig.DEBUG) "http://10.0.2.2:8000" else ""
-        set(value) { prefs.edit().putString("server", value).apply() }
+        get() = prefs.getString("server", null).orEmpty()
+        set(value) { synchronized(AndroidLmsBackground.accountGuard) {
+            if (value != serverUrl) AndroidLmsBackground.stop(context)
+            prefs.edit().putString("server", value).apply()
+        } }
     private fun key(): SecretKey {
         val keystore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
         (keystore.getKey(alias, null) as? SecretKey)?.let { return it }
@@ -37,11 +44,41 @@ class AndroidSessionStore(context: Context) : SessionStore {
                 String(cipher.doFinal(Base64.decode(parts[1], Base64.NO_WRAP)), Charsets.UTF_8)
             } catch (_: Exception) { prefs.edit().remove("token").apply(); null }
         }
-        set(value) {
-            if (value == null) { prefs.edit().remove("token").apply(); return }
+        set(value) { synchronized(AndroidLmsBackground.accountGuard) {
+            if (value == null) {
+                prefs.edit().remove("token").apply()
+                return
+            }
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.ENCRYPT_MODE, key())
             val encrypted = cipher.doFinal(value.toByteArray(Charsets.UTF_8))
             prefs.edit().putString("token", Base64.encodeToString(cipher.iv, Base64.NO_WRAP) + "." + Base64.encodeToString(encrypted, Base64.NO_WRAP)).apply()
+        } }
+
+    private fun uploadKey(server: String, student: String): String =
+        "portal_upload_v1_" + MessageDigest.getInstance("SHA-256")
+            .digest("$server\n$student".encodeToByteArray()).toHexString()
+
+    private fun reasoningKey(key: String) = "chat_reasoning_" + MessageDigest.getInstance("SHA-256")
+        .digest(key.encodeToByteArray()).toHexString()
+
+    override fun chatReasoning(key: String): String? = prefs.getString(reasoningKey(key), null)
+
+    override fun saveChatReasoning(key: String, effort: String?) {
+        prefs.edit().putString(reasoningKey(key), effort).apply()
+    }
+
+    override fun read(server: String, student: String): DevicePortalUploadReceipt? =
+        prefs.getString(uploadKey(server, student), null)?.let { stored ->
+            runCatching { Json.decodeFromString<DevicePortalUploadReceipt>(stored) }.getOrNull()
         }
+
+    override fun write(server: String, student: String, receipt: DevicePortalUploadReceipt) {
+        prefs.edit().putString(uploadKey(server, student),
+            Json.encodeToString(DevicePortalUploadReceipt.serializer(), receipt)).apply()
+    }
+
+    override fun clear(server: String, student: String) {
+        prefs.edit().remove(uploadKey(server, student)).apply()
+    }
 }

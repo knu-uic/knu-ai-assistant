@@ -4,4 +4,8 @@
     <base-config cleartextTrafficPermitted="true">
         <trust-anchors><certificates src="system" /></trust-anchors>
     </base-config>
+    <!-- Development only: trust the Caddy root installed by the device owner. -->
+    <debug-overrides>
+        <trust-anchors><certificates src="user" /></trust-anchors>
+    </debug-overrides>
 </network-security-config>

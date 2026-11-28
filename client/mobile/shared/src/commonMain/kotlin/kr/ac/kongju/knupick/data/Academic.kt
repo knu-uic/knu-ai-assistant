@@ -6,8 +6,78 @@ data class Lesson(val day: String, val period: String, val time: String, val nam
 data class WeekTimetableRow(val period: String, val time: String, val cells: List<Lesson?>)
 data class WeekTimetable(val days: List<String>, val rows: List<WeekTimetableRow>)
 data class TimetableBlock(val dayIndex: Int, val startRow: Int, val rowSpan: Int, val lesson: Lesson)
-data class CreditRow(val label: String, val standard: String, val taken: String, val deficit: String)
+data class CreditRow(val label: String, val standard: String, val taken: String, val deficit: String) {
+    val progress: Float?
+        get() {
+            val required = creditAmount(standard) ?: return null
+            val acquired = creditAmount(taken) ?: return null
+            return if (required > 0) (acquired / required).coerceIn(0.0, 1.0).toFloat() else null
+        }
+}
 data class GradeGrid(val title: String, val columns: List<String>, val rows: List<List<String>>)
+
+// The portal's course and summary grids use different official display forms.
+private fun normalizeGradeField(label: String, value: String): String {
+    val compact = value.filterNot(Char::isWhitespace)
+    return when (label) {
+        "학기" -> when (compact) {
+            "1", "1학기" -> "1학기"
+            "2", "2학기" -> "2학기"
+            else -> value
+        }
+        "이수구분" -> when (compact) {
+            "교필" -> "교양필수"
+            "교선" -> "교양선택"
+            "전필" -> "전공필수"
+            "전선" -> "전공선택"
+            "일선" -> "일반선택"
+            else -> value
+        }
+        else -> value
+    }
+}
+
+fun GradeGrid.latestSemesterFirst(): GradeGrid {
+    val yearIndex = columns.indexOfFirst { it == "년도" || it == "연도" }
+    val semesterIndex = columns.indexOf("학기")
+    if (yearIndex < 0 || semesterIndex < 0) return this
+    fun semesterOrder(row: List<String>): Int {
+        val term = normalizeGradeField("학기", row.getOrNull(semesterIndex).orEmpty()).filterNot(Char::isWhitespace)
+        return when {
+            "겨울" in term || "동계" in term -> 4
+            term == "2학기" -> 3
+            "여름" in term || "하계" in term -> 2
+            term == "1학기" -> 1
+            else -> 0
+        }
+    }
+    return copy(rows = rows.sortedWith(compareByDescending<List<String>> {
+        it.getOrNull(yearIndex)?.trim()?.toIntOrNull() ?: Int.MIN_VALUE
+    }.thenByDescending(::semesterOrder)))
+}
+
+/** Match official semester/category fields; never broaden missing criteria to all courses. */
+fun GradeGrid.courseGradesFor(group: GradeGrid, selectedRow: List<String>): GradeGrid {
+    fun empty() = copy(rows = emptyList())
+    if ("과목명" !in columns || "과목명" in group.columns) return empty()
+    val keys = when {
+        "학기" in group.columns -> listOf(listOf("년도", "연도"), listOf("학기"))
+        "이수구분" in group.columns -> listOf(listOf("이수구분"))
+        else -> return empty()
+    }
+    val whitespace = Regex("\\s+")
+    fun normalize(label: String, value: String) = normalizeGradeField(label, value).replace(whitespace, "")
+    val criteria = keys.map { names ->
+        val sourceIndex = group.columns.indexOfFirst { it in names }
+        val courseIndex = columns.indexOfFirst { it in names }
+        val wanted = selectedRow.getOrNull(sourceIndex)?.let { normalize(names.first(), it) }.orEmpty()
+        if (sourceIndex < 0 || courseIndex < 0 || wanted.isEmpty()) return empty()
+        Triple(courseIndex, names.first(), wanted)
+    }
+    return copy(rows = rows.filter { row ->
+        criteria.all { (index, label, wanted) -> row.getOrNull(index)?.let { normalize(label, it) } == wanted }
+    })
+}
 
 private fun JsonElement?.text(): String = (this as? JsonPrimitive)?.contentOrNull.orEmpty()
 
@@ -93,15 +163,26 @@ fun parseTimetable(data: JsonElement?): List<Lesson> {
     }
 }
 
+// Portal cells can include a parenthesized annotation, e.g. "37(-1)".
+// Keep that display text, but use the leading credit amount for arithmetic.
+private fun creditAmount(value: String): Double? = value.substringBefore('(').trim()
+    .toDoubleOrNull()?.takeIf { it.isFinite() && it >= 0 }
+
 fun parseCredits(data: JsonObject?): List<CreditRow> {
     val result = mutableListOf<CreditRow>()
     fun visit(node: JsonObject, path: List<String>) {
         if ("기준" in node || "취득" in node) {
             val standard = node["기준"].text().ifEmpty { "0" }
             val taken = node["취득"].text().ifEmpty { "0" }
-            val deficit = maxOf(0.0, (standard.toDoubleOrNull() ?: 0.0) - (taken.toDoubleOrNull() ?: 0.0))
+            val required = creditAmount(standard)
+            val acquired = creditAmount(taken)
+            val deficit = if (required != null && acquired != null) maxOf(0.0, required - acquired) else null
             result += CreditRow(path.joinToString(" · "), standard, taken,
-                if (deficit % 1.0 == 0.0) deficit.toInt().toString() else deficit.toString())
+                when {
+                    deficit == null -> "-"
+                    deficit % 1.0 == 0.0 -> deficit.toInt().toString()
+                    else -> deficit.toString()
+                })
         } else node.forEach { (key, value) -> if (value is JsonObject) visit(value, path + key) }
     }
     if (data != null) visit(data, emptyList())
@@ -111,6 +192,9 @@ fun parseCredits(data: JsonObject?): List<CreditRow> {
 fun parseGrades(data: JsonObject?): List<GradeGrid> =
     ((data?.get("grids") as? JsonObject)?.values ?: emptyList()).mapNotNull { raw ->
         val grid = raw as? JsonObject ?: return@mapNotNull null
-        GradeGrid(grid["title"].text(), (grid["columns"] as? JsonArray)?.map { it.text() }.orEmpty(),
-            (grid["rows"] as? JsonArray)?.mapNotNull { (it as? JsonArray)?.map { cell -> cell.text() } }.orEmpty())
+        val columns = (grid["columns"] as? JsonArray)?.map { it.text() }.orEmpty()
+        GradeGrid(grid["title"].text(), columns,
+            (grid["rows"] as? JsonArray)?.mapNotNull { (it as? JsonArray)?.mapIndexed { index, cell ->
+                normalizeGradeField(columns.getOrNull(index).orEmpty(), cell.text())
+            } }.orEmpty())
     }
