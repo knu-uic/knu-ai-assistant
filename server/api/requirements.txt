@@ -3,6 +3,7 @@ psycopg[binary,pool]
 pgvector
 fastapi
 uvicorn[standard]
+winloop==0.6.1; sys_platform == "win32"
 fastmcp==2.14.7
 python-dotenv
 pydantic
