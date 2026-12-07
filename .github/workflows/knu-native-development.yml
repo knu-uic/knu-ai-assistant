@@ -24,7 +24,9 @@ jobs:
         with:
           node-version: '22.23.1'
       - name: Install LibreOffice
-        run: brew install --cask libreoffice
+        run: |
+          brew update
+          brew install --cask libreoffice
 
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
