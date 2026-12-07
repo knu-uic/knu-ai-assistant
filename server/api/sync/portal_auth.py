@@ -8,7 +8,7 @@ import tempfile
 from pathlib import Path
 from threading import Lock
 
-from sync.common import DEFAULT_PORTAL_URL
+from sync.common import DEFAULT_PORTAL_URL, VISIBLE_KNUIS_BUTTON_SELECTOR
 
 _syncing_student_ids: set[str] = set()
 _sync_stage_by_student: dict[str, str] = {}
@@ -102,18 +102,12 @@ def _browser_context_options() -> dict:
 
 
 def _has_visible_system_button(page) -> bool:
-    selectors = (
-        'img[id="frmsystem_s.imgsys1"]',
-        'img[alt="통합정보시스템"]',
-    )
     for frame in page.frames:
-        for selector in selectors:
-            try:
-                locator = frame.locator(selector)
-                if locator.count() > 0 and locator.first.is_visible():
-                    return True
-            except Exception:
-                continue
+        try:
+            if frame.locator(VISIBLE_KNUIS_BUTTON_SELECTOR).count():
+                return True
+        except Exception:
+            continue
     return False
 
 

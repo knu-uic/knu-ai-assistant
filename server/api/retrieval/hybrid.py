@@ -16,8 +16,11 @@ from db.keyword_search import normalize_keywords
 from embedding.embed import embed_query
 from retrieval.evidence import SCORE_FIELDS, compact_source, original_table_reference
 from retrieval.evidence_budget import safe_prefix, whole_chunk_page
+from retrieval.overlapping_evidence import merge_overlapping_evidence
 from retrieval.rerank import rerank_scores
 from adapters.knu_spreadsheets import workbook_catalog
+
+_PREVIEW_CHARS = 800
 
 def detail_arguments(row):
     """Expose a verified hit scope; the model can choose another valid range."""
@@ -212,6 +215,9 @@ def search_documents(query=None, keywords=None, *, content_type="all", content_i
         departments=departments, categories=categories, grades=grades, status=status, time_scope=time_scope,
         student_levels=student_levels,enrollment_statuses=enrollment_statuses,
         year=year)
+    if meta['ranking_method'] == 'rerank':
+        merge_budget = max_chars if document is not None else min(max_chars, _PREVIEW_CHARS)
+        ranked = merge_overlapping_evidence(ranked, merge_budget)
     base = {**meta, "query": query, "keywords": terms, "content_type": content_type,
             'keyword_match': 'any', "offset": offset, "text_budget": max_chars}
     if document is not None:
@@ -250,9 +256,9 @@ def search_documents(query=None, keywords=None, *, content_type="all", content_i
         available = remaining - len(title)
         summary = safe_prefix(row['summary'] or '', min(500, available)) if first else ''
         available -= len(summary)
-        preview = safe_prefix(row['content'], min(800, available))
+        preview = safe_prefix(row['content'], min(_PREVIEW_CHARS, available))
         # Do not consume a row solely because the page's remaining budget is low.
-        if not preview and row['content'] and available < min(800, len(row['content'])):
+        if not preview and row['content'] and available < min(_PREVIEW_CHARS, len(row['content'])):
             break
         available -= len(preview)
         excerpt = safe_prefix(str(row.get('keyword_excerpt') or ''), min(270, available)) if first else ''
