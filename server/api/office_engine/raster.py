@@ -12,6 +12,8 @@ def preserve(data, mime='image/png', filename='', context=''):
 
 
 def read(data, filename, root, recognize, parse_table):
+    from parsers.mineru_layout import list_blocks, text_structure
+
     with Image.open(io.BytesIO(data)) as source:
         if source.width*source.height>25_000_000:
             raise ValueError('문서 이미지 해상도가 너무 큽니다.')
@@ -23,7 +25,7 @@ def read(data, filename, root, recognize, parse_table):
     blocks=[];figures=[];assets=[]
     failures=result.get('region_failures',[])
     errors=[f"MinerU {failure['kind']} region {failure['block_index']+1}: {failure['reason']}" for failure in failures]
-    for index,raw in enumerate(result['blocks']):
+    for raw in list_blocks(result['blocks']):
         kind=raw['type'];content=raw.get('content') or ''
         box=[float(v)*(image.width if i%2==0 else image.height) for i,v in enumerate(raw['bbox'])]
         if not all(math.isfinite(v) for v in box) or not(0<=box[0]<box[2]<=image.width and 0<=box[1]<box[3]<=image.height):
@@ -46,7 +48,7 @@ def read(data, filename, root, recognize, parse_table):
                 'mime_type':'image/png','sha256':sha,'width':crop.width,'height':crop.height,'analysis':analysis,'figure':figure})
             blocks.append({'kind':'picture','text':'','bbox':box,'figure':figure,'image':{'sha256':sha,'number':number,'filename':path.name}})
         elif content.strip():
-            blocks.append({'kind':'text','text':content,'bbox':box})
+            blocks.append({'kind':'text','text':content,'bbox':box,**text_structure(raw)})
         elif kind not in {'list','equation_block'}:
             errors.append('Empty MinerU '+kind+' region.')
     from .blocks import build

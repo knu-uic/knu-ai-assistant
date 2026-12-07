@@ -4,13 +4,99 @@ import io
 
 from embedding.embed import chunk_text, prepare_document_chunks
 from embedding.ollama import OllamaEmbeddings
+from embedding.search_inputs import _block_projections
 from extractors.atomic_blocks import atomic_ranges, chunk_ranges
 from extractors.source_document import build_document
+from office_engine.blocks import build, table_from_html
 
 
 TABLE = ('<table><tr><td rowspan="2">대상</td><td>졸업자</td><td>졸업예정자</td></tr>'
          + ''.join(f'<tr><td>항목{i}</td><td>{i}명</td><td>{i+1}명</td></tr>' for i in range(30))
          + '</table>')
+
+
+def test_paragraph_merging_preserves_sections_table_rows_and_source_offsets():
+    body = build([
+        {'kind': 'text', 'text': '신청 안내', 'text_role': 'heading'},
+        {'kind': 'text', 'text': '아래 순서로 등록합니다.', 'text_role': 'paragraph', 'section_id': 1},
+        {'kind': 'text', 'text': '포털에서 신청서를 제출하세요.' * 8, 'text_role': 'paragraph', 'section_id': 1},
+        {'kind': 'table', 'table': table_from_html('<table><tr><th>항목</th></tr><tr><td>신청</td></tr></table>')},
+        {'kind': 'text', 'text': '등록 마감일입니다.', 'text_role': 'paragraph', 'section_id': 1},
+        {'kind': 'text', 'text': '다음 섹션 첫 문단입니다.', 'text_role': 'paragraph', 'section_id': 2},
+    ])
+    separate = prepare_document_chunks('공지', body, chunk_size=420, chunk_overlap=0, paragraph_min_chars=0)
+    merged = prepare_document_chunks('공지', body, chunk_size=420, chunk_overlap=0, paragraph_min_chars=100)
+    assert len(separate) == len(merged) + 1
+    assert [p for chunk in separate for p in _block_projections(chunk) if p['source']['kind'] == 'table_row'] == [
+        p for chunk in merged for p in _block_projections(chunk) if p['source']['kind'] == 'table_row']
+    joined = [chunk for chunk in merged if chunk[4].get('search_unit') == 'merged_paragraphs']
+    assert len(joined) == 1
+    chunk = joined[0]
+    segments = _block_projections(chunk)
+    assert len(segments) == 1 and segments[0]['embedding_text'] == chunk[1]
+    offset = chunk[4]['content_offset']
+    for source in chunk[4]['spans']:
+        assert chunk[1][offset + source['start']:offset + source['end']] == body['text'][source['source_start']:source['source_end']]
+
+
+def test_paragraph_mode_uses_sentence_boundaries_and_keeps_plain_text_list_gaps():
+    sentence = '가' * 240 + '.'
+    oversized = '나' * 430 + '。'
+    chunks = prepare_document_chunks('', sentence+' '+oversized+'\n\n3등 강아지\n \n5등 사자',
+                                     chunk_size=420, chunk_overlap=0, paragraph_min_chars=0)
+    assert [chunk[1] for chunk in chunks] == [sentence, oversized, '3등 강아지', '5등 사자']
+
+
+def test_plain_web_body_merges_short_adjacent_paragraphs_without_section_metadata():
+    evidence = '2. 전과생\n\n2.3.(화) 오후 5시'
+    long_paragraph = '가' * 390
+    text = evidence + '\n\n' + long_paragraph + '\n\n' + '다른 안내'
+    body = build([{'kind': 'text', 'text': text}])
+    for source in (body, text):
+        chunks = prepare_document_chunks('', source, chunk_size=420, chunk_overlap=0, paragraph_min_chars=100)
+        assert [chunk[1] for chunk in chunks] == [evidence + '\n\n' + long_paragraph, '다른 안내']
+        assert [part['embedding_text'] for part in _block_projections(chunks[0])] == [chunks[0][1]]
+
+    over_limit = '가' * 99 + '\n\n' + '나' * 320
+    chunks = prepare_document_chunks('', over_limit, chunk_size=420, chunk_overlap=0, paragraph_min_chars=100)
+    assert [len(chunk[1]) for chunk in chunks] == [99, 320]
+
+
+def test_presentation_packs_slide_prose_without_crossing_slides_or_table_rows():
+    first = '가' * 200
+    second = '나' * 200
+    last = '다' * 40
+    presentation = build([
+        {'kind': 'text', 'text': '안내', 'text_role': 'heading', 'slide_number': 1},
+        {'kind': 'text', 'text': '접수 일정', 'text_role': 'paragraph', 'section_id': 1, 'slide_number': 1},
+        {'kind': 'table', 'table': table_from_html('<table><tr><th>신청자</th></tr><tr><td>재학생</td></tr></table>'),
+         'slide_number': 1},
+        {'kind': 'text', 'text': first, 'text_role': 'paragraph', 'section_id': 2, 'slide_number': 2},
+        {'kind': 'text', 'text': second, 'text_role': 'paragraph', 'section_id': 3, 'slide_number': 2},
+        {'kind': 'text', 'text': last, 'text_role': 'paragraph', 'section_id': 3, 'slide_number': 2},
+    ], filename='안내.pptx')
+    attachment = [{'name': '안내.pptx', 'document': presentation}]
+    chunks = prepare_document_chunks('', '', attachment, chunk_size=420, chunk_overlap=0, paragraph_min_chars=100)
+    prose = [chunk for chunk in chunks if chunk[4].get('search_unit') == 'slide_text']
+    assert [(chunk[4]['slide_number'], chunk[1]) for chunk in prose] == [
+        (1, '안내\n\n접수 일정'), (2, first + '\n\n' + second), (2, last)]
+    assert all([part['embedding_text'] for part in _block_projections(chunk)] == [chunk[1]] for chunk in prose)
+    assert [part['content'] for chunk in chunks for part in _block_projections(chunk)
+            if part['source']['kind'] == 'table_row'] == ['신청자', '재학생']
+
+
+def test_explicit_ocr_list_uses_layout_and_splits_only_at_item_boundaries():
+    from parsers.mineru_layout import list_blocks, text_structure
+
+    first = '1등 ' + '곰' * 240
+    second = '5등 ' + '사자' * 120
+    children = [{'type': 'text', 'bbox': [0.1, 0.2, 0.9, 0.3], 'content': first},
+                {'type': 'text', 'bbox': [0.1, 0.5, 0.9, 0.6], 'content': second}]
+    assert list_blocks(children) == children
+    grouped, = list_blocks([{'type': 'list', 'bbox': [0, 0, 1, 1]}, *children])
+    body = build([{'kind': 'text', 'text': grouped['content'], **text_structure(grouped)}])
+    chunks = prepare_document_chunks('', body, chunk_size=420, chunk_overlap=0, paragraph_min_chars=0)
+    assert [chunk[1] for chunk in chunks] == [first, second]
 
 
 

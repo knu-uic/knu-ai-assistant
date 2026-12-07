@@ -147,6 +147,21 @@ def test_body_table_preserves_merged_nested_cells_and_source_order():
     assert any(body[start:end].count('<table>') == 2 for start, end in ranges)
 
 
+def test_body_document_keeps_native_paragraph_list_and_section_boundaries():
+    crawler = BoardNoticeCrawler(_config())
+    soup = BeautifulSoup('''<div class="view-con"><h2>제목</h2>
+        <p>안내<br>다음 줄</p><p>신청 방법</p>
+        <ol><li>첫 항목</li><li>두 번째 항목</li></ol>
+        <section><p>별도 섹션</p><table><tr><td><img src="/a.png"></td></tr></table></section></div>''', 'html.parser')
+    inline = {'[본문 그림 1]': [{'kind': 'figure', 'image': {'number': 1}}]}
+    heading, first, second, items, separate, table, figure = crawler._body_document(soup, inline)['blocks']
+    assert heading['text_role'] == 'heading'
+    assert first['text'] == '안내\n다음 줄'
+    assert first['section_id'] == second['section_id'] != separate['section_id']
+    assert items['text_role'] == 'list' and items['list_item_ends'][-1] == len(items['text'])
+    assert table['kind'] == 'table' and figure['image']['number'] == 1
+
+
 def test_inline_body_image_keeps_dom_position_context_and_figure_contract(monkeypatch):
     import crawlers.methods.board_notice as board_notice
 

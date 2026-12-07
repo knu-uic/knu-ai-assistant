@@ -91,6 +91,9 @@ def source_units(document):
             start=len(value);value+=block['text']
             span = {'block_id':block['id'],'order':block['order'],'kind':block['kind'],'origin':block['origin'],
                 'start':start,'end':len(value),'source_start':block['start'],**{k:block[k] for k in LOCATION_KEYS if k in block}}
+            span.update({key: block[key] for key in ('text_role', 'section_id', 'list_item_ends') if key in block})
+            if block.get('extraction_method') == 'mineru_ocr' or block.get('parent_image_sha256'):
+                span.setdefault('text_role', 'ocr')
             if block.get('table') is not None:
                 span['table_rows']=table_rows(block['table'])
                 span['table_caption']=block['table'].get('caption','')

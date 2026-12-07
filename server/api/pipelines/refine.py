@@ -98,10 +98,11 @@ def _user_prompt(item: dict) -> str:
 ## periods
 - 독자가 행동해야 하는 대표 일정 하나만 출력한다. 관련 일정이 없으면 빈 배열로 둔다.
 - 신청·응모·참가 등록 또는 서류 제출 기한이 있으면 그 일정이 우선이다. 접수가 여러 차수면 마지막으로 공지된 차수를 선택하고, 그 차수의 시작일과 마감일을 사용한다.
+- 신청 방법만 있고 시작일과 마감일이 모두 없으면 신청 일정은 생략한다. 다른 대표 일정의 날짜가 있으면 해당 일정의 kind를 사용하며, 날짜가 있는 대표 일정이 없으면 periods=[]를 출력한다.
 - 심사·선별·결과 발표가 뒤에 있어도 신청·제출의 마감일은 그대로 사용한다. 주최 측이 진행하는 심사·선별은 서류 제출로 분류하지 않는다.
 - 신청·제출 없이 참여하는 행사는 행사 시작일과 종료일을 사용한다. 하루짜리 행사로 명시되면 시작일과 종료일을 같은 날짜로 출력한다.
-- 신청·제출·행사가 없으면 공지의 주된 일정(예: 납부, 결과 발표)이 명시된 경우에만 선택한다.
-- starts_on과 ends_on은 yyyy-mm-dd 형식이며 없는 쪽은 null이다.
+- 날짜가 있는 신청·제출·행사 일정이 없으면 공지의 주된 일정(예: 납부, 결과 발표)에 날짜가 명시된 경우에만 선택한다.
+- starts_on과 ends_on은 yyyy-mm-dd 형식이며 없는 쪽만 null이다. 두 날짜가 모두 null인 항목은 넣지 않는다.
 - 마감일만 명시된 경우 ends_on에 넣고 starts_on은 null로 둔다. 종료일이 없으면 다른 일정의 날짜로 채우지 않는다.
 - 선택한 일정의 실제 원문 문장 source_text를 포함한다.
 - 원문에 연도가 없어 게시연도로 해석한 경우 inferred_year=true로 둔다.
@@ -469,8 +470,14 @@ def _invoke_with_retry(model, system_msg: SystemMessage, item: dict) -> Refineme
                 out = model.invoke([system_msg, HumanMessage(content=_user_prompt(item) + correction)])
                 return RefinementSchema.model_validate(out.model_dump() if hasattr(out,'model_dump') else out)
         except _RETRYABLE_EXC as e:
-            if isinstance(e,(ValidationError,RefineOutputError,OutputParserException)):
-                correction = "\n이전 출력은 스키마 검증에 실패했습니다. 모든 필수 필드를 포함하고 grades는 문자열이 아닌 1~4의 정수 배열로 출력하세요. 오류: " + str(e)[:1200]
+            if isinstance(e, ValidationError):
+                issues = "\n".join(
+                    f"- {'.'.join(map(str, issue['loc'])) or '응답 전체'}: {issue['msg']}"
+                    for issue in e.errors(include_url=False, include_context=False, include_input=False)
+                )
+                correction = "\n아래 검증 오류를 바로잡고 JSON 전체를 다시 출력하세요.\n" + issues[:1200]
+            elif isinstance(e, (RefineOutputError, OutputParserException)):
+                correction = "\n이전 응답을 스키마에 맞는 JSON으로 읽을 수 없었습니다. 모든 필수 필드를 포함한 JSON 객체 하나를 출력하세요."
             if attempt == _MAX_ATTEMPTS:
                 print(f"  ⚠️ refine 실패 [{item.get('url')}] — {type(e).__name__}: {e}")
                 return None

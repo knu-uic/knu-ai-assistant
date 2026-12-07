@@ -62,6 +62,20 @@ def test_native_pdf_keeps_original_text_merged_cells_and_picture(monkeypatch, tm
     assert (asset['width'], asset['height']) == (400, 280)
     assert asset['analysis']['engine'] == 'source_image'
 
+def test_layout_table_rectangles_use_html_cells(monkeypatch, tmp_path):
+    content = content_with_picture()
+    content['blocks'][1]['cells'] = [[0, 30, 200, 60], [0, 60, 100, 160]]
+    monkeypatch.setattr(pdf_engine, 'extract_page', lambda *_args, **_kwargs: content)
+    result = pdf_document.analyze_pdf(pdf_bytes(), 'source.pdf', assets_root=tmp_path)
+
+    table_block = result['document']['blocks'][1]
+    assert table_block['bbox'] == [0, 30, 200, 160]
+    assert table_block['page_start'] == 1
+    assert [(c['text'], c['rowspan'], c['colspan']) for c in table_block['table']['cells']] == [
+        ('Semester', 1, 2), ('2026', 2, 1), ('3', 1, 1), ('4', 1, 1)
+    ]
+
+
 def test_layout_table_overlap_and_full_page_picture_never_reach_vlm(monkeypatch):
     boxes=[{'boxclass':'table','x0':10,'y0':10,'x1':490,'y1':290,
             'table':{'html':'<table><tr><td>source</td></tr></table>','row_count':1,'col_count':1}},
