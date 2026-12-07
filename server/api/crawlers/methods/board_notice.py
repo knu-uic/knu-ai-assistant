@@ -305,11 +305,15 @@ class BoardNoticeCrawler:
         줄바꿈으로 보존한다. 링크는 RAG와 Manager 양쪽에서 목적지를 잃지 않도록
         Markdown 링크로 남긴다.
         """
+        from extractors.html_body import clean_body_text
+
+        node, render = self._body_renderer(soup, selector)
+        return clean_body_text(render(node))
+
+    def _body_renderer(self, soup: BeautifulSoup, selector: str):
         node = soup.select_one(selector)
         if node is None:
             node = soup.select_one(".view-con, .artclView, .board-view-content, .view-content")
-        if node is None:
-            return ""
 
         inline_number = 0
         inline_sources: set[str] = set()
@@ -377,11 +381,14 @@ class BoardNoticeCrawler:
                 return f"\n{content.strip()}\n"
             return content
 
-        text = render(node).replace("\r", "")
-        text = re.sub(r"[ \t]+\n", "\n", text)
-        text = re.sub(r"\n[ \t]+", "\n", text)
-        text = re.sub(r"\n{3,}", "\n\n", text)
-        return text.strip()
+        return node, render
+
+    def _body_document(self, soup, inline_blocks):
+        from extractors.html_body import html_body_blocks
+        from office_engine.blocks import build
+
+        node, render = self._body_renderer(soup, self.config.body_selector)
+        return build(html_body_blocks(node, render, inline_blocks), format_name='html')
 
     def _save_image_asset(
         self,
@@ -1139,24 +1146,7 @@ class BoardNoticeCrawler:
                                "extra": {"parentAttachment": "__body__", "figure": child_figure,
                                          "analysis": child_analysis, "width": derived.get("width"), "height": derived.get("height")}})
                 order += 1
-        from office_engine.blocks import build,table_from_html
-        body_blocks=[];remaining=body_source_with_markers
-        def append_body_text(value):
-            if not value.strip():return
-            if '<table' not in value:
-                body_blocks.append({'kind':'text','text':value.strip()});return
-            for node in BeautifulSoup(value,'html.parser').contents:
-                if getattr(node,'name',None)=='table':body_blocks.append({'kind':'table','table':table_from_html(str(node))})
-                else:
-                    text=node.get_text() if hasattr(node,'get_text') else str(node)
-                    if text.strip():body_blocks.append({'kind':'text','text':text.strip()})
-        for marker,blocks in inline_blocks.items():
-            before,separator,after=remaining.partition(marker)
-            if not separator:continue
-            append_body_text(before)
-            body_blocks.extend(blocks);remaining=after
-        append_body_text(remaining)
-        body_document=build(body_blocks,format_name='html')
+        body_document = self._body_document(soup, inline_blocks)
         body_content=body_document['text']
 
         content_parts = [body_content] if body_content else []

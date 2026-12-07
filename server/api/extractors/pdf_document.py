@@ -68,9 +68,14 @@ def read_page(pdf, number, filename, digest, assets_root, *, structure, figure_o
     root = page_root(assets_root, digest)
     for index, block in enumerate(content['blocks']):
         if block['kind'] == 'table':
-            parts.append({'kind':'table','table':block if block.get('cells') else table_from_html(block['html']),'bbox':block['bbox'],'bbox_unit':'pdf_points'})
+            cells = block.get('cells') or []
+            # PyMuPDF4LLM can return cell rectangles here. Its HTML carries
+            # the text and merged-cell structure when no normalized grid exists.
+            table = block if cells and isinstance(cells[0], dict) else table_from_html(block['html'])
+            parts.append({'kind':'table','table':table,'bbox':block['bbox'],'bbox_unit':'pdf_points'})
         elif block['kind'] == 'text':
-            parts.append({'kind':'text','text':block['text'],'bbox':block['bbox'],'bbox_unit':'pdf_points'})
+            parts.append({'kind':'text','text':block['text'],'bbox':block['bbox'],'bbox_unit':'pdf_points',
+                          **{key: block[key] for key in ('text_role', 'list_item_ends') if key in block}})
         elif block.get('excluded'):
             result.setdefault('skippedRegions', []).append({'bbox':block['bbox'],'reason':block['excluded']})
         else:

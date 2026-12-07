@@ -47,6 +47,58 @@ def test_freshness_expires_at_one_hour(monkeypatch):
     assert not todo_refresh.is_fresh(None)
 
 
+def test_portal_report_board_clicks_visible_system_button(monkeypatch):
+    from playwright.sync_api import Error, sync_playwright
+
+    knuis_url = "https://knuis-s.kongju.ac.kr/test-portal"
+    portal = """
+        <img alt="통합정보시스템" style="display:none">
+        <img alt="통합정보시스템" hidden>
+        <img id="frmsystem_s.imgsys1" alt="통합정보시스템" width="64" height="64"
+             onclick="window.open('https://knuis-s.kongju.ac.kr/test-portal')">
+    """
+    roster = """
+        <script>
+            window.L_USER_ID = 'test-student';
+            window.L_YYYY = 2026;
+            window.L_SHTM = 2;
+            window.Page00 = {G1: {Data: {OnCLICK() {}}}};
+            window.Webcrea = {
+                GetObjectById(id) {
+                    return id === 'G1' ? {arrData: {SUBJ_CD: []}} : {MSVDataParser() {}};
+                }
+            };
+        </script>
+    """
+    monkeypatch.setattr(portal_reports, "open_menu", lambda page, menu, **_: (
+        page.url == knuis_url and menu == "1000000086"
+    ))
+    with sync_playwright() as playwright:
+        try:
+            browser = playwright.chromium.launch()
+        except Error as error:
+            if "Executable doesn't exist" in str(error):
+                pytest.skip("Playwright Chromium is not installed")
+            raise
+        try:
+            context = browser.new_context()
+            context.route(portal_reports.DEFAULT_PORTAL_URL, lambda route: route.fulfill(
+                content_type="text/html", body=portal,
+            ))
+            context.route(knuis_url, lambda route: route.fulfill(
+                content_type="text/html",
+                body=f'<iframe id="LeftFrame" src="{portal_reports._ECLASS_URL}"></iframe>',
+            ))
+            context.route(portal_reports._ECLASS_URL, lambda route: route.fulfill(
+                content_type="text/html", body=roster,
+            ))
+            frame, loaded = portal_reports._open_report_board(context, "test-student")
+            assert frame.url == portal_reports._ECLASS_URL
+            assert loaded == {"student": "test-student", "year": 2026, "term": 2, "courses": []}
+        finally:
+            browser.close()
+
+
 @pytest.mark.parametrize("lms_age, report_age, expected_sources", [
     (1, 3_600_001, {"portal_reports"}),
     (1, None, {"portal_reports"}),

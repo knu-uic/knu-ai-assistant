@@ -18,6 +18,18 @@ def vector(cid, score=.5, kind='notice', text='M1 max 수리 방법', source=Non
             'attachment', '안내.pdf', 40, source or {'page_start': 2, 'page_count': 3}, cid)
 
 
+def passage(cid, parent_id, text, start, *, attachment_id=40, block_id='doc:1', source_kind='document_blocks'):
+    prefix = '[공지 제목: 모집 안내]\n'
+    source = {'kind': source_kind, 'block_id': block_id, 'parent_chunk_id': parent_id,
+              'content_offset': len(prefix), 'page_start': 2, 'page_end': 2, 'page_count': 3,
+              'spans': [{'kind': 'text', 'origin': 'extracted', 'block_id': block_id,
+                         'start': 5, 'end': 5 + len(text), 'source_start': start,
+                         'source_end': start + len(text), 'page_start': 2, 'page_end': 2}]}
+    row = list(vector(cid, text=prefix + text, source=source))
+    row[20] = attachment_id
+    return tuple(row)
+
+
 @pytest.fixture
 def adapters(monkeypatch):
     calls = {'embed': [], 'vectors': [], 'rerank': [], 'keywords': []}
@@ -181,6 +193,77 @@ def test_global_search_keeps_multiple_chunks_and_paginates_by_chunk(adapters, mo
     second = h.search_documents('질문', [], chunk_limit=4, offset=4)
     assert len(second['candidates'][0]['matched_chunks']) == 3 and second['next_offset'] is None
     assert first['total_candidates'] == 1 and first['ranked_chunk_count'] == 7
+
+
+def test_contained_evidence_frees_a_search_slot_and_keeps_its_rank(adapters, monkeypatch):
+    short = '휴학생도 지원 가능합니다.'
+    complete = short + ' 정규학기가 한 학기 이상 남아 있어야 합니다.'
+    first = passage(1, 1847, short, 4775)
+    second = passage(1, 1848, complete, 4775)
+    raw = [first, second, vector(2, text='다른 모집 근거'), vector(3, text='다음 페이지 근거')]
+    monkeypatch.setattr(h, 'search_chunks', lambda *_a, **_k: raw)
+    monkeypatch.setattr(h, 'rerank_scores', lambda *_: [.99, .9, .8, .7])
+
+    result = h.search_documents('휴학생도 지원 가능해?', chunk_limit=2)
+
+    assert [c['content_id'] for c in result['candidates']] == [1, 2]
+    hit, = result['candidates'][0]['matched_chunks']
+    assert hit['matched_chunk'] == '[공지 제목: 모집 안내]\n' + complete
+    assert hit['source']['parent_chunk_ids'] == [1847, 1848]
+    assert hit['source']['block_id'] == 'doc:1'
+    assert hit['rerank_score'] == .99 and result['ranked_chunk_count'] == 3
+    assert first[21]['spans'][0]['source_end'] == 4775 + len(short)
+    following = h.search_documents('휴학생도 지원 가능해?', chunk_limit=2, offset=result['next_offset'])
+    assert [c['content_id'] for c in following['candidates']] == [3]
+
+
+def test_scoped_overlap_is_joined_in_source_order_with_its_page_reference(adapters, monkeypatch):
+    text = '지원서는 신청 기간 내 이메일로 보내야 합니다.'
+    right = passage(1, 20, text[14:], 114)
+    left = passage(1, 10, text[:9], 100)
+    bridge = passage(1, 15, text[5:20], 105)
+    neighboring = passage(1, 21, '별개의 다음 원문 구절', 150)
+    monkeypatch.setattr(h, 'get_stored_document', lambda *_a, **_k: {
+        'content_id': 1, 'source_kind': 'notice', 'title': '모집 안내', 'url': 'https://school/1',
+        'figures': [], 'attachments': [],
+    })
+    monkeypatch.setattr(h, 'search_chunks', lambda *_a, **_k: [right, left, bridge, neighboring])
+    monkeypatch.setattr(h, 'rerank_scores', lambda *_: [.99, .9, .8, .7])
+
+    page = h.search_documents('신청 방법', content_id=1, limit=1)
+
+    hit, = page['evidence_chunks']
+    assert hit['content'] == '[공지 제목: 모집 안내]\n' + text
+    assert hit['source']['parent_chunk_ids'] == [10, 15, 20]
+    assert hit['source_ref'] == 'knu:read:1/40/p2-2'
+    assert page['ranked_segment_count'] == 2 and page['next_offset'] == 1
+    following = h.search_documents('신청 방법', content_id=1, limit=1, offset=page['next_offset'])
+    assert following['evidence_chunks'][0]['content'].endswith('별개의 다음 원문 구절')
+    assert following['next_offset'] is None
+
+
+@pytest.mark.parametrize('case', ['other_file', 'other_block', 'table', 'disagreement', 'preview_budget'])
+def test_evidence_with_distinct_sources_or_unfit_union_remains_separate(adapters, monkeypatch, case):
+    raw = [passage(1, 10, '원문 겹치는 구절', 100)]
+    text = '겹치는 구절과 뒷부분'
+    params = {}
+    if case == 'other_file':
+        params['attachment_id'] = 41
+    elif case == 'other_block':
+        params['block_id'] = 'doc:2'
+    elif case == 'table':
+        params['source_kind'] = 'table_row'
+    elif case == 'disagreement':
+        text = '다른 내용임과 뒷부분'
+    elif case == 'preview_budget':
+        text += '뒷부분' * 263
+    raw.append(passage(1, 11, text, 103, **params))
+    monkeypatch.setattr(h, 'search_chunks', lambda *_a, **_k: raw)
+
+    result = h.search_documents('안내', chunk_limit=2)
+
+    assert len(result['candidates'][0]['matched_chunks']) == 2
+    assert result['ranked_chunk_count'] == 2
 
 
 def test_six_documents_can_be_returned_with_default_five_target(adapters, monkeypatch):

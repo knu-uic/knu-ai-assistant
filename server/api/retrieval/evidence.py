@@ -22,7 +22,8 @@ def compact_source(source: dict) -> dict:
     keys = {"asset_id", "filename", "page_start", "page_end", "slide_number", "sheet_name",
             "cell_range", "source_url", "download_url", "page_basis", "pagination_status",
             "page_count", "slide_count", "count_status", "table_id", "row", "row_start", "row_end",
-            "table_row_count", "row_basis", "context_rows", "parent_chunk_id", "embedding_status", "header_basis", "content_scope",
+            "table_row_count", "row_basis", "context_rows", "parent_chunk_id", "parent_chunk_ids",
+            "embedding_status", "header_basis", "content_scope",
             "parent_table_id", "row_lookup_supported", "search_unit", "block_id",
             "page_lookup_supported", "page_image_supported"}
     return {key: value for key, value in source.items() if key in keys and value is not None}

@@ -218,6 +218,37 @@ def test_repeated_invalid_output_keeps_item_out_of_saved_results(monkeypatch):
     assert model.calls==refine_module._MAX_ATTEMPTS
 
 
+def test_undated_application_is_omitted_and_retry_names_the_period_error(monkeypatch):
+    payload = {'summary': 'TA 장학생 모집', 'category': '장학', 'audience': empty_audience()}
+    notice = {'title': 'TA 장학생 모집', 'url': 'https://test/ta', 'content': '신청서를 이메일로 제출'}
+    invalid = {**payload, 'periods': [{'kind': 'application', 'source_text': notice['content']}]}
+    correction_prompts = []
+    retry_responses = iter([invalid, {**payload, 'periods': []}])
+
+    class Model:
+        def with_structured_output(self, *args, **kwargs):
+            return self
+
+        def batch(self, prompts, **kwargs):
+            assert '신청 방법만 있고 시작일과 마감일이 모두 없으면 신청 일정은 생략한다' in prompts[0][1].content
+            return [invalid]
+
+        def invoke(self, messages):
+            correction_prompts.append(messages[1].content)
+            return next(retry_responses)
+
+    monkeypatch.setattr(refine_module, 'get_refine_llm', Model)
+    monkeypatch.setattr(refine_module.time, 'sleep', lambda _: None)
+
+    result = refine_module.refine([notice])[0][0]
+    assert result.category == '장학'
+    assert result.periods == []
+    assert result.content == notice['content']
+    assert len(correction_prompts) == 2
+    assert 'periods.0' in correction_prompts[1]
+    assert '원문에 두 날짜가 모두 없으면 해당 일정을 생략하세요' in correction_prompts[1]
+
+
 
 def test_year_adjustment_does_not_invert_cross_year_period():
     from notice_metadata import NormalizedAudience
