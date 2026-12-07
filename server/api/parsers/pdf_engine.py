@@ -143,6 +143,7 @@ def _exclude_pictures(pictures,tables,width,height,errors):
 def _extract_mineru_page(document,index,*,recognizer=None):
     import math
     from PIL import Image
+    from parsers.mineru_layout import list_blocks, text_structure
     page=document[index];width,height=page.rect.width,page.rect.height
     scale=min(OCR_DPI/72,math.sqrt(24_000_000/max(1,width*height)))
     import pymupdf
@@ -150,7 +151,7 @@ def _extract_mineru_page(document,index,*,recognizer=None):
     image=Image.frombytes('RGB',(pixmap.width,pixmap.height),pixmap.samples)
     result=(recognizer or _runtime().extract)(image)
     blocks=[];tables=[];pictures=[];errors=[]
-    for raw in result['blocks']:
+    for raw in list_blocks(result['blocks']):
         bounds=[float(v)*(width if i%2==0 else height) for i,v in enumerate(raw['bbox'])]
         if not all(math.isfinite(v) for v in bounds) or not(0<=bounds[0]<bounds[2]<=width and 0<=bounds[1]<bounds[3]<=height):
             raise ValueError('MinerU 영역 좌표가 유효하지 않습니다.')
@@ -167,7 +168,8 @@ def _extract_mineru_page(document,index,*,recognizer=None):
         elif kind in {'image','chart','image_block'}:
             item={'kind':'picture','bbox':bounds,'text':'','position':len(blocks)};pictures.append(item)
         elif text.strip():
-            item={'kind':'text','role':kind,'bbox':bounds,'text':text,'html':'<ocr>\n'+escape(text,quote=False)+'\n</ocr>'}
+            item={'kind':'text','role':kind,'bbox':bounds,'text':text,
+                  'html':'<ocr>\n'+escape(text,quote=False)+'\n</ocr>',**text_structure(raw)}
         else:
             errors.append(f'Empty MinerU {kind} region.');continue
         blocks.append(item)

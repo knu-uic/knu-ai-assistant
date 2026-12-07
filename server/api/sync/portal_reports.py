@@ -5,7 +5,7 @@ from time import monotonic
 
 from playwright.sync_api import Error as PlaywrightError, sync_playwright
 
-from sync.common import DEFAULT_PORTAL_URL
+from sync.common import DEFAULT_PORTAL_URL, VISIBLE_KNUIS_BUTTON_SELECTOR
 from sync.knuis_sync import open_menu, wait_and_click_in_any_frame
 from sync.portal_auth import PortalLoginRejected, _browser_context_options, _has_visible_system_button
 
@@ -76,7 +76,7 @@ def _open_report_board(context, student_id: str):
         if _has_visible_system_button(page):
             with context.expect_page(timeout=15_000) as popup:
                 if not wait_and_click_in_any_frame(
-                    page, 'img[id="frmsystem_s.imgsys1"], img[alt="통합정보시스템"]', timeout_sec=4,
+                    page, VISIBLE_KNUIS_BUTTON_SELECTOR, timeout_sec=4,
                 ):
                     raise RuntimeError("Cannot enter KNUIS")
             page = popup.value

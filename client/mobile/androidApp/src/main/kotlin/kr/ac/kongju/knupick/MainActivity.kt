@@ -279,7 +279,6 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         val viewModel = pickViewModel
-        viewModel.portal.attach(this)
         AndroidLmsBackground.openFromNotification(this, intent, viewModel.controller, ::openUrl)
         viewModel.noticeAlerts.open(intent)?.let(viewModel.controller::openPushedNotice)
         setContent {
@@ -411,6 +410,8 @@ class MainActivity : ComponentActivity() {
                     },
                 ))
         }
+        // Set up Compose before mounting the WebView from an existing portal session.
+        viewModel.portal.attach(this)
     }
     override fun onStart() {
         super.onStart()

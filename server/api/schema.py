@@ -53,7 +53,7 @@ class NoticePeriodSchema(BaseModel):
     @model_validator(mode='after')
     def ordered(self):
         if self.starts_on is None and self.ends_on is None:
-            raise ValueError('일정에는 시작일 또는 종료일이 필요합니다.')
+            raise ValueError('일정에는 시작일 또는 종료일이 필요합니다. 원문에 두 날짜가 모두 없으면 해당 일정을 생략하세요.')
         if self.starts_on and self.ends_on and self.ends_on < self.starts_on:
             raise ValueError('종료일은 시작일 이후여야 합니다.')
         return self
@@ -84,7 +84,7 @@ class RefinementSchema(BaseModel):
     periods: list[NoticePeriodSchema] = Field(
         default_factory=list,
         max_length=1,
-        description="대표 일정 0~1건. 마지막 신청·제출 차수를 우선하고 신청 없이 참여하는 행사는 행사 일정을 사용한다.",
+        description="날짜가 있는 대표 일정 0~1건. 신청·제출 날짜가 모두 없으면 해당 일정을 생략한다. 다른 대표 일정도 없으면 빈 배열을 사용한다.",
     )
     audience: NormalizedAudience = Field(description="정규화 대상. grades는 문자열이 아닌 정수 배열이며, 학과·재학 상태는 허용된 코드만 사용한다.")
 

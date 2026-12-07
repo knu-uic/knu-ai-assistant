@@ -6,6 +6,9 @@ from urllib.parse import urljoin
 
 DEFAULT_LMS_URL = "https://knulms.kongju.ac.kr"
 DEFAULT_PORTAL_URL = "https://portal.kongju.ac.kr/index.jsp"
+VISIBLE_KNUIS_BUTTON_SELECTOR = (
+    'img[id="frmsystem_s.imgsys1"]:visible, img[alt="통합정보시스템"]:visible'
+)
 DEFAULT_STATE_PATH = ".secrets/lms_storage_state.json"
 DEFAULT_CURRENT_USER_PATH = ".secrets/lms_current_user.json"
 DEFAULT_DEBUG_DIR = ".secrets/lms_login_debug"
@@ -39,6 +42,7 @@ def canvas_token_path(state_path: Path) -> Path:
 __all__ = [
     "DEFAULT_LMS_URL",
     "DEFAULT_PORTAL_URL",
+    "VISIBLE_KNUIS_BUTTON_SELECTOR",
     "DEFAULT_STATE_PATH",
     "DEFAULT_CURRENT_USER_PATH",
     "DEFAULT_DEBUG_DIR",

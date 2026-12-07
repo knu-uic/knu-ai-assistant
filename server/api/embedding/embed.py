@@ -90,11 +90,13 @@ def prepare_document_chunks(
     chunk_size: int = CHUNK_SIZE,
     chunk_overlap: int = CHUNK_OVERLAP,
     include_provenance: bool = False,
+    paragraph_min_chars: int | None = None,
 ) -> list[tuple[int, str, str, str | None]]:
-    """문서 전체를 body/attachment 단위로 분리해 임베딩 입력을 만든다."""
+    """Prepare body and attachment inputs. None uses legacy windows; 0 keeps paragraphs separate."""
 
-    if include_provenance:
-        return _prepare_source_chunks(title, body_content, attachment_contents or [], chunk_size, chunk_overlap)
+    if include_provenance or paragraph_min_chars is not None:
+        return _prepare_source_chunks(title, body_content, attachment_contents or [], chunk_size, chunk_overlap,
+                                      paragraph_min_chars)
     attachment_contents = attachment_contents or []
 
     title = (title or "").strip()
@@ -177,11 +179,19 @@ def prepare_document_chunks(
     return results
 
 
-def _prepare_source_chunks(title, body, attachments, size, overlap):
-    from extractors.source_document import build_document, source_units
+def _prepare_source_chunks(title, body, attachments, size, overlap, paragraph_min_chars):
+    from embedding.paragraphs import paragraph_ranges, slide_ranges
+    from extractors.source_document import build_document, source_units, web_body_document
     if size < 1 or overlap < 0 or overlap >= size:
         raise ValueError("청크 크기는 양수이고 overlap은 청크 크기보다 작아야 합니다.")
-    body_document=body if isinstance(body,dict) else build_document(body or "", format_name="html")
+    if paragraph_min_chars is not None and (overlap or not 0 <= paragraph_min_chars < size):
+        raise ValueError("문단 청크는 중첩 없이 최대 길이보다 작은 병합 기준을 사용해야 합니다.")
+    if isinstance(body, dict):
+        body_document = body
+    elif paragraph_min_chars is not None:
+        body_document = web_body_document(body or "")
+    else:
+        body_document = build_document(body or "", format_name="html")
     body=body_document["text"]
     inputs = [("body", None, body_document)]
     for att in attachments:
@@ -197,8 +207,14 @@ def _prepare_source_chunks(title, body, attachments, size, overlap):
     result = []
     for kind, name, document in inputs:
         for text, source in source_units(document):
-            protected = atomic_ranges(text, source["spans"], whole=document.get("independent_figure", False))
-            for start, end in chunk_ranges(text, size, overlap, protected=protected):
+            if paragraph_min_chars and source.get('slide_number') is not None and not document.get('independent_figure'):
+                ranges = slide_ranges(text, source['spans'], size)
+            elif paragraph_min_chars is not None and not document.get("independent_figure"):
+                ranges = paragraph_ranges(text, source['spans'], size, paragraph_min_chars, web_body=kind == 'body')
+            else:
+                protected = atomic_ranges(text, source["spans"], whole=document.get("independent_figure", False))
+                ranges = ((start, end, None) for start, end in chunk_ranges(text, size, overlap, protected=protected))
+            for start, end, search_unit in ranges:
                 value = text[start:end]
                 if value.strip():
                     spans = []
@@ -216,6 +232,8 @@ def _prepare_source_chunks(title, body, attachments, size, overlap):
                             prefixes += marker + "\n"
                     prefix = (f"[공지 제목: {title.strip()}]\n" if title and title.strip() else "") + prefixes
                     metadata = {**source, "spans": spans, "content_offset": len(prefix), "content_length": len(value)}
+                    if search_unit is not None:
+                        metadata['search_unit'] = search_unit
                     starts = [s["page_start"] for s in spans if s.get("page_start") is not None]
                     ends = [s.get("page_end") or s["page_start"] for s in spans if s.get("page_start") is not None]
                     if document.get("format") not in {"ppt", "pptx"}:
@@ -228,16 +246,20 @@ def embed_document_chunks(
     title: str,
     body_content: str | dict,
     attachment_contents: list[dict] | None = None,
+    *,
+    paragraph_min_chars: int | None = None,
 ) -> list[tuple]:
     """원문 청크를 보존하고 런타임 모델로 검색용 입력을 임베딩한다."""
     settings = load_settings().get("embedding", {})
+    from embedding.paragraphs import PARAGRAPH_SIZE
     prepared = prepare_document_chunks(
         title,
         body_content,
         attachment_contents,
-        chunk_size=int(settings.get("chunk_size", CHUNK_SIZE)),
-        chunk_overlap=int(settings.get("chunk_overlap", CHUNK_OVERLAP)),
+        chunk_size=PARAGRAPH_SIZE if paragraph_min_chars is not None else int(settings.get("chunk_size", CHUNK_SIZE)),
+        chunk_overlap=0 if paragraph_min_chars is not None else int(settings.get("chunk_overlap", CHUNK_OVERLAP)),
         include_provenance=True,
+        paragraph_min_chars=paragraph_min_chars,
     )
     if not prepared:
         return []

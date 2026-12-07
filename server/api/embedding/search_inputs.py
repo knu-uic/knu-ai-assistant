@@ -325,6 +325,8 @@ def visible_text(text):
 
 def _block_projections(row):
     metadata=row[4];offset=metadata.get('content_offset',0);prefix=row[1][:offset];parts=[]
+    if metadata.get('search_unit') in {'merged_paragraphs', 'slide_text'}:
+        return [{'content': row[1], 'embedding_text': row[1], 'source': {'kind': 'document_blocks'}}]
     for span in metadata.get('spans',[]):
         if span.get('kind')=='table' and span.get('table_rows'):
             for number,value in enumerate(span['table_rows'],1):
