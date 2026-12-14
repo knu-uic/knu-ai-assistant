@@ -1,5 +1,10 @@
 # KNU PICK 모바일 — Android 우선
 
+[KNU PICK 0.2.0 서명 APK와 SHA-256](https://github.com/knu-uic/knu-ai-assistant/releases/tag/knu-pick-v0.2.0)
+
+공개 APK는 Android 8.0(API 26) 이상에서 설치할 수 있다. 첫 실행에서 운영자가 제공한 HTTPS 서버 주소를 입력한다.
+0.1.0 공개 APK에서 바로 업데이트할 수 있다. 관심 공지의 서버 푸시를 사용하는 운영 빌드에는 해당 환경의 Firebase 구성이 필요하다.
+
 Android Studio에서 이 `client/mobile` 폴더를 **Open** 한다. Kotlin Multiplatform(KMP)과
 Compose Multiplatform(CMP) 프로젝트이며 화면·상태·API 코드는 `shared/commonMain`,
 Android 실행·암호화 저장소는 `androidApp`에 있다. Android에서는 Jetpack Compose로
@@ -24,8 +29,8 @@ APK: `androidApp/build/outputs/apk/debug/androidApp-debug.apk`.
 Android 앱은 `SchoolSyncBrowser`의 Android WebView에서 학교 포털과 LMS에 직접
 로그인한다. 별도 동기화 Activity나 학교 화면을 열지 않고 Compose 화면 뒤에서 실행한다.
 포털과 LMS는 같은 학번·비밀번호를 사용하며 리다이렉트·새 창·학교 안내 알림도 내부에서
-처리한다. 포털 비밀번호를 KNU 서버에 보내지 않는다. 시간표·성적·졸업정보뿐 아니라
-Canvas 과목·과제·일정·공지와 LearningX 미수강 강의도 휴대폰에서 수집한다.
+처리한다. 이 휴대폰 수집 흐름에서 포털 비밀번호는 기기에 보관한다. 시간표·성적·졸업정보뿐 아니라
+Canvas 과목·과제·일정·공지와 LearningX 미수강 강의도 휴대폰에서 수집한다. 포털과 LMS를 함께 조회하고 준비된 학사 항목부터 화면에 반영한다.
 학교 포털의 새 창과 iframe을 처리하며, Webcrea 원본 데이터셋을 읽어 기존 API와
 같은 시간표·표·학점 구조로 변환한다. LMS는 학교의 Canvas/LearningX 읽기 API를 사용하며
 페이지가 나뉜 목록은 다음 페이지까지 확인한다.
@@ -45,7 +50,8 @@ KNU 서버 연결은 앱 사용 중과 앱 복귀 시 자동으로 시도한다.
 기기의 백업 제외 저장소에 저장한다. 로그아웃이나 서버 주소 변경 시 지운다.
 서버 확인용 학교 세션 증명은 메모리에서만 사용하며, 학교 쿠키는 WebView가 관리한다.
 
-수집한 값은 로그인 토큰에 연결된 학생 본인의 `/api/me/portal/device-data`에 반영한다.
+수집한 학적·시간표·성적·학점은 관측 시각과 함께 `/api/me/academic`에서 항목별로 병합한다.
+기존 서버와의 호환 경로 및 나머지 기기 포털 자료는 `/api/me/portal/device-data`를 사용한다.
 업로드가 실패하면 로컬 자료는 유지하고 다음 새로고침 또는 앱 복귀 시 재시도한다.
 서버의 빈 데이터나 LMS 완료 알림이 휴대폰 자료를 덮어쓰지 않는다. 일부 메뉴 수집이
 실패한 경우에는 이전에 저장한 해당 항목을 유지하고 실제 실패 항목을 표시한다.
@@ -76,7 +82,8 @@ Android의 LMS 과제·공지 자동 갱신은 WorkManager의 고유 주기 작�
 주기 작업과 기존 LMS 알림을 취소한다. 이 기능은 학교 측 푸시 등록이나 LearningX
 설치를 사용하지 않는다. 15분 실기기 동작과 실제 새 자료 알림 시험은 별도 검증 대상이다.
 
-LMS 메뉴는 **강의 목록**과 **할 일·공지**로 나뉜다. 과목을 선택하면
+LMS 메뉴에서 **강의 목록**, **할 일·공지**, **쪽지함**을 열 수 있다. 받은·보낸 쪽지의 읽음 상태와
+첨부를 확인하고, 과목 수신자를 선택해 쪽지를 보내거나 답장할 수 있다. 과목을 선택하면
 `AndroidLmsReader.courseContent`가 해당 학생 계정을 확인한 후 LearningX의
 `modules?include_detail=true`를 조회해 완료 여부와 관계없이 모든 주차·학습 항목을
 표시한다. LearningX 세션을 사용할 수 없으면 Canvas의 modules/items 읽기 API로
@@ -146,6 +153,9 @@ Debug 빌드만 로컬·사설 IP의 HTTP를 허용한다. 배포 빌드는 HTTP
 - 학교/개인 모델 AI 대화, 서버 대화 목록·이어쓰기·새 대화·삭제
 - 시간표, 취득학점, 성적 분포·누적 성적, 포털/LMS 재동기화
 - LMS 강의·학습 항목, 완료 표시·관심 강의 필터·KNU 목록에서 삭제
+- Canvas 과제 상세·파일 제출과 코멘트, 지원되는 클래식 퀴즈 응시·답안 저장·제출
+- 학기별 시간표, 강의·과제 마감과 개인 일정 및 할 일을 함께 보는 월간 캘린더
+- 포털 게시판·리포트 작업, 기간별 상담 내역과 취소 가능한 상담 신청 처리
 - 관심사, 개인 AI API 키 연결·모델 선택, Codex 외부 인증 흐름
 - 서버 주소 변경과 로그아웃
 
@@ -215,7 +225,7 @@ KNU PostgreSQL의 같은 대화에 저장됐다. 실제 시간표·취득학점�
 이 짧은 실제 대화 시험은 기기 간 맥락 유지 검증이며 긴 대화 요약을 강제로 발생시킨
 시험은 아니다. 요약 재사용·트랜잭션·충돌·재전송은 별도 일회용 PostgreSQL과 실제
 Node 엔진, 모의 모델을 조합한 자동 테스트로 검증했다.
-개인 유료 모델 호출·모바일 배포 서명은 아직 검증하지 않았다.
+0.2.0 릴리스에서는 0.1.0 공개 APK의 서명과 일치하는지 확인하고, 에뮬레이터에서 덮어써 설치한 뒤 앱을 실행했다.
 Manager 0.2.3은 이후 이 Mac에서 설치·서버 시작·종료와 기존 데이터 유지까지 검증했다.
 
 iOS 공통 코드 재사용을 위한 framework target은 `-PenableIos=true`로 켤 수 있지만,

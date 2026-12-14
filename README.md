@@ -3,6 +3,7 @@
 <p align="center"><strong>국립공주대학교의 공지, 시간표, 강의와 과제를 한곳에서.</strong></p>
 
 <p align="center">
+  <a href="#다운로드">다운로드</a> ·
   <a href="#실행-화면">실행 화면</a> ·
   <a href="#주요-기능">주요 기능</a> ·
   <a href="#구현-흐름">구현 흐름</a> ·
@@ -13,6 +14,13 @@
 학교 홈페이지와 학과 사이트에서는 공지를, 통합정보시스템에서는 시간표와 성적을, LearningX에서는 강의와 과제를 확인해야 합니다. KNU PICK은 이 자료를 한 앱에 모아 마감이 가까운 할 일을 보여주고, 공지나 교과과정에 관한 질문에는 확인할 수 있는 원본을 함께 제공합니다.
 
 **KNU PICK**은 학생이 사용하는 Android 앱입니다. **KNU Server Manager**는 운영자가 서버, 공지 수집, 검색 모델과 저장 데이터를 관리하는 데스크톱 앱입니다.
+
+## 다운로드
+
+| 앱 | 설치 파일 | 사용 환경 |
+| --- | --- | --- |
+| KNU PICK | [Android 0.2.0 릴리스](https://github.com/knu-uic/knu-ai-assistant/releases/tag/knu-pick-v0.2.0) | Android 8.0 이상. 설치 후 운영자가 제공한 HTTPS KNU 서버 주소를 입력합니다. |
+| KNU Server Manager | [macOS 0.4.0 릴리스](https://github.com/knu-uic/knu-ai-assistant/releases/tag/knu-server-v0.4.0) | Apple Silicon · macOS 14 이상. 설치 파일과 SHA-256 확인 방법은 릴리스 설명에 있습니다. |
 
 ## 실행 화면
 
@@ -29,7 +37,22 @@
   </tr>
 </table>
 
+<table>
+  <tr>
+    <td align="center"><strong>과제 상세와 파일 제출</strong></td>
+    <td align="center"><strong>LMS 쪽지함과 읽지 않은 쪽지</strong></td>
+    <td align="center"><strong>수업 마감과 개인 일정 캘린더</strong></td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/release-media/android-assignment.png" width="250" alt="과제 마감과 제출 상태, 과제 안내, 파일 첨부 및 제출 버튼"></td>
+    <td align="center"><img src="docs/release-media/android-inbox.png" width="250" alt="과목별 쪽지와 안 읽은 메시지 개수가 표시된 LMS 쪽지함"></td>
+    <td align="center"><img src="docs/release-media/android-calendar.png" width="250" alt="월간 캘린더에 함께 표시된 개인 일정과 LMS 과제 마감"></td>
+  </tr>
+</table>
+
 [▶ Android 앱 시연 영상 · MP4](docs/readme-media/knu-pick-demo.mp4) · 장학 공지를 골라 상세 화면을 엽니다.
+
+[모바일 프로그래밍 발표 슬라이드 · HTML](docs/knu-pick-mobile-class-slide.html) · HTML 파일을 내려받아 브라우저에서 열면 발표 자료와 시연을 볼 수 있습니다.
 
 <details>
 <summary>영상 미리보기</summary>
@@ -51,6 +74,8 @@
   </tr>
 </table>
 
+<img src="docs/release-media/manager-model-setup.png" width="560" alt="임베딩, 리랭커, 문서 인식 모델을 선택하고 설치 상태를 확인하는 서버매니저의 AI 모델 준비 화면">
+
 [▶ 서버매니저 시연 영상 · MP4](docs/readme-media/server-manager-demo.mp4) · 서버 상태를 확인하고 문서 검색 도구의 입력 스키마를 엽니다.
 
 <details>
@@ -65,11 +90,12 @@
 | 화면 | 할 수 있는 일 |
 | --- | --- |
 | **홈과 공지** | 학교·학과 공지를 검색하고 장학, 수강, 취업, 공모전 등으로 좁혀 봅니다. 관심 키워드와 학과·학년에 맞는 공지를 모아 보고, 마감일과 원문·첨부파일을 확인합니다. 관심 공지 알림도 설정할 수 있습니다. |
-| **할 일과 강의** | LMS 과제와 미수강 강의, 포털 리포트를 마감일과 함께 확인합니다. 과목별 주차 자료를 열고, 학교 설정이 허용하는 경우 강의 영상에서 10초 이동·누르는 동안 2배속·가로 전체화면을 사용합니다. |
-| **학사 정보** | 통합정보시스템에 연결해 시간표, 성적, 취득학점을 확인합니다. 대학생활 메뉴에서 교과과정과 학사 안내의 원본 자료도 열 수 있습니다. |
-| **상담** | 학과·지도/멘토 교수 목록을 보고, 그 외 교수는 이름으로 검색합니다. 신청은 백그라운드에서 전송되고 접수 결과는 알림으로 확인합니다. 기간별 포털 상담 내역에서 신청 내용과 답변을 읽습니다. |
+| **강의와 과제** | 수강 과목의 주차 자료·과제·공지와 포털 리포트를 확인합니다. Canvas에서 허용한 과제는 파일을 제출하고 제출 코멘트를 남길 수 있습니다. 지원되는 클래식 퀴즈는 답안 저장과 제출까지 앱에서 할 수 있습니다. |
+| **LMS 쪽지** | 받은 쪽지와 보낸 쪽지, 읽지 않은 메시지를 확인합니다. 수강 과목에서 수신자를 찾아 쪽지를 작성하거나 답장하고 첨부를 엽니다. |
+| **학사와 일정** | 학기별 시간표·성적·취득학점을 확인합니다. 월간 캘린더에는 강의·과제 마감과 포털 리포트, 기기에 저장한 개인 일정 및 할 일이 함께 표시됩니다. 대학생활 메뉴에서 교과과정·학사 안내 원본을 열 수 있습니다. |
+| **상담** | 학과·지도/멘토 교수에게 상담을 신청하거나 교수 이름으로 검색합니다. 기간별 내역에서 신청 내용·답변을 확인하고 취소 가능한 신청은 학교 포털에서 취소할 수 있습니다. |
 | **AI 채팅** | 서버에서 제공하는 학교 모델이나 개인 Codex 계정, OpenAI·Gemini API 키로 질문합니다. 공지·과제·강의 제목을 누르면 해당 상세 화면으로 이동할 수 있습니다. 답변이 완성되면 도구 사용 기록은 접혀서 표시되며, 대화를 다시 열어도 조회 과정과 답변을 확인할 수 있습니다. |
-| **서버 운영** | macOS 매니저에서 API와 작업 워커를 실행하고, 게시판별 수집 범위·주기와 처리 모델을 설정합니다. 공지 본문·첨부 추출 결과·저장 용량을 검수하고, 로그와 도구 입력 스키마를 확인합니다. |
+| **서버 운영** | macOS 매니저에서 API와 작업 워커를 실행하고 게시판별 수집 범위·주기를 설정합니다. 관리형 LibreOffice를 준비하고 임베딩·리랭커·문서 인식 모델의 설치 상태와 다운로드 진행률을 확인할 수 있습니다. |
 
 AI 채팅에서는 **“장학금 신청에 필요한 서류가 뭐야?”**, **“이번 주에 남은 과제랑 강의 알려줘”**, **“내 입학년도 기준 전공필수 과목이 뭐야?”**처럼 물어볼 수 있습니다.
 
@@ -87,7 +113,7 @@ AI 채팅에서는 **“장학금 신청에 필요한 서류가 뭐야?”**, **
 
 Android 화면은 Kotlin과 Compose Multiplatform으로 만들었습니다. 앱을 열면 저장된 홈을 먼저 보여주고, 통합정보시스템은 백그라운드 WebView에서 연결을 준비합니다. 시간표·성적·상담처럼 포털을 사용하는 메뉴는 같은 로그인 세션의 Webcrea 탭을 필요한 시점에 재사용합니다.
 
-LMS는 Canvas 읽기 API와 LearningX를 사용합니다. Android WorkManager는 과제와 공지 갱신을 15분 간격으로 예약하며 실제 실행 시점은 기기의 네트워크와 절전 상태에 따라 달라집니다. 상담 내역은 사용자가 조회할 때 가져오며, 마지막 조회 결과와 상담 내용을 학생별 기기 캐시에 저장합니다.
+앱은 포털과 LMS를 백그라운드에서 함께 조회하고 준비된 자료부터 표시합니다. 학적·시간표·성적·취득학점은 데이터 항목별 조회 시각으로 KNU 서버와 맞춥니다. Android WorkManager는 LMS의 주기 갱신을 15분 간격으로 예약하며 실제 실행 시점은 기기의 네트워크와 절전 상태에 따라 달라집니다. 상담은 사용자가 조회할 때 가져오고 마지막 조회 결과를 학생별 기기 캐시에 저장합니다.
 
 기기에서 자동 재연결에 쓰는 인증 정보와 학사 캐시는 Android Keystore 키로 암호화합니다. 웹·앱 채팅의 서버 재인증에는 학번별로 암호화하고 보관 기한을 둔 별도의 학교 자격 증명을 사용할 수 있습니다.
 
@@ -115,13 +141,11 @@ Tauri·Rust와 TypeScript로 만든 데스크톱 앱이 PostgreSQL·Redis·FastA
 
 | 대상 | 상태 |
 | --- | --- |
-| **KNU PICK Android** | 실기기에서 실행 중 · Android 8.0(API 26) 이상 |
-| **KNU Server Manager macOS** | macOS에서 실행 중 |
+| **KNU PICK Android** | 공개 배포 · Android 8.0(API 26) 이상 |
+| **KNU Server Manager macOS** | 공개 배포 · Apple Silicon · macOS 14 이상 |
 | **KNU Server Manager Windows** | **개발 중** · 네이티브 실행과 패키징 작업 진행 |
 | **KNU Server Manager Linux** | **개발 중** |
 | **KNU PICK 웹** | **개발 중** · React/Vite 기반 개발 화면 |
-
-웹과 Windows·Linux 개발 소스는 [dev 브랜치](https://github.com/knu-uic/knu-ai-assistant/tree/dev)에 있습니다.
 
 외부 데스크톱 클라이언트에서는 [Codmes KNU 플러그인](https://github.com/knu-uic/codmes-plugin-knu)으로 같은 KNU MCP에 연결할 수 있습니다.
 

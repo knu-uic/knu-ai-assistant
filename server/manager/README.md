@@ -349,6 +349,14 @@ npm run bundle
 
 ## 배포 상태
 
+### 0.4.0
+
+[KNU Server Manager 0.4.0 설치본](https://github.com/knu-uic/knu-ai-assistant/releases/tag/knu-server-v0.4.0)
+
+- 첫 실행에서 KNU용 LibreOffice 25.8.7.2를 검증하고 앱 데이터 폴더에 준비한다.
+- BGE-M3, BGE Reranker v2 M3, MinerU 모델을 선택해 설치하고 모델별 다운로드 상태를 확인할 수 있다.
+- KNU PICK 0.2.0의 항목별 학사 동기화와 학사 변경 이벤트를 지원한다. 기존 설치에서 서버를 올리면 마이그레이션 049가 적용된다.
+
 ### 0.2.3
 
 - `client/`·`server/` 구조에 맞춘 API 탐색과 독립 실행 번들 경로.
@@ -366,8 +374,7 @@ npm run bundle
 
 기존 `.venv`·외부 PostgreSQL·Redis 방식은 `KNU_LEGACY_DEV=1`로 남겨 둔다.
 기본 개발 모드는 `setup:dev`로 준비한 실행 도구와 최신 소스/별도 데이터를 쓴다.
-`npm run bundle`은 위 도구를 포함하는 독립 실행형이다. `build-native-runtime.sh`는
-macOS용이다. 다른 데스크톱 플랫폼의 개발 소스는 dev 브랜치에 있다.
+`npm run bundle`은 위 도구를 포함하는 독립 실행형이다. `build-native-runtime.sh`는 macOS용이다.
 
 초기 사용자용 배포는 macOS 14 이상을 대상으로 한다.
 `knu-server-vX.Y.Z` tag를 push하면 `KNU Server Manager macOS release`
