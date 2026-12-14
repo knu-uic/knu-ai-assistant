@@ -5,7 +5,7 @@ import {crawlSourceTree,bindCrawlSourceTree} from './crawl-source-tree';
 import { fitDocumentTables } from "./table-fit";
 import { mountNoticeSelection } from "./notice-selection";
 import { CrawlNotifications } from "./crawl-notifications";
-import { bindServerPower, serverOperation, updatePowerUI } from "./server-lifecycle";
+import { bindServerPower, serverOperation, updatePowerUI, type OfficeSetup } from "./server-lifecycle";
 import { consoleIcon, refreshButton } from "./console-ui";
 import { mountToolCatalog } from "./tool-catalog";
 import { mountNetworkSettings, type NetworkStatus, type NetworkSettings } from "./network-settings";
@@ -14,8 +14,9 @@ import { noticeMetadataMarkup } from "./notice-metadata";
 import { canonicalCrawlRun } from "./crawl-progress";
 import { collectionState, noticeAction, bindNoticeDownloads, collectionStep, noticeTitle, bindNoticeOriginals, noticeDeleteButton, bindNoticeDeletes, storedNoticeActions } from "./notice-action";
 import { invoke } from "@tauri-apps/api/core";
-import { bindModelProvider } from "./model-providers";
-import { modelSettingsMarkup } from "./model-settings";
+import { bindModelProvider, updateProviderStatus } from "./model-providers";
+import { bindModelTabs, modelSettingsMarkup, stoppedModelSettingsMarkup, type ModelTab } from "./model-settings";
+import { documentModelPath, ensureModelServer, openModelSetup, shouldShowModelSetup, type DocumentModelStatus } from "./model-setup";
 import { bindModelReasoning } from "./model-reasoning";
 import { bindAnimatedDetails } from "./disclosure";
 import { bindSettingsPopups, settingsPopup } from "./settings-popup";
@@ -31,7 +32,7 @@ import "./console-theme.css";
 import "./notice-list.css";
 import "./notice-detail.css";
 
-type Runtime = { operation?:"idle"|"starting"|"stopping"; operation_message?:string; operation_error?:string|null; running:boolean; api_running:boolean; worker_running:boolean; database_running:boolean; redis_running:boolean; deployment_mode:"standalone"|"development"|"native-development"; data_root:string; url:string; admin_token:string; server_root:string; python_path:string; logs:string[] };
+type Runtime = { office_setup?:OfficeSetup|null; model_setup?:"first_launch"|"available"|null; operation?:"idle"|"starting"|"stopping"; operation_message?:string; operation_error?:string|null; running:boolean; api_running:boolean; worker_running:boolean; database_running:boolean; redis_running:boolean; deployment_mode:"standalone"|"development"|"native-development"; data_root:string; url:string; admin_token:string; server_root:string; python_path:string; logs:string[] };
 type Notice = { id:number; title:string; url:string; source:string; category:string; posted_at:string|null; extraction_version:string|null; embedding_models:string[]; archived_at:string|null; storage_bytes:number; editorial?:{status:string;published_version:number|null} };
 type NoticeRegistryItem = { url:string; title:string; source:string; source_code:string; posted_at:string|null; status:string; stage:string|null; collectable?:boolean; collection_scope?:'source'|'notice'; analysis_state?:string };
 type Asset = { id:number; kind:string; filename:string|null; source_url:string; storage_path:string|null; mime_type:string|null; extracted_text:string|null; extra?:any };
@@ -44,8 +45,9 @@ type DatabaseTable = { name:string; label:string; group:string; description:stri
 let runtime: Runtime;
 let codexLoginTimer: number | null = null;
 let viewPollTimer: number | null = null;
-type CollectionSection = "data" | "academic" | "accounts" | "schema" | "crawl" | "model";
+type CollectionSection = "data" | "academic" | "accounts" | "schema" | "crawl";
 let activeCollectionSection: CollectionSection = "data";
+let activeModelTab: ModelTab = "embedding";
 const noticeCardState:NoticeCardState={scopes:[],departments:[],categories:[]};
 const academicCardState:AcademicCardState={documentType:"curriculum",departments:[]};
 let expandedProgressNotice = "";
@@ -99,28 +101,159 @@ function enableCornerResize(dialog:HTMLDialogElement){type ResizeState={pointerI
 function shell(){
   app.classList.add("server-console");
   app.innerHTML=`<aside><div class="brand"><span class="mark">K</span><div><strong>KNU Server</strong><small>Independent Manager</small></div></div>
-    <nav>${[["dashboard","대시보드"],["management","데이터 관리"],["tools","도구"],["network","네트워크"],["logs","서버 로그"]].map(([id,n],i)=>`<button data-tab="${id}" class="${i?'':'active'}"><span class="console-nav-icon">${consoleIcon(id)}</span>${n}</button>`).join("")}</nav>
-    <div class="aside-foot"><span id="dot" class="dot"></span><span id="aside-state">확인 중</span></div></aside><main><header class="console-header" id="page-header"><div class="console-heading"><span id="page-icon">${consoleIcon("dashboard")}</span><div class="page-heading"><span id="page-kicker" class="console-eyebrow">SYSTEM OVERVIEW</span><h1 id="title">대시보드</h1><p id="subtitle">KNU 플러그인 서버와 수집 상태를 관리합니다.</p></div></div><div class="header-actions"><div id="header-context"></div>${refreshButton("refresh")}</div></header><section id="view"></section></main>`;
+    <nav>${[["dashboard","대시보드"],["management","데이터 관리"],["models","모델 설정"],["tools","도구"],["network","네트워크"],["logs","서버 로그"]].map(([id,n],i)=>`<button data-tab="${id}" class="${i?'':'active'}"><span class="console-nav-icon">${consoleIcon(id)}</span>${n}</button>`).join("")}</nav>
+    <div class="aside-foot"><span id="dot" class="dot"></span><span id="aside-state">확인 중</span></div></aside><main><header class="console-header" id="page-header"><div class="console-heading"><span id="page-icon">${consoleIcon("dashboard")}</span><div class="page-heading"><span id="page-kicker" class="console-eyebrow">SYSTEM OVERVIEW</span><h1 id="title">대시보드</h1><p id="subtitle">KNU 플러그인 서버와 수집 상태를 관리합니다.</p></div></div><div class="header-actions"><div id="header-context"></div>${refreshButton("refresh")}</div></header><section id="office-setup" class="panel office-setup" hidden>
+      <h2>Office 문서 처리 준비</h2>
+      <p id="office-setup-message" role="status" aria-live="polite"></p>
+      <button id="office-setup-retry" type="button" hidden>다시 시도</button>
+    </section><section id="view"></section></main>`;
   document.querySelectorAll<HTMLButtonElement>("nav button").forEach(b=>b.onclick=()=>openTab(b.dataset.tab!,b));
   document.querySelector<HTMLButtonElement>("#refresh")!.onclick=()=>openTab(document.querySelector<HTMLButtonElement>("nav button.active")!.dataset.tab!);
+  const officeRetry = document.querySelector<HTMLButtonElement>("#office-setup-retry")!;
+  officeRetry.onclick = async () => {
+    officeRetry.disabled = true;
+    try {
+      await invoke("prepare_office");
+      await refreshRuntime();
+    } catch(error) {
+      toast(String(error), true);
+    } finally {
+      officeRetry.disabled = false;
+    }
+  };
 }
-function setState(){ const phase=serverOperation(runtime);const busy=phase!=="idle";const on=runtime.running; document.querySelector("#dot")?.classList.toggle("on",on&&!busy);document.querySelector("#dot")?.classList.toggle("busy",busy);const state=document.querySelector("#aside-state");if(state)state.textContent=phase==='starting'?'서버 시작 중':phase==='stopping'?'서버 종료 중':on?'서버 실행 중':'서버 중지됨';updatePowerUI(app,runtime); }
 
-const titles:Record<string,[string,string]>={network:["네트워크","다른 PC·휴대폰·MCP 클라이언트가 접속할 서버 주소를 설정합니다."],dashboard:["대시보드","API와 크롤러 워커를 한 곳에서 시작하고 종료합니다."],management:["데이터 관리","공지·대학생활 문서와 학생 계정·포털 데이터를 관리합니다."],tools:["도구","KNU MCP와 KNU PICK의 도구를 확인합니다."],logs:["서버 로그","API와 worker 프로세스의 최근 출력을 확인합니다."]};
-async function openTab(id:string, button?:HTMLButtonElement){ stopViewPolling(); if(codexLoginTimer!==null){clearInterval(codexLoginTimer);codexLoginTimer=null;} document.querySelectorAll("nav button").forEach(x=>x.classList.remove("active")); (button||document.querySelector(`[data-tab="${id}"]`))?.classList.add("active"); document.querySelector<HTMLElement>("main")!.dataset.page=id;document.querySelector<HTMLElement>("#page-header")!.hidden=["network","dashboard","tools"].includes(id);document.querySelector("#page-icon")!.innerHTML=consoleIcon(id);document.querySelector("#page-kicker")!.textContent=({dashboard:"SYSTEM OVERVIEW",management:"DATA MANAGEMENT",tools:"MCP CATALOG",network:"NETWORK SERVICES",logs:"SERVER LOGS"} as Record<string,string>)[id]; const [t,s]=titles[id]; document.querySelector("#title")!.textContent=t; document.querySelector("#subtitle")!.textContent=s;document.querySelector("#header-context")!.innerHTML=""; const view=document.querySelector<HTMLElement>("#view")!; view.innerHTML='<div class="loading">불러오는 중…</div>'; try { await ({dashboard,management:collection,tools,network,logs} as Record<string,()=>Promise<void>>)[id](); } catch(e){ document.querySelector<HTMLElement>("#page-header")!.hidden=false;view.innerHTML=`<div class="empty error">${h(e)}</div>`; } }
+function updateOfficeSetup(setup?:OfficeSetup|null) {
+  const panel = document.querySelector<HTMLElement>("#office-setup")!;
+  panel.hidden = !setup || setup.phase === "ready";
+  const message = panel.querySelector<HTMLElement>("#office-setup-message")!;
+  const text = setup?.message ?? "";
+  if (message.textContent !== text) message.textContent = text;
+  panel.querySelector<HTMLButtonElement>("#office-setup-retry")!.hidden = setup?.phase !== "failed";
+}
+function setState(){ const phase=serverOperation(runtime);const busy=phase!=="idle";const on=runtime.running; document.querySelector("#dot")?.classList.toggle("on",on&&!busy);document.querySelector("#dot")?.classList.toggle("busy",busy);const state=document.querySelector("#aside-state");if(state)state.textContent=phase==='starting'?'서버 시작 중':phase==='stopping'?'서버 종료 중':on?'서버 실행 중':'서버 중지됨';updatePowerUI(app,runtime); updateOfficeSetup(runtime.office_setup); }
+
+const pages: Record<string, { title: string; subtitle: string; kicker: string; render: () => Promise<void> }> = {
+  dashboard: { title: "대시보드", subtitle: "API와 크롤러 워커를 한 곳에서 시작하고 종료합니다.", kicker: "SYSTEM OVERVIEW", render: dashboard },
+  management: { title: "데이터 관리", subtitle: "공지·대학생활 문서와 학생 계정·포털 데이터를 관리합니다.", kicker: "DATA MANAGEMENT", render: collection },
+  models: { title: "모델 설정", subtitle: "검색, 문서 인식, 공지 정제, 학생 대화 모델을 관리합니다.", kicker: "AI MODELS", render: model },
+  tools: { title: "도구", subtitle: "KNU MCP와 KNU PICK의 도구를 확인합니다.", kicker: "MCP CATALOG", render: tools },
+  network: { title: "네트워크", subtitle: "다른 PC·휴대폰·MCP 클라이언트가 접속할 서버 주소를 설정합니다.", kicker: "NETWORK SERVICES", render: network },
+  logs: { title: "서버 로그", subtitle: "API와 worker 프로세스의 최근 출력을 확인합니다.", kicker: "SERVER LOGS", render: logs },
+};
+
+let pageRequest = 0;
+async function openTab(id: string, button?: HTMLButtonElement) {
+  const request = ++pageRequest;
+  const page = pages[id];
+  stopViewPolling();
+  if (codexLoginTimer !== null) {
+    clearInterval(codexLoginTimer);
+    codexLoginTimer = null;
+  }
+  document.querySelectorAll("nav button").forEach(item => item.classList.remove("active"));
+  (button || document.querySelector(`[data-tab="${id}"]`))?.classList.add("active");
+  document.querySelector<HTMLElement>("main")!.dataset.page = id;
+  const header = document.querySelector<HTMLElement>("#page-header")!;
+  header.hidden = ["network", "dashboard", "tools"].includes(id);
+  document.querySelector("#page-icon")!.innerHTML = consoleIcon(id);
+  document.querySelector("#page-kicker")!.textContent = page.kicker;
+  document.querySelector("#title")!.textContent = page.title;
+  document.querySelector("#subtitle")!.textContent = page.subtitle;
+  document.querySelector("#header-context")!.innerHTML = "";
+  const view = document.querySelector<HTMLElement>("#view")!;
+  view.innerHTML = '<div class="loading">불러오는 중…</div>';
+  try {
+    await page.render();
+  } catch (error) {
+    if (request !== pageRequest) return;
+    header.hidden = false;
+    view.innerHTML = `<div class="empty error">${h(error)}</div>`;
+  }
+}
 
 async function refreshRuntime(){ runtime=await invoke<Runtime>("runtime_status"); setState();
 }
-async function dashboard(){ const environmentOpen=Boolean(document.querySelector<HTMLDetailsElement>(".console-environment")?.open);await refreshRuntime(); let status:any={}; if(runtime.running) status=await api("/status").catch(()=>({})); const v=document.querySelector("#view")!; v.innerHTML=`<section class="console-banner"><div class="console-banner-top"><div class="console-title">${consoleIcon("dashboard")}<div><span class="console-eyebrow">SYSTEM OVERVIEW</span><h2>서버 대시보드</h2></div></div><div class="console-banner-actions"><span id="server-state" class="console-badge ${runtime.running?'on':''}">${runtime.running?'서버 실행 중':'서버 중지됨'}</span><button id="power" class="power ${runtime.running?'stop':''}">${runtime.running?'서버 종료':'서버 실행'}</button>${refreshButton("dashboard-refresh")}</div></div><div id="server-operation" class="console-operation" role="status" aria-live="polite" hidden></div></section><div class="console-metrics four">${[["KNU API","api_running"],["크롤러 Worker","worker_running"],["PostgreSQL","database_running"],["Redis","redis_running"]].map(([label,key])=>{const external=runtime.deployment_mode==='development'&&['database_running','redis_running'].includes(key);return `<div><span>${label}</span><strong data-runtime-service="${key}" data-external="${external}">${external?'외부 서비스':runtime[key as keyof Runtime]?'실행 중':'중지됨'}</strong></div>`}).join('')}</div><div class="stats"><article><span>저장 공지</span><strong>${status.notice_count??'—'}</strong></article><article><span>사용자 계정</span><strong>${status.account_count??'—'}</strong></article><article><span>검토 필요</span><strong>${status.review_count??'—'}</strong></article></div><article class="panel"><h3>실행 구성</h3><dl><dt>배포 모드</dt><dd>${runtime.deployment_mode==='standalone'?'독립 실행형':runtime.deployment_mode==='native-development'?'독립 개발 환경':'기존 개발 환경'}</dd></dl><details class="console-environment"><summary>실행 환경 경로</summary><dl><dt>영구 데이터</dt><dd>${h(runtime.data_root)}</dd><dt>Python</dt><dd>${h(runtime.python_path)}</dd><dt>서버 소스</dt><dd>${h(runtime.server_root)}</dd></dl></details></article>`; document.querySelector<HTMLButtonElement>("#dashboard-refresh")!.onclick=()=>void dashboard();if(environmentOpen)document.querySelector<HTMLDetailsElement>(".console-environment")!.open=true;bindServerPower(app,{current:()=>runtime,read:()=>invoke<Runtime>("runtime_status"),changed:next=>{runtime=next;setState();},invoke:command=>invoke(command),complete:async()=>{if(document.querySelector<HTMLButtonElement>("nav button.active")?.dataset.tab==="dashboard")await dashboard();else await refreshRuntime();},error:message=>toast(message,true)}); }
+const modelServer = {
+  readRuntime: async () => { await refreshRuntime(); return runtime; },
+  startServer: () => invoke("start_server"),
+  prepareOffice: () => invoke("prepare_office"),
+};
+function showModelSetup() {
+  openModelSetup({
+    ...modelServer, dataRoot: runtime.data_root, serverRunning: runtime.running, api, formatBytes,
+  });
+}
+async function dashboard(){ const environmentOpen=Boolean(document.querySelector<HTMLDetailsElement>(".console-environment")?.open);await refreshRuntime(); let status:any={}; if(runtime.running) status=await api("/status").catch(()=>({})); const v=document.querySelector("#view")!; v.innerHTML=`<section class="console-banner"><div class="console-banner-top"><div class="console-title">${consoleIcon("dashboard")}<div><span class="console-eyebrow">SYSTEM OVERVIEW</span><h2>서버 대시보드</h2></div></div><div class="console-banner-actions"><span id="server-state" class="console-badge ${runtime.running?'on':''}">${runtime.running?'서버 실행 중':'서버 중지됨'}</span><button id="power" class="power ${runtime.running?'stop':''}">${runtime.running?'서버 종료':'서버 실행'}</button>${refreshButton("dashboard-refresh")}</div></div><div id="server-operation" class="console-operation" role="status" aria-live="polite" hidden></div></section><div class="console-metrics four">${[["KNU API","api_running"],["크롤러 Worker","worker_running"],["PostgreSQL","database_running"],["Redis","redis_running"]].map(([label,key])=>{const external=runtime.deployment_mode==='development'&&['database_running','redis_running'].includes(key);return `<div><span>${label}</span><strong data-runtime-service="${key}" data-external="${external}">${external?'외부 서비스':runtime[key as keyof Runtime]?'실행 중':'중지됨'}</strong></div>`}).join('')}</div><div class="stats"><article><span>저장 공지</span><strong>${status.notice_count??'—'}</strong></article><article><span>사용자 계정</span><strong>${status.account_count??'—'}</strong></article><article><span>검토 필요</span><strong>${status.review_count??'—'}</strong></article></div><article class="panel"><h3>실행 구성</h3><dl><dt>배포 모드</dt><dd>${runtime.deployment_mode==='standalone'?'독립 실행형':runtime.deployment_mode==='native-development'?'독립 개발 환경':'기존 개발 환경'}</dd></dl><details class="console-environment"><summary>실행 환경 경로</summary><dl><dt>영구 데이터</dt><dd>${h(runtime.data_root)}</dd><dt>Python</dt><dd>${h(runtime.python_path)}</dd><dt>서버 소스</dt><dd>${h(runtime.server_root)}</dd></dl></details></article>`; document.querySelector<HTMLButtonElement>("#dashboard-refresh")!.onclick=()=>void dashboard();
+  if(environmentOpen)document.querySelector<HTMLDetailsElement>(".console-environment")!.open=true;bindServerPower(app,{current:()=>runtime,read:()=>invoke<Runtime>("runtime_status"),changed:next=>{runtime=next;setState();},invoke:command=>invoke(command),complete:async()=>{if(document.querySelector<HTMLButtonElement>("nav button.active")?.dataset.tab==="dashboard")await dashboard();else await refreshRuntime();},error:message=>toast(message,true)}); }
 
 
 async function tools() {
   await mountToolCatalog(document.querySelector<HTMLElement>("#view")!, () => api("/tools"), h);
 }
+function refreshModelSettings() {
+  if (document.querySelector("main")?.dataset.page === "models") return openTab("models");
+  return Promise.resolve();
+}
+
+function showStoppedModelSettings(view: HTMLElement) {
+  view.innerHTML = stoppedModelSettingsMarkup(activeModelTab, Boolean(runtime.model_setup));
+  const root = view.querySelector<HTMLElement>(".model-settings")!;
+  const status = root.querySelector<HTMLElement>(".model-settings-stopped-status")!;
+  const buttons = [...root.querySelectorAll<HTMLButtonElement>("[data-stopped-download]")];
+  bindModelTabs(root, tab => { activeModelTab = tab; });
+  buttons.forEach(button => { button.onclick = async () => {
+    buttons.forEach(item => { item.disabled = true; });
+    const target = button.dataset.stoppedDownload;
+    try {
+      await ensureModelServer(modelServer, message => { status.textContent = message; });
+      status.textContent = "다운로드 상태를 확인하고 있어요.";
+      if (target === "embedding") {
+        await api("/settings/managed-embedding", { method: "POST" });
+      } else if (target === "reranker") {
+        const { installed, enabled, provider, model, max_length } = await api("/settings/reranker");
+        if (!installed) await api("/settings/reranker/download", { method: "POST", body: JSON.stringify({ enabled, provider, model, max_length }) });
+      } else {
+        await api(`${documentModelPath}/download`, { method: "POST" });
+      }
+    } catch (error) {
+      status.textContent = String(error);
+      toast(String(error), true);
+    } finally {
+      buttons.forEach(item => { item.disabled = false; });
+      if (root.isConnected && runtime.running) {
+        await refreshModelSettings();
+        if (target === "embedding" && document.querySelector("main")?.dataset.page === "models") {
+          const provider = view.querySelector<HTMLSelectElement>("#embedding-provider");
+          if (provider && provider.value !== "mlx" && [...provider.options].some(option => option.value === "mlx")) {
+            provider.value = "mlx";
+            provider.dispatchEvent(new Event("change", { bubbles: true }));
+          }
+        }
+      }
+    }
+  }; });
+}
+
 async function model(){
-  const [s, accountData, rebuild,datasetData,rerankerStatus,documentStatus]=await Promise.all([api("/settings"), api("/auth/codex/accounts"),api("/settings/rebuild-embedding"),api("/settings/embedding-datasets"),api("/settings/reranker"),api("/settings/document-model")]);
+  const view = document.querySelector<HTMLElement>("#view")!;
+  const loading = view.firstElementChild;
+  await refreshRuntime();
+  if (!loading?.isConnected) return;
+  if (!runtime.running) {
+    showStoppedModelSettings(view);
+    return;
+  }
+  const [s, accountData, rebuild,datasetData,rerankerStatus,documentStatus]=await Promise.all([api("/settings"), api("/auth/codex/accounts"),api("/settings/rebuild-embedding"),api("/settings/embedding-datasets"),api("/settings/reranker"),api(documentModelPath)]);
+  if (!loading.isConnected) return;
   const refine=s.refine; const school=s.school_chat; const em=s.embedding; const rr=s.reranker; const codexAccounts:CodexAccount[]=accountData.items;
-  document.querySelector("#view")!.innerHTML=modelSettingsMarkup(s,{accounts:codexAccountMarkup(codexAccounts),datasets:datasetData.items||[],rerankerStatus,documentStatus,rebuild,formatBytes,accountCount:codexAccounts.length});
+  view.innerHTML=modelSettingsMarkup(s,{accounts:codexAccountMarkup(codexAccounts),datasets:datasetData.items||[],rerankerStatus,documentStatus,rebuild,formatBytes,accountCount:codexAccounts.length,activeTab:activeModelTab});
+  const updateModelSummary = (id: string, model: string, status: string) => {
+    const summary = view.querySelector<HTMLElement>(`#${id}`);
+    if (!summary) return;
+    summary.querySelector("strong")!.textContent = model || "모델 미선택";
+    summary.querySelector("small")!.textContent = status;
+  };
   bindAnimatedDetails(document.querySelector<HTMLElement>('.model-settings')!);
   const refreshCodexAccounts=async()=>{
     const result=await api("/auth/codex/accounts");codexAccounts.splice(0,codexAccounts.length,...result.items);
@@ -149,12 +282,14 @@ async function model(){
     document.querySelector<HTMLButtonElement>("#refine-refresh-models")!.disabled=needsLogin;
     refineModelSelect.disabled=true;
     if(needsLogin){
+      updateProviderStatus(refineProvider, { state: "neutral", label: "로그인 필요" });
       refineModelSelect.replaceChildren(new Option("먼저 ChatGPT 계정으로 로그인하세요",""));
       refineModelInput.value="";
       refineResult.textContent="";
       refineReasoning.unavailable("먼저 ChatGPT 계정으로 로그인하세요");
       return;
     }
+    updateProviderStatus(refineProvider, { state: "checking", label: "확인 중" });
     refineReasoning.loading();
     const request=new AbortController();
     refineModelsRequest=request;
@@ -164,12 +299,14 @@ async function model(){
         method:"POST",body:JSON.stringify(refineConnection()),signal:request.signal,
       });
       if(request.signal.aborted||!refineModelSelect.isConnected)return;
+      updateProviderStatus(refineProvider, { state: "connected", label: "연결됨" });
       setModelOptions(refineModelSelect,r.models,refineModelInput.value,refineModelInput);
       refineResult.textContent=r.models.length?"":"사용 가능한 모델이 없습니다.";
       if(r.models.length)void refineReasoning.refresh();
       else refineReasoning.unavailable();
     }catch(e){
       if(request.signal.aborted||!refineModelSelect.isConnected)return;
+      updateProviderStatus(refineProvider, { state: "disconnected", label: "연결 확인 실패" });
       refineModelSelect.replaceChildren(new Option("모델을 불러오지 못했습니다",""));
       refineResult.textContent=String(e);
       refineReasoning.unavailable();
@@ -177,10 +314,11 @@ async function model(){
   };
   refineProvider.onchange=()=>{const isCodex=refineProvider.value==="openai-codex";document.querySelector<HTMLElement>("#codex-auth")!.hidden=!(isCodex);document.querySelector<HTMLElement>("#refine-generic-fields")!.hidden=isCodex;document.querySelector<HTMLElement>("#import-refine-key")!.hidden=!(["openai","google"].includes(refineProvider.value));refineBaseInput.value=refineProvider.value==="ollama"?"http://127.0.0.1:11434/v1":refineProvider.value==="lmstudio"?"http://127.0.0.1:1234/v1":refineProvider.value==="vllm"?"http://127.0.0.1:8000/v1":"";refineKeyInput.value="";refineModelInput.value="";void refreshRefineModels();};
   refineModelSelect.onchange=()=>{refineModelInput.value=refineModelSelect.value;void refineReasoning.refresh();};
-  refineBaseInput.onchange=()=>void refreshRefineModels();document.querySelector<HTMLButtonElement>("#refine-refresh-models")!.onclick=()=>void refreshRefineModels();document.querySelector<HTMLElement>("#refine-generic-fields")!.hidden=refineProvider.value==="openai-codex";document.querySelector<HTMLElement>("#import-refine-key")!.hidden=!(["openai","google"].includes(refineProvider.value));document.querySelector<HTMLElement>("#codex-auth")!.hidden=!(refineProvider.value==="openai-codex");void refreshRefineModels();
+  refineKeyInput.onchange=()=>void refreshRefineModels();
+  refineBaseInput.onchange=()=>void refreshRefineModels();document.querySelector<HTMLButtonElement>("#refine-refresh-models")!.onclick=()=>void refreshRefineModels();document.querySelector<HTMLElement>("#refine-generic-fields")!.hidden=refineProvider.value==="openai-codex";document.querySelector<HTMLElement>("#import-refine-key")!.hidden=!(["openai","google"].includes(refineProvider.value));document.querySelector<HTMLElement>("#codex-auth")!.hidden=!(refineProvider.value==="openai-codex");
   document.querySelector<HTMLButtonElement>("#refine-test")!.onclick=async()=>{try{const connection=refineConnection();const r=await api("/settings/test-model",{method:"POST",body:JSON.stringify(refineValues())});if(!refineModelSelect.isConnected||JSON.stringify(connection)!==JSON.stringify(refineConnection()))return;setModelOptions(refineModelSelect,r.models,refineModelInput.value,refineModelInput);refineResult.textContent=r.probe?`실제 ${r.probe==="image"?"이미지":"텍스트"} 요청 성공 · ${r.model}`:"연결 성공";void refineReasoning.refresh();}catch(e){toast(String(e),true)}};
   document.querySelector<HTMLButtonElement>("#import-refine-key")!.onclick=async()=>{try{const updated=await api("/settings/import-api-key",{method:"POST",body:JSON.stringify({purpose:"refine",provider:refineProvider.value,model:refineModelInput.value,base_url:refineBaseInput.value})});Object.assign(s,updated);toast("서버 환경변수의 API 키를 공지 정제 모델 설정에 저장했습니다.");await refreshRefineModels();}catch(e){toast(String(e),true)}};
-  refineSave.onclick=async()=>{if(refineProvider.value==="openai-codex"&&!codexAccounts.length){toast("Codex 계정에 먼저 로그인하세요.",true);return;}if(!refineModelInput.value){toast("공지 정제 모델을 선택하세요.",true);return;}try{const updated=await api("/settings",{method:"PUT",body:JSON.stringify({crawl_enabled:s.crawl_enabled,crawl_interval_hours:s.crawl_interval_hours,refine:refineValues()})});Object.assign(s,updated);toast("공지 LLM 정제 모델 설정을 저장했습니다.");}catch(e){toast(String(e),true)}};
+  refineSave.onclick=async()=>{if(refineProvider.value==="openai-codex"&&!codexAccounts.length){toast("Codex 계정에 먼저 로그인하세요.",true);return;}if(!refineModelInput.value){toast("공지 정제 모델을 선택하세요.",true);return;}try{const updated=await api("/settings",{method:"PUT",body:JSON.stringify({crawl_enabled:s.crawl_enabled,crawl_interval_hours:s.crawl_interval_hours,refine:refineValues()})});Object.assign(s,updated);updateModelSummary("refine-current", s.refine.model, s.refine.provider);toast("공지 LLM 정제 모델 설정을 저장했습니다.");}catch(e){toast(String(e),true)}};
   const schoolEnabled=document.querySelector<HTMLInputElement>("#school-chat-enabled")!;
   const schoolProvider=document.querySelector<HTMLSelectElement>("#school-chat-provider")!;schoolProvider.value=school.provider;
   const schoolModel=document.querySelector<HTMLInputElement>("#school-chat-model")!;
@@ -198,6 +336,7 @@ async function model(){
   let schoolModelsRequest:AbortController|undefined;
   const refreshSchoolModels=async()=>{
     schoolModelsRequest?.abort();
+    updateProviderStatus(schoolProvider, { state: "checking", label: "확인 중" });
     schoolReasoning.loading();
     const request=new AbortController();
     schoolModelsRequest=request;
@@ -206,11 +345,13 @@ async function model(){
     try{
       const r=await api("/settings/models",{method:"POST",body:JSON.stringify({...schoolConnection(),purpose:"school_chat"}),signal:request.signal});
       if(request.signal.aborted||!schoolModelSelect.isConnected)return;
+      updateProviderStatus(schoolProvider, { state: "connected", label: "연결됨" });
       setModelOptions(schoolModelSelect,r.models,schoolModel.value,schoolModel);
       schoolResult.textContent=r.models.length?"":"사용 가능한 모델이 없습니다.";
       void schoolReasoning.refresh();
     }catch(e){
       if(request.signal.aborted||!schoolModelSelect.isConnected)return;
+      updateProviderStatus(schoolProvider, { state: "disconnected", label: "연결 확인 실패" });
       schoolModelSelect.replaceChildren(new Option("모델을 불러오지 못했습니다",""));
       schoolResult.textContent=String(e);
       schoolReasoning.unavailable();
@@ -219,28 +360,122 @@ async function model(){
   const updateSchoolProvider=()=>{const local=["ollama","lmstudio"].includes(schoolProvider.value);document.querySelector<HTMLElement>("#school-chat-base-wrap")!.hidden=!(local||schoolProvider.value==="vllm");document.querySelector<HTMLElement>("#school-chat-key-wrap")!.hidden=local;document.querySelector<HTMLElement>("#school-chat-import-key")!.hidden=!["openai","google"].includes(schoolProvider.value);};
   schoolProvider.onchange=()=>{schoolBase.value=schoolProvider.value==="ollama"?"http://127.0.0.1:11434/v1":schoolProvider.value==="lmstudio"?"http://127.0.0.1:1234/v1":schoolProvider.value==="vllm"?"http://127.0.0.1:8000/v1":"";schoolKey.value="";schoolModel.value="";updateSchoolProvider();void refreshSchoolModels()};
   schoolModelSelect.onchange=()=>{schoolModel.value=schoolModelSelect.value;void schoolReasoning.refresh();};
+  schoolKey.onchange=()=>void refreshSchoolModels();
   schoolBase.onchange=()=>void refreshSchoolModels();
   document.querySelector<HTMLButtonElement>("#school-chat-refresh")!.onclick=()=>void refreshSchoolModels();
   document.querySelector<HTMLButtonElement>("#school-chat-test")!.onclick=()=>void refreshSchoolModels();
   document.querySelector<HTMLButtonElement>("#school-chat-import-key")!.onclick=async()=>{if(!["openai","google"].includes(schoolProvider.value))return;try{const updated=await api("/settings/import-api-key",{method:"POST",body:JSON.stringify({purpose:"school_chat",provider:schoolProvider.value,model:schoolModel.value,base_url:""})});Object.assign(s,updated);toast("학교 API 키를 서버 설정에 저장했습니다.");await refreshSchoolModels();}catch(e){toast(String(e),true)}};
-  schoolSave.onclick=async()=>{try{const updated=await api("/settings",{method:"PUT",body:JSON.stringify({crawl_enabled:s.crawl_enabled,crawl_interval_hours:s.crawl_interval_hours,school_chat:schoolValues()})});Object.assign(s,updated);toast("학교 제공 대화 모델 설정을 저장했습니다.");}catch(e){toast(String(e),true)}};
+  schoolSave.onclick=async()=>{try{const updated=await api("/settings",{method:"PUT",body:JSON.stringify({crawl_enabled:s.crawl_enabled,crawl_interval_hours:s.crawl_interval_hours,school_chat:schoolValues()})});Object.assign(s,updated);updateModelSummary("school-current", s.school_chat.model, s.school_chat.enabled ? "학생에게 제공 중" : "제공 꺼짐");toast("학교 제공 대화 모델 설정을 저장했습니다.");}catch(e){toast(String(e),true)}};
   updateSchoolProvider();
-  void refreshSchoolModels();
   const embeddingProvider=document.querySelector<HTMLSelectElement>("#embedding-provider")!;embeddingProvider.value=em.provider;
   const embeddingModel=document.querySelector<HTMLInputElement>("#embedding-model-name")!;const embeddingSelect=document.querySelector<HTMLSelectElement>("#embedding-model-select")!;
   const embeddingBase=document.querySelector<HTMLInputElement>("#embedding-base-url")!;const embeddingKey=document.querySelector<HTMLInputElement>("#embedding-api-key")!;const embeddingDimension=document.querySelector<HTMLSelectElement>("#embedding-dimension")!;const embeddingDimensionCustom=document.querySelector<HTMLInputElement>("#embedding-dimension-custom")!;const embeddingDimensionHelp=document.querySelector<HTMLElement>("#embedding-dimension-help")!;const embeddingChunkSize=document.querySelector<HTMLInputElement>("#embedding-chunk-size")!;const embeddingChunkOverlap=document.querySelector<HTMLInputElement>("#embedding-chunk-overlap")!;const embeddingResult=document.querySelector<HTMLElement>("#embedding-result")!;
-  const selectedEmbeddingDimension=()=>Number(embeddingProvider.value==="ollama"?embeddingDimension.value:embeddingDimensionCustom.value);
+  const managedEmbedding=document.querySelector<HTMLElement>("#managed-embedding")!;
+  const managedStatus=document.querySelector<HTMLElement>("#managed-embedding-status")!;
+  const managedPrepare=document.querySelector<HTMLButtonElement>("#managed-embedding-prepare")!;
+  const testEmbedding=document.querySelector<HTMLButtonElement>("#test-embedding")!;
+  const replaceEmbedding=document.querySelector<HTMLButtonElement>("#replace-embedding")!;
+  let managedPoll=0;
+  const updateManagedEmbedding=async(start=false)=>{
+    const poll=++managedPoll;
+    const managed=embeddingProvider.value==="mlx";
+    managedEmbedding.hidden=!managed;
+    embeddingBase.disabled=managed;
+    embeddingKey.disabled=managed;
+    testEmbedding.disabled=managed;
+    replaceEmbedding.disabled=managed;
+    if(!managed)return;
+    managedPrepare.disabled=true;
+    try{
+      const state=await api("/settings/managed-embedding",start?{method:"POST"}:undefined);
+      if(poll!==managedPoll||!managedEmbedding.isConnected)return;
+      managedPrepare.hidden=state.installed||!state.available;
+      managedPrepare.disabled=state.state==="running";
+      updateProviderStatus(embeddingProvider, state.installed ? { state: "connected", label: "설치 완료" }
+        : state.state === "running" ? { state: "checking", label: "다운로드 중" }
+        : state.available ? { state: "neutral", label: "모델 준비 필요" }
+        : { state: "disconnected", label: "사용 불가" });
+      managedPrepare.querySelector("span")!.textContent=state.state==="running"?"다운로드 중…":state.state==="failed"?"다시 시도":"BGE-M3 다운로드";
+      managedStatus.textContent=!state.available?"이 환경에서는 MLX 임베딩을 사용할 수 없습니다."
+        :state.installed?"KNU 임베딩 준비 완료"
+        :state.state==="running"?"모델 받는 중 · "+formatBytes(state.downloaded_bytes)+" / "+formatBytes(state.total_bytes)
+        :state.error||"모델 준비 필요 · "+formatBytes(state.total_bytes);
+      testEmbedding.disabled=!state.installed;
+      replaceEmbedding.disabled=!state.installed;
+      if(state.state==="running")window.setTimeout(()=>{
+        if(poll===managedPoll&&managedEmbedding.isConnected)void updateManagedEmbedding();
+      },1000);
+    }catch(error){
+      if(poll!==managedPoll||!managedEmbedding.isConnected)return;
+      managedStatus.textContent=String(error);
+      managedPrepare.hidden=false;
+      managedPrepare.disabled=false;
+    }
+  };
+  managedPrepare.onclick=()=>void updateManagedEmbedding(true);
+  const selectedEmbeddingDimension=()=>Number(embeddingProvider.value==="mlx"?1024:embeddingProvider.value==="ollama"?embeddingDimension.value:embeddingDimensionCustom.value);
   const embeddingValues=()=>({provider:embeddingProvider.value,model:embeddingModel.value,base_url:embeddingBase.value,dimension:selectedEmbeddingDimension(),chunk_size:Number(embeddingChunkSize.value),chunk_overlap:Number(embeddingChunkOverlap.value),api_key:embeddingKey.value||null});
   const dimensionOptions=(nativeDimension:number)=>{const result:number[]=[];for(let value=512;value<nativeDimension;value*=2)result.push(value);result.push(nativeDimension);return [...new Set(result)].filter(value=>value>=1&&value<=nativeDimension).sort((a,b)=>a-b)};
-  const refreshEmbeddingDimension=async(useNative=false)=>{if(embeddingProvider.value!=="ollama"){embeddingDimension.hidden=true;embeddingDimensionCustom.hidden=false;embeddingDimensionHelp.textContent="이 제공자는 차원 메타데이터를 자동으로 제공하지 않아 직접 입력합니다.";return;}embeddingDimension.hidden=false;embeddingDimensionCustom.hidden=true;if(!embeddingModel.value)return;embeddingDimension.disabled=true;embeddingDimensionHelp.textContent="Ollama에서 embedding length를 확인하는 중…";try{const info=await api("/settings/embedding-model-info",{method:"POST",body:JSON.stringify(embeddingValues())});const nativeDimension=Number(info.native_dimension);const options=dimensionOptions(nativeDimension);const current=Number(embeddingDimension.value||embeddingDimensionCustom.value);const selected=!useNative&&options.includes(current)?current:nativeDimension;embeddingDimension.innerHTML=options.map(value=>`<option value="${value}">${value}차원${value===nativeDimension?' (Ollama 기본·최대)':''}</option>`).join('');embeddingDimension.value=String(selected);embeddingDimensionCustom.value=String(selected);embeddingDimensionHelp.textContent=`Ollama 메타데이터: ${info.parameter_size?`${info.parameter_size} · `:''}기본·최대 ${nativeDimension}차원`;}catch(e){embeddingDimensionHelp.textContent=String(e);}finally{embeddingDimension.disabled=false;}};
-  const refreshEmbeddingModels=async(useNative=false)=>{const previousModel=embeddingModel.value;embeddingSelect.disabled=true;embeddingSelect.innerHTML='<option value="">모델 목록을 불러오는 중…</option>';try{const r=await api("/settings/embedding-models",{method:"POST",body:JSON.stringify(embeddingValues())});setModelOptions(embeddingSelect,r.models,embeddingModel.value,embeddingModel);embeddingResult.textContent=r.models.length?"":"사용 가능한 임베딩 모델이 없습니다.";await refreshEmbeddingDimension(useNative||previousModel!==embeddingModel.value);}catch(e){embeddingSelect.innerHTML='<option value="">모델을 불러오지 못했습니다</option>';embeddingResult.textContent=String(e);}finally{embeddingSelect.disabled=false;}};
-  embeddingProvider.onchange=()=>{embeddingBase.value=embeddingProvider.value==="ollama"?"http://127.0.0.1:11434/v1":embeddingProvider.value==="lmstudio"?"http://127.0.0.1:1234/v1":"";embeddingModel.value="";void refreshEmbeddingModels(true);};embeddingSelect.onchange=()=>{embeddingModel.value=embeddingSelect.value;void refreshEmbeddingDimension(true)};embeddingDimension.onchange=()=>{embeddingDimensionCustom.value=embeddingDimension.value};embeddingBase.onchange=()=>void refreshEmbeddingModels();document.querySelector<HTMLButtonElement>("#refresh-embedding-models")!.onclick=()=>void refreshEmbeddingModels();await refreshEmbeddingModels();
+  const refreshEmbeddingDimension=async(useNative=false)=>{
+    if(embeddingProvider.value==="mlx"){
+      embeddingDimension.hidden=true;
+      embeddingDimensionCustom.hidden=true;
+      embeddingDimensionHelp.textContent="KNU BGE-M3 · 1024차원";
+      return;
+    }
+    if(embeddingProvider.value!=="ollama"){
+      embeddingDimension.hidden=true;
+      embeddingDimensionCustom.hidden=false;
+      embeddingDimensionHelp.textContent="모델의 출력 차원을 입력하세요.";
+      return;
+    }
+    embeddingDimension.hidden=false;embeddingDimensionCustom.hidden=true;
+    if(!embeddingModel.value)return;
+    embeddingDimension.disabled=true;
+    embeddingDimensionHelp.textContent="Ollama에서 embedding length를 확인하는 중…";
+    try{
+      const info=await api("/settings/embedding-model-info",{method:"POST",body:JSON.stringify(embeddingValues())});
+      if(embeddingProvider.value!=="ollama")return;
+      const nativeDimension=Number(info.native_dimension);
+      const options=dimensionOptions(nativeDimension);
+      const current=Number(embeddingDimension.value||embeddingDimensionCustom.value);
+      const selected=!useNative&&options.includes(current)?current:nativeDimension;
+      embeddingDimension.innerHTML=options.map(value=>`<option value="${value}">${value}차원${value===nativeDimension?' (Ollama 기본·최대)':''}</option>`).join('');
+      embeddingDimension.value=String(selected);embeddingDimensionCustom.value=String(selected);
+      embeddingDimensionHelp.textContent=`Ollama 기본·최대 ${nativeDimension}차원`;
+    }catch(e){if(embeddingProvider.value==="ollama")embeddingDimensionHelp.textContent=String(e);}
+    finally{embeddingDimension.disabled=false;}
+  };
+  let embeddingModelRequest=0;
+  const refreshEmbeddingModels=async(useNative=false)=>{
+    const request=++embeddingModelRequest;
+    const previousModel=embeddingModel.value;
+    const managed = embeddingProvider.value === "mlx";
+    if (!managed) updateProviderStatus(embeddingProvider, { state: "checking", label: "확인 중" });
+    embeddingSelect.disabled=true;
+    embeddingSelect.innerHTML='<option value="">모델 목록을 불러오는 중…</option>';
+    try{
+      const r=await api("/settings/embedding-models",{method:"POST",body:JSON.stringify(embeddingValues())});
+      if(request!==embeddingModelRequest||!embeddingSelect.isConnected)return;
+      if (!managed) updateProviderStatus(embeddingProvider, { state: "connected", label: "연결됨" });
+      setModelOptions(embeddingSelect,r.models,embeddingModel.value,embeddingModel);
+      embeddingResult.textContent=r.models.length?"":"사용 가능한 임베딩 모델이 없습니다.";
+      await refreshEmbeddingDimension(useNative||previousModel!==embeddingModel.value);
+    }catch(e){
+      if(request!==embeddingModelRequest||!embeddingSelect.isConnected)return;
+      if (!managed) updateProviderStatus(embeddingProvider, { state: "disconnected", label: "연결 확인 실패" });
+      embeddingSelect.innerHTML='<option value="">모델을 불러오지 못했습니다</option>';
+      embeddingResult.textContent=String(e);
+    }finally{if(request===embeddingModelRequest)embeddingSelect.disabled=false;}
+  };
+  embeddingKey.onchange=()=>void refreshEmbeddingModels();
+  embeddingProvider.onchange=()=>{embeddingBase.value=embeddingProvider.value==="ollama"?"http://127.0.0.1:11434/v1":embeddingProvider.value==="lmstudio"?"http://127.0.0.1:1234/v1":"";embeddingModel.value="";embeddingKey.value="";void updateManagedEmbedding();void refreshEmbeddingModels(true);};embeddingSelect.onchange=()=>{embeddingModel.value=embeddingSelect.value;void refreshEmbeddingDimension(true)};embeddingDimension.onchange=()=>{embeddingDimensionCustom.value=embeddingDimension.value};embeddingBase.onchange=()=>void refreshEmbeddingModels();document.querySelector<HTMLButtonElement>("#refresh-embedding-models")!.onclick=()=>void refreshEmbeddingModels();void updateManagedEmbedding();
   document.querySelector<HTMLButtonElement>("#test-embedding")!.onclick=async()=>{try{const r=await api("/settings/test-embedding",{method:"POST",body:JSON.stringify(embeddingValues())});embeddingResult.textContent=`연결 성공 · ${h(r.dimension)}차원`;}catch(e){toast(String(e),true)}};
-  const pollRebuild=async()=>{if(!document.querySelector("#embedding-result"))return;const state=await api("/settings/rebuild-embedding");embeddingResult.textContent=state.state==="running"?`새 데이터셋 생성 중 ${state.completed} / ${state.total}`:state.state==="complete"?"교체 완료 · 이전 데이터셋은 보관됩니다.":state.state==="failed"?`생성 실패 · 기존 모델 유지 · ${state.error}`:"";if(state.state==="running")window.setTimeout(()=>void pollRebuild(),1000);else if(state.state==="complete")void collection('model');};
-  document.querySelector<HTMLButtonElement>("#replace-embedding")!.onclick=async()=>{if(!embeddingModel.value){toast("임베딩 모델을 선택하세요.",true);return;}if(Number(embeddingChunkOverlap.value)>=Number(embeddingChunkSize.value)){toast("청크 중첩은 청크 크기보다 작아야 합니다.",true);return;}const approved=await confirmAction("임베딩 데이터셋 생성 및 교체",`${embeddingModel.value} · 청크 ${embeddingChunkSize.value}자 / 중첩 ${embeddingChunkOverlap.value}자로 전체 데이터셋을 만든 뒤 교체합니다. 생성 중에는 현재 데이터셋으로 계속 검색합니다.`,"생성 시작");if(!approved)return;const button=document.querySelector<HTMLButtonElement>("#replace-embedding")!;button.disabled=true;button.textContent="생성 요청 중…";try{const result=await api("/settings/rebuild-embedding",{method:"POST",body:JSON.stringify(embeddingValues())});toast(result.reused?"보관된 데이터셋으로 즉시 전환했습니다.":"새 청크·임베딩 데이터셋 생성을 시작했습니다.");await collection('model');}catch(e){button.disabled=false;button.textContent="데이터셋 생성 후 교체";toast(String(e),true)}};if(rebuild.state==="running")void pollRebuild();
-  document.querySelectorAll<HTMLButtonElement>("[data-dataset-activate]").forEach(button=>button.onclick=async()=>{try{await api(`/settings/embedding-datasets/${button.dataset.datasetActivate}/activate`,{method:"PUT",body:JSON.stringify({api_key:embeddingKey.value||null})});toast("검색 데이터셋을 전환했습니다.");await collection('model');}catch(e){toast(String(e),true)}});
-  document.querySelectorAll<HTMLButtonElement>("[data-dataset-sync]").forEach(button=>button.onclick=async()=>{try{await api(`/settings/embedding-datasets/${button.dataset.datasetSync}/sync`,{method:"POST",body:JSON.stringify({api_key:embeddingKey.value||null})});toast("데이터셋 동기화를 시작했습니다.");await collection('model');}catch(e){toast(String(e),true)}});
-  document.querySelectorAll<HTMLButtonElement>("[data-dataset-delete]").forEach(button=>button.onclick=async()=>{const approved=await confirmAction("임베딩 데이터셋 삭제",`${button.dataset.datasetName} 임베딩 데이터만 삭제합니다. 원본 공지와 Ollama 모델 파일은 유지됩니다.`,"데이터 삭제");if(!approved)return;const previous=button.textContent;button.disabled=true;button.textContent="삭제 중…";try{const result=await api(`/settings/embedding-datasets/${button.dataset.datasetDelete}`,{method:"DELETE"});toast(`임베딩 청크 ${result.deleted_chunks}개를 삭제했습니다.`);await collection('model');}catch(e){button.disabled=false;button.textContent=previous;toast(String(e),true)}});
+  const pollRebuild=async()=>{if(!embeddingResult.isConnected)return;const state=await api("/settings/rebuild-embedding");embeddingResult.textContent=state.state==="running"?`새 데이터셋 생성 중 ${state.completed} / ${state.total}`:state.state==="complete"?"교체 완료 · 이전 데이터셋은 보관됩니다.":state.state==="failed"?`생성 실패 · 기존 모델 유지 · ${state.error}`:"";if(state.state==="running")window.setTimeout(()=>void pollRebuild(),1000);else if(state.state==="complete")void refreshModelSettings();};
+  document.querySelector<HTMLButtonElement>("#replace-embedding")!.onclick=async()=>{if(!embeddingModel.value){toast("임베딩 모델을 선택하세요.",true);return;}if(Number(embeddingChunkOverlap.value)>=Number(embeddingChunkSize.value)){toast("청크 중첩은 청크 크기보다 작아야 합니다.",true);return;}const approved=await confirmAction("임베딩 데이터셋 생성 및 교체",`${embeddingModel.value} · 청크 ${embeddingChunkSize.value}자 / 중첩 ${embeddingChunkOverlap.value}자로 전체 데이터셋을 만든 뒤 교체합니다. 생성 중에는 현재 데이터셋으로 계속 검색합니다.`,"생성 시작");if(!approved)return;const button=document.querySelector<HTMLButtonElement>("#replace-embedding")!;button.disabled=true;button.textContent="생성 요청 중…";try{const result=await api("/settings/rebuild-embedding",{method:"POST",body:JSON.stringify(embeddingValues())});toast(result.reused?"보관된 데이터셋으로 즉시 전환했습니다.":"새 청크·임베딩 데이터셋 생성을 시작했습니다.");await refreshModelSettings();}catch(e){button.disabled=false;button.textContent="데이터셋 생성 후 교체";toast(String(e),true)}};if(rebuild.state==="running")void pollRebuild();
+  document.querySelectorAll<HTMLButtonElement>("[data-dataset-activate]").forEach(button=>button.onclick=async()=>{try{await api(`/settings/embedding-datasets/${button.dataset.datasetActivate}/activate`,{method:"PUT",body:JSON.stringify({api_key:embeddingKey.value||null})});toast("검색 데이터셋을 전환했습니다.");await refreshModelSettings();}catch(e){toast(String(e),true)}});
+  document.querySelectorAll<HTMLButtonElement>("[data-dataset-sync]").forEach(button=>button.onclick=async()=>{try{await api(`/settings/embedding-datasets/${button.dataset.datasetSync}/sync`,{method:"POST",body:JSON.stringify({api_key:embeddingKey.value||null})});toast("데이터셋 동기화를 시작했습니다.");await refreshModelSettings();}catch(e){toast(String(e),true)}});
+  document.querySelectorAll<HTMLButtonElement>("[data-dataset-delete]").forEach(button=>button.onclick=async()=>{const approved=await confirmAction("임베딩 데이터셋 삭제",`${button.dataset.datasetName} 임베딩 데이터만 삭제합니다. 원본 공지와 Ollama 모델 파일은 유지됩니다.`,"데이터 삭제");if(!approved)return;const previous=button.textContent;button.disabled=true;button.textContent="삭제 중…";try{const result=await api(`/settings/embedding-datasets/${button.dataset.datasetDelete}`,{method:"DELETE"});toast(`임베딩 청크 ${result.deleted_chunks}개를 삭제했습니다.`);await refreshModelSettings();}catch(e){button.disabled=false;button.textContent=previous;toast(String(e),true)}});
   const rerankerEnabled=document.querySelector<HTMLInputElement>("#reranker-enabled")!;const rerankerModel=document.querySelector<HTMLSelectElement>("#reranker-model")!;const rerankerMaxLength=document.querySelector<HTMLSelectElement>("#reranker-max-length")!;const rerankerState=document.querySelector<HTMLElement>("#reranker-status")!;const rerankerResult=document.querySelector<HTMLElement>("#reranker-result")!;const rerankerDownload=document.querySelector<HTMLButtonElement>("#reranker-download")!;const rerankerDelete=document.querySelector<HTMLButtonElement>("#reranker-delete")!;rerankerMaxLength.value=String(rr.max_length||512);
   const rerankerValues=()=>({enabled:rerankerEnabled.checked,provider:"local",model:rerankerModel.value,max_length:Number(rerankerMaxLength.value)});
   rerankerEnabled.onchange=async()=>{
@@ -249,16 +484,77 @@ async function model(){
     catch(e){rerankerEnabled.checked=!enabled;rerankerResult.textContent=String(e);toast(String(e),true);}
     finally{rerankerEnabled.disabled=false;}
   };
-  const ocrEnabled=document.querySelector<HTMLInputElement>("#ocr-enabled")!;const ocrState=document.querySelector<HTMLElement>("#ocr-status")!;const ocrResult=document.querySelector<HTMLElement>("#ocr-result")!;
-  const renderOcrStatus=(state:any)=>{ocrEnabled.checked=state.enabled;ocrState.innerHTML=`<strong>${!state.enabled?'사용 안 함':state.state==='ready'?'사용 가능':'실행 환경 확인 필요'}</strong><span>${state.installed?'내장 모델 설치됨':'모델 미설치'}${state.loaded?' · 현재 작업 처리 중':''}</span>${state.enabled&&state.error?`<small class="error">${h(state.error)}</small>`:''}`;};renderOcrStatus(documentStatus);
-  ocrEnabled.onchange=async()=>{
-    const enabled=ocrEnabled.checked;ocrEnabled.disabled=true;ocrResult.textContent="저장 중…";
-    try{const state=await api("/settings/document-model",{method:"PUT",body:JSON.stringify({enabled})});s.document_analysis={...s.document_analysis,enabled:state.enabled};renderOcrStatus(state);ocrResult.textContent=enabled?"OCR을 켰습니다.":"OCR을 껐습니다.";}
-    catch(e){ocrEnabled.checked=!enabled;ocrResult.textContent=String(e);toast(String(e),true);}
-    finally{ocrEnabled.disabled=false;}
+  const ocrEnabled = view.querySelector<HTMLInputElement>("#ocr-enabled")!;
+  const ocrState = view.querySelector<HTMLElement>("#ocr-status")!;
+  const ocrResult = view.querySelector<HTMLElement>("#ocr-result")!;
+  const ocrDownload = view.querySelector<HTMLButtonElement>("#ocr-download")!;
+  let ocrPoll = 0;
+  const renderOcrStatus = (state: DocumentModelStatus) => {
+    if (!ocrEnabled.disabled) ocrEnabled.checked = state.enabled;
+    const download = state.download;
+    const running = download?.state === "running";
+    const status = running ? "모델 다운로드 중" : !state.enabled ? "사용 안 함" : state.installed && state.supported ? "사용 가능" : download?.available ? "모델 다운로드 필요" : "실행 환경 확인 필요";
+    const size = running ? `${formatBytes(download.downloaded_bytes)} / ${formatBytes(download.total_bytes)}`
+      : state.installed ? "모델 설치됨" : download?.available ? formatBytes(download.total_bytes) : "모델 미설치";
+    const error = download?.error || (state.enabled && !download?.available ? state.error : null);
+    const progress = running && download.total_bytes > 0
+      ? `<progress value="${Math.min(download.downloaded_bytes, download.total_bytes)}" max="${download.total_bytes}" aria-label="MinerU Pro 다운로드 진행 상태"></progress>` : "";
+    ocrState.innerHTML = `<strong>${status}</strong>${progress}<span>${size}${state.loaded ? " · 현재 작업 처리 중" : ""}</span>${error ? `<small class="error">${h(error)}</small>` : ""}`;
+    ocrDownload.hidden = !download?.available || state.installed;
+    ocrDownload.disabled = running;
+    ocrDownload.querySelector("span")!.textContent = running ? "다운로드 중…" : download?.state === "failed" ? "다시 시도" : "MinerU Pro 다운로드";
   };
-  const renderRerankerStatus=(state:any)=>{Object.assign(s.reranker,state);if(!rerankerEnabled.disabled)rerankerEnabled.checked=state.enabled;document.querySelector<HTMLButtonElement>("#reranker-test")!.disabled=!state.enabled;const labels:Record<string,string>={ready:"로컬 리랭커 사용 가능",downloading:"모델 다운로드 중",vector_fallback:"벡터 검색으로 대체 중",disabled:"사용 안 함"};rerankerState.innerHTML=`<strong>${h(labels[state.effective_status]||state.effective_status)}</strong><span>${state.installed?`설치됨 · ${formatBytes(state.bytes)}`:state.download?.state==='running'?`받은 파일 ${formatBytes(state.bytes)}`:'모델 미설치'}</span>${state.download?.error?`<small class="error">${h(state.download.error)}</small>`:''}`;rerankerDownload.hidden=Boolean(state.installed);rerankerDownload.disabled=state.download?.state==='running';rerankerDownload.textContent=state.download?.state==='running'?"다운로드 중…":"모델 다운로드";rerankerDelete.hidden=!state.installed;};renderRerankerStatus(rerankerStatus);
-  const pollReranker=async()=>{if(!document.querySelector("#reranker-status"))return;const state=await api("/settings/reranker");renderRerankerStatus(state);if(state.download?.state==='running')window.setTimeout(()=>void pollReranker(),1000);else if(state.download?.state==='complete')toast("리랭커 모델 다운로드가 완료됐습니다.");};
+  const pollOcrStatus = async (initial?: DocumentModelStatus) => {
+    const poll = ++ocrPoll;
+    if (!ocrState.isConnected) return;
+    const state: DocumentModelStatus | null = initial ?? await api(documentModelPath).catch(() => null);
+    if (!state || poll !== ocrPoll || !ocrState.isConnected) return;
+    renderOcrStatus(state);
+    if (state.download?.state === "running") window.setTimeout(() => {
+      if (poll === ocrPoll) void pollOcrStatus();
+    }, 1200);
+  };
+  void pollOcrStatus(documentStatus);
+  ocrEnabled.onchange = async () => {
+    const enabled = ocrEnabled.checked;
+    ocrEnabled.disabled = true;
+    ocrResult.textContent = "저장 중…";
+    try {
+      const state: DocumentModelStatus = await api(documentModelPath, { method: "PUT", body: JSON.stringify({ enabled }) });
+      s.document_analysis = { ...s.document_analysis, enabled: state.enabled };
+      await pollOcrStatus(state);
+      ocrResult.textContent = enabled ? "OCR을 켰습니다." : "OCR을 껐습니다.";
+    } catch (error) {
+      ocrEnabled.checked = !enabled;
+      ocrResult.textContent = String(error);
+      toast(String(error), true);
+    } finally {
+      ocrEnabled.disabled = false;
+    }
+  };
+  ocrDownload.onclick = async () => {
+    ocrDownload.disabled = true;
+    try {
+      ocrResult.textContent = "";
+      await pollOcrStatus(await api(`${documentModelPath}/download`, { method: "POST" }));
+    } catch (error) {
+      ocrDownload.disabled = false;
+      ocrResult.textContent = String(error);
+    }
+  };
+  const renderRerankerStatus=(state:any)=>{Object.assign(s.reranker,state);if(!rerankerEnabled.disabled)rerankerEnabled.checked=state.enabled;document.querySelector<HTMLButtonElement>("#reranker-test")!.disabled=!state.enabled;const labels:Record<string,string>={ready:"로컬 리랭커 사용 가능",downloading:"모델 다운로드 중",vector_fallback:"벡터 검색으로 대체 중",disabled:"사용 안 함"};rerankerState.innerHTML=`<strong>${h(labels[state.effective_status]||state.effective_status)}</strong><span>${state.installed?`설치됨 · ${formatBytes(state.bytes)}`:state.download?.state==='running'?`받은 파일 ${formatBytes(state.bytes)}`:'모델 미설치'}</span>${state.download?.error?`<small class="error">${h(state.download.error)}</small>`:''}`;rerankerDownload.hidden=Boolean(state.installed);rerankerDownload.disabled=state.download?.state==='running';rerankerDownload.querySelector("span")!.textContent=state.download?.state==='running'?"다운로드 중…":state.download?.state==='failed'?"다시 시도":"리랭커 다운로드";rerankerDelete.hidden=!state.installed;};renderRerankerStatus(rerankerStatus);
+  let rerankerPoll = 0;
+  const pollReranker = async () => {
+    const poll = ++rerankerPoll;
+    if (!rerankerState.isConnected) return;
+    const state = await api("/settings/reranker").catch(() => null);
+    if (!state || poll !== rerankerPoll || !rerankerState.isConnected) return;
+    renderRerankerStatus(state);
+    if (state.download?.state === "running") window.setTimeout(() => {
+      if (poll === rerankerPoll) void pollReranker();
+    }, 1000);
+    else if (state.download?.state === "complete") toast("리랭커 모델 다운로드가 완료됐습니다.");
+  };
   document.querySelector<HTMLButtonElement>("#reranker-save")!.onclick=async()=>{try{const state=await api("/settings/reranker",{method:"PUT",body:JSON.stringify(rerankerValues())});renderRerankerStatus(state);toast("리랭커 설정을 저장했습니다.");}catch(e){toast(String(e),true)}};
   rerankerDownload.onclick=async()=>{rerankerDownload.disabled=true;try{const state=await api("/settings/reranker/download",{method:"POST",body:JSON.stringify(rerankerValues())});renderRerankerStatus(state);void pollReranker();}catch(e){rerankerDownload.disabled=false;toast(String(e),true)}};
   rerankerDelete.onclick=async()=>{const approved=await confirmAction("리랭커 모델 삭제",`KNU 전용 ${rerankerModel.value} 모델 파일을 삭제합니다. 검색은 벡터 방식으로 계속 동작합니다.`,"모델 삭제");if(!approved)return;try{const state=await api("/settings/reranker/model",{method:"DELETE"});renderRerankerStatus(state);toast("리랭커 모델을 삭제했습니다.");}catch(e){toast(String(e),true)}};
@@ -276,12 +572,29 @@ async function model(){
     'school-connection':()=>`${serverSummary(schoolBase.value)} · 추론: ${schoolReasoning.selectedLabel||'모델·서버 기본값'}`,
     'embedding-connection':()=>`${serverSummary(embeddingBase.value)} · ${embeddingChunkSize.value}자 / 중첩 ${embeddingChunkOverlap.value}자`,
   });
-  if(rebuild.state!=="running"&&(datasetData.items||[]).some((item:any)=>item.status==="building"))window.setTimeout(()=>void collection('model'),1000);
+  const modelRoot = view.querySelector<HTMLElement>('.model-settings')!;
+  const modelListRefresh = { embedding: refreshEmbeddingModels, refine: refreshRefineModels, chat: refreshSchoolModels };
+  const providerSelects = { embedding: embeddingProvider, refine: refineProvider, chat: schoolProvider };
+  const loadedModelTabs = new Set<ModelTab>();
+  const showModelTab = (tab: ModelTab) => {
+    activeModelTab = tab;
+    if (tab === "document" || tab === "reranker") return;
+    providerSelects[tab].dispatchEvent(new Event("provider-refresh"));
+    if (!loadedModelTabs.has(tab)) {
+      loadedModelTabs.add(tab);
+      void modelListRefresh[tab]();
+    }
+  };
+  bindModelTabs(modelRoot, showModelTab);
+  showModelTab(activeModelTab);
+  if (rebuild.state !== "running" && (datasetData.items || []).some((item:any) => item.status === "building")) {
+    window.setTimeout(() => { if (modelRoot.isConnected && activeModelTab === "embedding") void refreshModelSettings(); }, 1000);
+  }
 }
 function codexAccountMarkup(items:CodexAccount[]){return items.length?`<div class="account-grid">${items.map(a=>`<div class="account codex-account"><div><strong>${h(a.email||a.label)}</strong><span>${h(a.account_id||'계정 ID 없음')}</span></div><span class="account-status ${a.active?'active':''}">${a.active?'사용 중':'대기'}</span><button data-codex-select="${h(a.id)}" class="ghost" ${a.active?'disabled':''}>선택</button><button data-codex-remove="${h(a.id)}" class="danger">로그아웃</button></div>`).join('')}</div>`:'<div class="empty compact">Codex에 로그인된 계정이 없습니다.</div>'}
-function bindCodexAccountButtons(refresh:()=>Promise<unknown>=()=>collection('model')){document.querySelectorAll<HTMLButtonElement>("[data-codex-select]").forEach(b=>b.onclick=async()=>{await api(`/auth/codex/accounts/${b.dataset.codexSelect}/select`,{method:"PUT"});toast("사용할 Codex 계정을 바꿨습니다.");await refresh()});document.querySelectorAll<HTMLButtonElement>("[data-codex-remove]").forEach(b=>b.onclick=()=>confirmAccountChange(b,{title:"Codex 계정 로그아웃",message:"이 장치의 KNU Server에서 Codex 계정을 로그아웃할까요?\nCodmes나 ChatGPT 계정은 영향받지 않습니다.",label:"로그아웃",pending:"로그아웃 중…",success:"계정을 로그아웃했습니다.",run:()=>api(`/auth/codex/accounts/${encodeURIComponent(b.dataset.codexRemove!)}`,{method:"DELETE"}),refresh}));}
+function bindCodexAccountButtons(refresh:()=>Promise<unknown>=()=>refreshModelSettings()){document.querySelectorAll<HTMLButtonElement>("[data-codex-select]").forEach(b=>b.onclick=async()=>{await api(`/auth/codex/accounts/${b.dataset.codexSelect}/select`,{method:"PUT"});toast("사용할 Codex 계정을 바꿨습니다.");await refresh()});document.querySelectorAll<HTMLButtonElement>("[data-codex-remove]").forEach(b=>b.onclick=()=>confirmAccountChange(b,{title:"Codex 계정 로그아웃",message:"이 장치의 KNU Server에서 Codex 계정을 로그아웃할까요?\nCodmes나 ChatGPT 계정은 영향받지 않습니다.",label:"로그아웃",pending:"로그아웃 중…",success:"계정을 로그아웃했습니다.",run:()=>api(`/auth/codex/accounts/${encodeURIComponent(b.dataset.codexRemove!)}`,{method:"DELETE"}),refresh}));}
 function setModelOptions(select:HTMLSelectElement,models:string[],current:string,input:HTMLInputElement=document.querySelector("#model-name") as HTMLInputElement){select.innerHTML=models.map(x=>`<option value="${h(x)}">${h(x)}</option>`).join('');if(models.includes(current))select.value=current;else if(models.length){select.value=models[0];input.value=models[0];}}
-async function startCodexLogin(onAuthenticated:()=>Promise<unknown>=()=>collection('model')){try{const session=await api("/auth/codex/login",{method:"POST"});await invoke("open_auth_url",{url:session.verification_url});const state=document.querySelector("#login-state")!;state.innerHTML=`<div class="login-code"><div><span>브라우저에 아래 코드를 입력하세요</span><strong>${h(session.user_code)}</strong></div><button id="copy-code" class="ghost">코드 복사</button></div>`;document.querySelector<HTMLButtonElement>("#copy-code")!.onclick=async()=>{await navigator.clipboard.writeText(session.user_code);toast("코드를 복사했습니다.")};codexLoginTimer=window.setInterval(async()=>{try{const r=await api(`/auth/codex/login/${session.id}`);if(r.status==="approved"){clearInterval(codexLoginTimer!);codexLoginTimer=null;toast("Codex 로그인이 완료됐습니다.");await onAuthenticated()}else if(["error","expired","canceled"].includes(r.status)){clearInterval(codexLoginTimer!);codexLoginTimer=null;state.innerHTML=`<p class="error">${h(r.error||'로그인이 완료되지 않았습니다.')}</p>`;}}catch{}},Math.max(3000,session.interval*1000));}catch(e){toast(String(e),true)}}
+async function startCodexLogin(onAuthenticated:()=>Promise<unknown>=()=>refreshModelSettings()){try{const session=await api("/auth/codex/login",{method:"POST"});await invoke("open_auth_url",{url:session.verification_url});const state=document.querySelector("#login-state")!;state.innerHTML=`<div class="login-code"><div><span>브라우저에 아래 코드를 입력하세요</span><strong>${h(session.user_code)}</strong></div><button id="copy-code" class="ghost">코드 복사</button></div>`;document.querySelector<HTMLButtonElement>("#copy-code")!.onclick=async()=>{await navigator.clipboard.writeText(session.user_code);toast("코드를 복사했습니다.")};codexLoginTimer=window.setInterval(async()=>{try{const r=await api(`/auth/codex/login/${session.id}`);if(r.status==="approved"){clearInterval(codexLoginTimer!);codexLoginTimer=null;toast("Codex 로그인이 완료됐습니다.");await onAuthenticated()}else if(["error","expired","canceled"].includes(r.status)){clearInterval(codexLoginTimer!);codexLoginTimer=null;state.innerHTML=`<p class="error">${h(r.error||'로그인이 완료되지 않았습니다.')}</p>`;}}catch{}},Math.max(3000,session.interval*1000));}catch(e){toast(String(e),true)}}
 function crawlQueueRows(run:any){return crawlNoticeRows(run).map((notice,index)=>({...notice,_fallbackOrder:index+1})).sort((a,b)=>Number(a.queue_order||a._fallbackOrder)-Number(b.queue_order||b._fallbackOrder)).map((notice,index)=>({...notice,queue_order:Number(notice.queue_order||index+1)}));}
 function queueItemState(notice:any){if(notice.status==='failed')return 'failed';if(['complete','skipped','excluded'].includes(notice.status))return 'complete';if(['processing','ready','refining','stored'].includes(notice.status))return 'active';return 'waiting';}
 function queueItemDetail(notice:any){for(const attachment of Object.values(notice.attachments||{}) as any[]){const step=(attachment.substeps||[]).find((value:any)=>value.status==='processing'||value.status==='failed');if(step){const count=Number(step.total)>0?` · ${Number(step.completed||0)} / ${Number(step.total)}`:'';return `${step.label||step.key}${count}`;}}return notice.stage||crawlStatusLabel(notice.status);}
@@ -312,7 +625,39 @@ function renderManagementSummary(run:any,storage:any,state:any=latestCrawlState)
   context.querySelector<HTMLButtonElement>('.queue-clear')?.addEventListener('click',()=>{const count=crawlNotifications!.clearCompleted(run,allRows);crawlQueueFilter='all';renderManagementSummary(run,storage,state);if(count)toast(`완료된 수집 알림 ${count}개를 지웠습니다.`);});
   context.querySelector<HTMLButtonElement>('#crawl-queue-toggle')!.onclick=()=>{if(crawlQueueOpen)closeQueue();else{crawlQueueOpen=true;renderManagementSummary(run,storage,state)}};context.querySelector<HTMLButtonElement>('.queue-close')?.addEventListener('click',closeQueue);context.querySelector<HTMLButtonElement>('.queue-all')?.addEventListener('click',()=>{crawlQueueExpanded=true;renderManagementSummary(run,storage,state)});context.querySelectorAll<HTMLButtonElement>('[data-queue-filter]').forEach(button=>button.onclick=()=>{crawlQueueFilter=button.dataset.queueFilter as typeof crawlQueueFilter;renderManagementSummary(run,storage,state)});context.querySelectorAll<HTMLButtonElement>('[data-queue-url]').forEach(button=>button.onclick=()=>openQueuedNotice(button.dataset.queueUrl||''));context.querySelectorAll<HTMLButtonElement>('[data-crawl-control]').forEach(button=>button.onclick=()=>void runHeaderCrawlAction(button.dataset.crawlControl||'',button));
 }
-async function collection(section: CollectionSection = activeCollectionSection){stopViewPolling();activeCollectionSection=section;if(section==='accounts')document.querySelector("#header-context")!.innerHTML="";await (section==='data'?notices('notice'):section==='academic'?notices('academic'):section==='accounts'?accounts():section==='schema'?databaseModel():section==='crawl'?crawl():model());const view=document.querySelector<HTMLElement>("#view")!;view.insertAdjacentHTML('afterbegin',`<div class="section-tabs"><button data-collection-section="data" class="${section==='data'?'active':''}">공지</button><button data-collection-section="academic" class="${section==='academic'?'active':''}">대학생활</button><button data-collection-section="accounts" class="${section==='accounts'?'active':''}">계정</button><button data-collection-section="schema" class="${section==='schema'?'active':''}">DB 구조</button><button data-collection-section="crawl" class="${section==='crawl'?'active':''}">수집 설정</button><button data-collection-section="model" class="${section==='model'?'active':''}">모델 설정</button></div>`);view.querySelectorAll<HTMLButtonElement>("[data-collection-section]").forEach(button=>button.onclick=()=>void collection(button.dataset.collectionSection as CollectionSection));if(section==='accounts')return;const [crawlState,storage]=await Promise.all([api("/crawl/status"),api("/notices/storage")]);latestCrawlState=crawlState;latestNoticeStorage=storage;renderManagementSummary(crawlState.run||{},storage,crawlState);}
+async function collection(section: CollectionSection = activeCollectionSection) {
+  stopViewPolling();
+  activeCollectionSection = section;
+  const view = document.querySelector<HTMLElement>("#view")!;
+  if (section === "accounts") document.querySelector("#header-context")!.innerHTML = "";
+  const sections: Record<CollectionSection, [string, () => Promise<void>]> = {
+    data: ["공지", () => notices("notice")],
+    academic: ["대학생활", () => notices("academic")],
+    accounts: ["계정", accounts],
+    schema: ["DB 구조", databaseModel],
+    crawl: ["수집 설정", crawl],
+  };
+  try {
+    await sections[section][1]();
+  } catch (error) {
+    if (document.querySelector("main")?.dataset.page !== "management") return;
+    view.innerHTML = `<div class="empty error">${h(error)}</div>`;
+  }
+  if (document.querySelector("main")?.dataset.page !== "management") return;
+  const tabs = Object.entries(sections).map(([id, [label]]) =>
+    `<button type="button" data-collection-section="${id}" class="${section === id ? "active" : ""}">${label}</button>`);
+  view.insertAdjacentHTML("afterbegin", `<div class="section-tabs">${tabs.join("")}</div>`);
+  view.querySelectorAll<HTMLButtonElement>("[data-collection-section]").forEach(button => {
+    button.onclick = () => void collection(button.dataset.collectionSection as CollectionSection);
+  });
+  if (section === "accounts" || !runtime.running) return;
+  const results = await Promise.all([api("/crawl/status"), api("/notices/storage")]).catch(() => null);
+  if (!results || document.querySelector("main")?.dataset.page !== "management") return;
+  const [crawlState, storage] = results;
+  latestCrawlState = crawlState;
+  latestNoticeStorage = storage;
+  renderManagementSummary(crawlState.run || {}, storage, crawlState);
+}
 
 async function databaseModel(){
   const data=await api("/database/schema");
@@ -568,7 +913,11 @@ async function crawl(){
 }
 
 window.addEventListener("keydown",event=>{if(event.key!=="Escape")return;const dialog=document.querySelector<HTMLDialogElement>("#notice-dialog");if(dialog?.open){event.preventDefault();dialog.close();}});
-shell(); refreshRuntime().then(()=>openTab("dashboard")); setInterval(()=>refreshRuntime().catch(()=>{}),4000);
+shell();
+void openTab("dashboard").then(() => {
+  if (runtime?.model_setup && shouldShowModelSetup(runtime.data_root, runtime.model_setup === "first_launch")) showModelSetup();
+});
+setInterval(()=>refreshRuntime().catch(()=>{}),4000);
 
 async function network(){
  await refreshRuntime();

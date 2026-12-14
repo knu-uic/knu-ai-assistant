@@ -84,7 +84,7 @@ class CrawlOptions:
         )
 
 
-def _resume_detail_urls(crawler, urls, checkpoints, persist, *, on_progress=None, pinned_urls=(), registered=None):
+def _resume_detail_urls(crawler, urls, checkpoints, persist, *, on_progress=None, registered=None):
     """Resume known URLs even if a long analysis moved them off the list page."""
     from db.document_jobs import DocumentPending, resume_notice
     for url in urls:
@@ -97,7 +97,7 @@ def _resume_detail_urls(crawler, urls, checkpoints, persist, *, on_progress=None
                 on_progress({"event": "notice_status", "source_code": crawler.SOURCE_CODE,
                     "url": url, "title": (registered or {}).get(url, {}).get("title"),
                     "status": "processing", "stage": "본문·첨부파일 수집 중"})
-            item = crawler.crawl_detail(url, is_pinned=url in pinned_urls,
+            item = crawler.crawl_detail(url, is_pinned=(registered or {}).get(url, {}).get("is_pinned", False),
                 detail_checkpoint=checkpoints.get(url), on_attachment_checkpoint=save_crawl_attachment_checkpoint,
                 on_progress=on_progress)
         except DocumentPending:
@@ -175,9 +175,10 @@ def run_ingest(
             detail_checkpoints = load_crawl_detail_checkpoints(source_id, options.notice_urls) if options.notice_urls else load_crawl_detail_checkpoints(source_id)
             registered = None
             if options.notice_urls:
-                from db.documents import registered_detail_urls
+                from db.documents import reconcile_registered_notice_history, registered_detail_urls
                 registered = registered_detail_urls(source_id, options.notice_urls)
                 completed = [url for url, value in registered.items() if value.get('stored')]
+                reconcile_registered_notice_history(completed)
                 for url in completed:
                     skipped_count += 1
                     if on_progress:
@@ -226,7 +227,7 @@ def run_ingest(
             }
 
         crawled_iterator = _resume_detail_urls(mod, remaining_urls, detail_checkpoints, persist_collected_notice,
-            on_progress=on_progress, pinned_urls=pinned_urls, registered=registered) if options.notice_urls and uses_url_registry else (
+            on_progress=on_progress, registered=registered) if options.notice_urls and uses_url_registry else (
             mod.crawling(**crawl_kwargs)
             if uses_url_registry
             else mod.crawling(should_skip=document_is_current)
@@ -382,6 +383,7 @@ def run_ingest(
                 extra=extra,
                 posted_at=posted_at,
                 is_pinned=bool(item.get("is_pinned")),
+                apply_registered_notice_history=bool(options.notice_urls),
             )
             insert_assets(document_id, assets)
             if (extra or {}).get('retrieval_mode') != 'curriculum_sql':

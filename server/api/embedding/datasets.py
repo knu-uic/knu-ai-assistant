@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from api.runtime_settings import load_settings, save_settings
 from db.pool import sync_pool
+from embedding import managed_model
 from psycopg import sql
 
 
@@ -131,6 +132,11 @@ def activate_dataset(dataset_id: int, *, api_key: str = "") -> dict:
         raise ValueError("임베딩 데이터셋을 찾을 수 없습니다.")
     if dataset["status"] != "ready" or dataset["completed_at"] is None:
         raise ValueError("완료된 임베딩 데이터셋만 사용할 수 있습니다.")
+    if dataset["provider"] == managed_model.PROVIDER and (
+        not managed_model.supported() or dataset["model"] != managed_model.MODEL
+        or managed_model.installed_model() is None
+    ):
+        raise ValueError("이 데이터셋의 KNU 임베딩 모델 준비를 먼저 완료하세요.")
     settings = load_settings()
     previous = settings["embedding"]
     settings["embedding"] = {

@@ -1,8 +1,9 @@
-"""Status for the bundled, lazily loaded MinerU Pro recognizer."""
+"""Status for the lazily loaded MinerU Pro recognizer."""
 from __future__ import annotations
 import gc
 import sys
 from parsers import mineru_runtime as runtime
+from api import mineru_download
 from api.runtime_settings import load_settings
 
 MODEL_ID=runtime.MODEL_ID
@@ -37,7 +38,8 @@ def status():
     active=enabled()
     state=('ready' if value['installed'] and value['supported'] else 'missing') if active else 'disabled'
     if not value['supported']:error=' '.join(filter(None,[error,'내장 문서 인식 실행 환경을 확인하세요. 앱을 다시 설치하세요.']))
-    return {**value,'enabled':active,'state':state,'error':error,'path':path,'artifactModel':MODEL_ID}
+    return {**value,'enabled':active,'state':state,'error':error,'path':path,'artifactModel':MODEL_ID,
+            'download':mineru_download.status(installed=value['installed'])}
 
 
 def extract(image,*,layout_only=False,allow_partial=False):

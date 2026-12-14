@@ -63,6 +63,11 @@ def bundled_model_path():
     return Path(__file__).resolve().parent/'models'/'mineru'/MODEL_REVISION
 
 
+def managed_model_root():
+    value = os.getenv('KNU_MANAGED_MINERU_ROOT')
+    return Path(value).expanduser() if value else None
+
+
 def _required_files(path):
     if not all((path/name).is_file() and (path/name).stat().st_size>0 for name in MODEL_FILES):
         raise RuntimeError('MinerU Pro 모델 파일이 없습니다. 앱을 다시 설치하거나 개발 환경 setup을 실행하세요.')
@@ -104,10 +109,20 @@ def model_path():
             raise RuntimeError('PDF_MINERU_MODEL_PATH는 고정 리비전 snapshot 디렉터리여야 합니다.')
         if (path/BUNDLE_MANIFEST).exists():validate_bundle(path)
         return _required_files(path)
+    managed = managed_model_root()
+    if managed is not None:
+        try:
+            validate_bundle(managed / MODEL_REVISION)
+        except RuntimeError:
+            pass
+        else:
+            return managed / MODEL_REVISION
     bundled=bundled_model_path()
     if bundled.parent.exists():
         validate_bundle(bundled)
         return bundled
+    if managed is not None:
+        raise RuntimeError('OCR을 사용하려면 모델 설정에서 MinerU Pro를 다운로드하세요.')
     from huggingface_hub import snapshot_download
     # Reuse a completed shared checkpoint even when an app gives other models
     # a private HF_HOME. Public document weights need not be duplicated per app.

@@ -25,6 +25,9 @@ def load_reranker(model_name: str, max_length: int):
 def check_runtime():
     """Installer check without loading or downloading a model checkpoint."""
     if backend() == "mlx":
+        from retrieval.private_ai_core import configured
+        if configured():
+            return {"backend": "mlx-private-core"}
         from retrieval.mlx_reranker import MlxReranker
     else:
         from sentence_transformers import CrossEncoder

@@ -24,6 +24,7 @@
   },
   "knuLocalFiles": [
     "blocks.py",
-    "raster.py"
+    "raster.py",
+    "runtime.py"
   ]
 }

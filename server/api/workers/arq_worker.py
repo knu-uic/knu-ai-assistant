@@ -360,7 +360,7 @@ def _refresh_lms_todo(student_id: str) -> str:
     from pathlib import Path
     from tempfile import TemporaryDirectory
 
-    from api.sessions import load_portal_session, load_session
+    from api.sessions import load_canvas_token, load_portal_session, load_session
     from sync.common import canvas_token_path
     from sync.device_identity import SchoolSessionRejected
     from sync.lms_login import reuse_portal_login
@@ -370,6 +370,16 @@ def _refresh_lms_todo(student_id: str) -> str:
     with TemporaryDirectory() as directory:
         state_path = Path(directory) / "lms_storage_state.json"
         token_path = canvas_token_path(state_path)
+        credential = load_canvas_token(student_id)
+        if credential:
+            token_path.write_text(credential["token"], encoding="utf-8")
+            if session:
+                state_path.write_text(session["storage_state"], encoding="utf-8")
+            try:
+                run_lms_sync(student_id, state_path=state_path, require_linked_student=True)
+                return "completed"
+            except SchoolSessionRejected:
+                token_path.unlink(missing_ok=True)
         if session:
             state_path.write_text(session["storage_state"], encoding="utf-8")
             if session.get("canvas_token"):

@@ -11,7 +11,7 @@ def test_search_maps_rows(monkeypatch):
         "KNU", "학사과", "notice", None, "요약문", "바디", None,
     )]
     import interfaces.http.client.search as m
-    monkeypatch.setattr(m, "embed_query", lambda q: [0.1, 0.2, 0.3])
+    monkeypatch.setattr(m, "embed_query", lambda q, _settings: [0.1, 0.2, 0.3])
     monkeypatch.setattr(m, "search_chunks", lambda vec, **kw: fake_rows)
     with TestClient(app) as client:
         r = client.get("/api/search?q=수강신청&limit=5")
@@ -38,7 +38,7 @@ def test_search_returns_only_the_image_referenced_by_the_chunk(monkeypatch):
         "cse_notice", "컴퓨터공학과", "notice", "컴퓨터공학과", None, None, None, figures,
     )]
     import interfaces.http.client.search as m
-    monkeypatch.setattr(m, "embed_query", lambda q: [0.1])
+    monkeypatch.setattr(m, "embed_query", lambda q, _settings: [0.1])
     monkeypatch.setattr(m, "search_chunks", lambda vec, **kw: fake_rows)
 
     with TestClient(app) as client:
@@ -55,7 +55,7 @@ def test_search_nan_score_coerced_to_zero(monkeypatch):
         "KNU", "기타과", "notice", None, None, None, None,
     )]
     import interfaces.http.client.search as m
-    monkeypatch.setattr(m, "embed_query", lambda q: [0.0])
+    monkeypatch.setattr(m, "embed_query", lambda q, _settings: [0.0])
     monkeypatch.setattr(m, "search_chunks", lambda vec, **kw: fake_rows)
     with TestClient(app) as client:
         r = client.get("/api/search?q=x")
@@ -65,7 +65,7 @@ def test_search_nan_score_coerced_to_zero(monkeypatch):
 
 def test_search_empty(monkeypatch):
     import interfaces.http.client.search as m
-    monkeypatch.setattr(m, "embed_query", lambda q: [0.0])
+    monkeypatch.setattr(m, "embed_query", lambda q, _settings: [0.0])
     monkeypatch.setattr(m, "search_chunks", lambda vec, **kw: [])
     with TestClient(app) as client:
         r = client.get("/api/search?q=없는질문")

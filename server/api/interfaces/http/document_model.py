@@ -1,7 +1,7 @@
 """Authenticated controls for the lazy MinerU Pro document model."""
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, StrictBool
-from api import document_model
+from api import document_model, mineru_download
 from api.runtime_settings import update_settings_section
 from interfaces.http.admin import require_admin
 
@@ -28,4 +28,13 @@ def update(req: DocumentModelSettings):
 @router.post("/admin/settings/document-model/unload")
 def unload():
     document_model.unload()
+    return document_model.status()
+
+
+@router.post("/admin/settings/document-model/download")
+def start_download():
+    try:
+        mineru_download.start_download()
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
     return document_model.status()

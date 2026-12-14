@@ -270,9 +270,9 @@ def embed_document_chunks(
 
 
 
-def embed_query(query: str) -> list[float]:
+def embed_query(query: str, settings: dict | None = None) -> list[float]:
     """검색 쿼리 임베딩."""
-    settings = load_settings().get("embedding", {})
+    settings = settings if settings is not None else load_settings().get("embedding", {})
     with local_inference_slot(str(settings.get("provider") or "")):
         return get_embeddings(settings).embed_query(
             (query or "").strip()

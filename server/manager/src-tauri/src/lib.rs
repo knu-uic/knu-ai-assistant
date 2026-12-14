@@ -1,5 +1,6 @@
 mod development;
 mod manager;
+mod managed_office;
 mod network;
 mod gateway;
 mod standalone;
@@ -8,7 +9,7 @@ mod model_providers;
 use manager::{
     clear_logs, export_notice_data, import_notice_data, open_auth_url,
     get_network_settings, save_network_settings, open_external_url, runtime_status, shutdown_managed_server,
-    start_server, stop_server, ManagerState,
+    prepare_office, start_server, stop_server, ManagerState,
 };
 use tauri::{
     menu::{Menu, MenuItem},
@@ -75,6 +76,7 @@ pub fn run() {
         .setup(|app| {
             let state = ManagerState::new(app.handle());
             app.manage(state);
+            prepare_office(app.handle().clone());
             #[cfg(target_os = "macos")]
             let _ = app.set_activation_policy(tauri::ActivationPolicy::Accessory);
 
@@ -135,6 +137,7 @@ pub fn run() {
             model_providers::model_providers_run,
             model_providers::model_providers_cancel,
             runtime_status,
+            prepare_office,
 
             get_network_settings,
             save_network_settings,

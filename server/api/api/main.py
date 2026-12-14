@@ -1,5 +1,7 @@
 from contextlib import asynccontextmanager
+import os
 
+import anyio
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -9,14 +11,40 @@ from interfaces.http.gateway import GatewayMiddleware
 from config import WEB_CORS_ORIGINS
 from db.pool import pool
 from api.ratelimit import limiter
+from api.runtime_settings import load_settings, save_settings, settings_path
+from embedding import managed_model
+from retrieval.private_ai_core import supervise
 from interfaces.http.routes import register_http_routes
 from interfaces.mcp import create_mcp_app, mcp_asgi_app
+
+
+async def _prepare_managed_embedding() -> None:
+    if not managed_model.supported():
+        return
+    settings = load_settings()
+    if os.getenv("KNU_MANAGED_EMBEDDING_DEFAULT") == "1" and not settings_path().exists():
+        async with pool.connection() as conn:
+            cursor = await conn.execute("SELECT EXISTS (SELECT 1 FROM content)")
+            has_content = (await cursor.fetchone())[0]
+        # Keep even the implicit Ollama profile of a database from an older app.
+        if not has_content and not settings_path().exists():
+            settings["embedding"].update(
+                provider=managed_model.PROVIDER, model=managed_model.MODEL,
+                dimension=managed_model.DIMENSION, base_url="", api_key="",
+            )
+            save_settings(settings)
+    if (os.getenv("KNU_MANAGED_EMBEDDING_ON_DEMAND") != "1"
+            and load_settings()["embedding"]["provider"] == managed_model.PROVIDER):
+        await anyio.to_thread.run_sync(managed_model.start_download)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await pool.open()
+    engine = supervise()
+    await anyio.to_thread.run_sync(engine.__enter__)
     try:
+        await _prepare_managed_embedding()
         mcp_app = create_mcp_app()
         mcp_asgi_app.app = mcp_app
         async with mcp_app.router.lifespan_context(mcp_app):
@@ -25,6 +53,7 @@ async def lifespan(app: FastAPI):
         from api import document_model
         document_model.unload()
         mcp_asgi_app.app = None
+        await anyio.to_thread.run_sync(engine.__exit__, None, None, None)
         await pool.close()
 
 

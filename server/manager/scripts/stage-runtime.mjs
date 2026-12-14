@@ -3,11 +3,10 @@ import path from "node:path";
 import process from "node:process";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { copyApiSource } from "./runtime-layout.mjs";
+import { copyApiSource, stagePrivateAICore } from "./runtime-layout.mjs";
 import { prepareCaddy, CADDY_VERSION } from "./prepare-caddy.mjs";
 import { prepareHwpReader } from "./prepare-hwp-reader.mjs";
 import { prepareOfficeEngine } from "./prepare-office-engine.mjs";
-import { prepareDocumentModel } from "./prepare-document-model.mjs";
 
 const managerRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const repoRoot = path.resolve(managerRoot, "../..");
@@ -16,6 +15,10 @@ const appRoot = path.join(stageRoot, "knu");
 const pythonBuildRoot = path.join(stageRoot, ".python-build");
 const browserRoot = path.join(appRoot, ".playwright");
 const nodeRoot = path.join(stageRoot, "node");
+const privateCore = process.env.KNU_BUILD_PRIVATE_AI_CORE;
+if (privateCore && (process.platform !== "darwin" || process.arch !== "arm64")) {
+  throw new Error("The compiled Private AI Core bundle targets Apple Silicon.");
+}
 const uv = process.env.KNU_MANAGER_UV || (process.platform === "win32" ? "uv.exe" : "uv");
 
 for (const variable of ["KNU_POSTGRES_RUNTIME", "KNU_REDIS_RUNTIME", "KNU_JAVA_RUNTIME", "KNU_NODE_RUNTIME"]) {
@@ -35,7 +38,12 @@ await fs.rm(stageRoot, { recursive: true, force: true });
 await fs.mkdir(appRoot, { recursive: true });
 await fs.writeFile(path.join(stageRoot, ".gitkeep"), "Standalone runtime is staged here before release bundling.\n");
 
-await copyApiSource(repoRoot, appRoot);
+if (privateCore) {
+  const stagedCore = path.join(stageRoot, "private-ai-core");
+  await stagePrivateAICore(path.resolve(privateCore), stagedCore);
+  await run(path.join(stagedCore, "ai_core.bin"), ["--smoke"], stagedCore);
+}
+await copyApiSource(repoRoot, appRoot, { compiledCore: Boolean(privateCore) });
 await prepareCaddy({ destination: path.join(stageRoot, "caddy"), cacheRoot: path.join(managerRoot, ".dev/caddy-cache") });
 if (process.platform === "darwin") {
   // The server and Playwright only need the Node executable and its notices.
@@ -48,14 +56,28 @@ if (process.platform === "darwin") {
 }
 
 const packagedPython = await stagePortablePython();
-const documentRuntime=path.join(appRoot,'server/api/parsers/mineru_runtime.py');
-const documentModel=await prepareDocumentModel({python:packagedPython,runtime:documentRuntime,modelRoot:path.join(path.dirname(documentRuntime),'models/mineru')});
+await run(packagedPython, ["-B", "parsers/mineru_runtime.py", "--check-runtime"], path.join(appRoot, "server/api"));
 await stageNativeRuntime("postgres", "KNU_POSTGRES_RUNTIME", postgresChecks());
 await stageNativeRuntime("redis", "KNU_REDIS_RUNTIME", [binary("bin/redis-server")]);
 await stageNativeRuntime("java", "KNU_JAVA_RUNTIME", [binary("bin/java")]);
 await archiveJavaLegalNotices();
 await prepareHwpReader({ apiRoot: path.join(appRoot, "server/api"), python: packagedPython, cleanBuild: true });
-await prepareOfficeEngine({ apiRoot: path.join(appRoot, "server/api"), javaHome: process.env.KNU_BUILD_JAVA_HOME || process.env.JAVA_HOME, python: packagedPython });
+
+const officeSetup = process.platform === "darwin" && process.arch === "arm64"
+  ? JSON.parse(await fs.readFile(path.join(repoRoot, "server/api/tools/managed_office_release.json"), "utf8"))
+  : null;
+const apiRoot = path.join(appRoot, "server/api");
+const officeArchive = path.join(apiRoot, "tools/LibreOffice.dmg");
+let officeExecutable;
+if (officeSetup) {
+  const officeData = path.resolve(process.env.KNU_BUILD_OFFICE_DATA_ROOT || path.join(managerRoot, ".dev/office-runtime"));
+  const cachedArchive = path.resolve(process.env.KNU_BUILD_OFFICE_ARCHIVE || path.join(officeData, `LibreOffice-${officeSetup.version}.dmg`));
+  await run(packagedPython, ["-B", "tools/managed_office.py", "--download-archive", cachedArchive], apiRoot);
+  await fs.copyFile(cachedArchive, officeArchive);
+  await run(packagedPython, ["-B", "tools/managed_office.py", "--data-root", officeData], apiRoot);
+  officeExecutable = path.join(officeData, "runtime/libreoffice", officeSetup.version, "LibreOffice.app/Contents/MacOS/soffice");
+}
+await prepareOfficeEngine({ apiRoot, javaHome: process.env.KNU_BUILD_JAVA_HOME || process.env.JAVA_HOME, python: packagedPython, officeExecutable });
 
 await fs.writeFile(
   path.join(stageRoot, "runtime-manifest.json"),
@@ -64,11 +86,17 @@ await fs.writeFile(
     platform: process.platform,
     arch: process.arch,
     python: "3.12",
-    required: ["python", "postgresql-16", "pgvector", "pg_trgm", "redis", "node-agent-runtime", "rhwp-reader", "java", "office-engine", "caddy", "mineru-pro"],
-    externalRequirements: ["LibreOffice with Java UNO library"],
+    ...(privateCore && { privateAICore: { binary: "private-ai-core/ai_core.bin" } }),
+    required: ["python", "postgresql-16", "pgvector", "pg_trgm", "redis", "node-agent-runtime", "rhwp-reader", "java", "office-engine", "caddy", "mineru-runtime"],
+    externalRequirements: officeSetup ? [] : ["LibreOffice with Java UNO library"],
+    ...(officeSetup && { officeSetup: {
+      version: officeSetup.version,
+      location: "application-support",
+      archive: path.relative(stageRoot, officeArchive),
+    } }),
     node: nodeVersion,
     caddy: CADDY_VERSION,
-    documentModel:{...documentModel,path:path.relative(stageRoot,documentModel.path).split(path.sep).join('/')},
+    documentModel: { distribution: "download" },
   }, null, 2)}\n`,
 );
 
@@ -121,8 +149,9 @@ async function stagePortablePython() {
     "-c",
     "import arq, fastapi, mineru_vl_utils, pgvector, playwright, psycopg, pymupdf, pymupdf4llm, uvicorn; print('KNU Python runtime ready')",
   ], appRoot, { ...process.env, PLAYWRIGHT_BROWSERS_PATH: browserRoot });
-  await run(packagedPython, ["-B", "-c", "from retrieval.local_reranker import check_runtime; print(check_runtime())"], path.join(appRoot,"server/api"));
-  // Pinned document model weights are staged beside their runtime before signing.
+  if (!privateCore) {
+    await run(packagedPython, ["-B", "-c", "from retrieval.local_reranker import check_runtime; print(check_runtime())"], path.join(appRoot,"server/api"));
+  }
   await fs.rm(pythonBuildRoot, { recursive: true, force: true });
   return packagedPython;
 }

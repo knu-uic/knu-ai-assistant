@@ -10,7 +10,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: knu-server-manager-macos-${{ github.ref }}
+  group: knu-server-manager-macos-${{ startsWith(github.ref, 'refs/tags/knu-server-v') && 'publish' || github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -42,13 +42,6 @@ jobs:
 
       - uses: astral-sh/setup-uv@v6
 
-      - name: Install LibreOffice for the UNO adapter and smoke tests
-        run: brew install --cask libreoffice
-
-      - name: Install manager build dependencies
-        run: npm ci
-        working-directory: server/manager
-
       - name: Resolve release metadata
         id: release
         shell: bash
@@ -72,6 +65,32 @@ jobs:
             echo "tagged=false" >> "$GITHUB_OUTPUT"
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Choose tagged release storage
+        id: storage
+        if: steps.release.outputs.tagged == 'true'
+        env:
+          KNU_R2_ACCOUNT_ID: ${{ vars.KNU_R2_ACCOUNT_ID }}
+          KNU_R2_BUCKET: ${{ vars.KNU_R2_BUCKET }}
+          KNU_R2_PUBLIC_BASE_URL: ${{ vars.KNU_R2_PUBLIC_BASE_URL }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.KNU_R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.KNU_R2_SECRET_ACCESS_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -n "$KNU_R2_ACCOUNT_ID$KNU_R2_BUCKET$KNU_R2_PUBLIC_BASE_URL$AWS_ACCESS_KEY_ID$AWS_SECRET_ACCESS_KEY" ]]; then
+            node server/manager/scripts/publish-r2-release.mjs --check-config
+            echo 'target=r2' >> "$GITHUB_OUTPUT"
+          else
+            echo 'target=github' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Prepare the LibreOffice version used by KNU
+        run: bash "$GITHUB_WORKSPACE/server/manager/scripts/prepare-ci-office.sh"
+
+      - name: Install manager build dependencies
+        run: npm ci
+        working-directory: server/manager
 
       - name: Resolve Apple signing availability
         id: signing
@@ -145,6 +164,7 @@ jobs:
           site_packages="$($runtime_python -c 'import site; print(site.getsitepackages()[0])')"
           export PYTHONDONTWRITEBYTECODE=1 KNU_CONTEXT_NODE="$PWD/../../../node/bin/node" PYTHONPATH="$PWD:$site_packages"
           export PLAYWRIGHT_NODEJS_PATH="$KNU_CONTEXT_NODE" PLAYWRIGHT_BROWSERS_PATH="$PWD/../../.playwright"
+          export KNU_MANAGED_OFFICE_ROOT="$KNU_CI_OFFICE_ROOT"
           uvx --python "$runtime_python" --with-requirements requirements-test-office.txt --from pytest pytest tests -q --ignore=tests/test_pdf_continuations.py
           # OpenCV is only needed for the standalone continuation unit tests.
           uvx --python "$runtime_python" --from pytest --with 'opencv-python-headless>=4.10,<5' pytest tests/test_pdf_continuations.py -q
@@ -214,34 +234,67 @@ jobs:
           xcrun stapler validate "$DMG_PATH"
           spctl --assess --type open --context context:primary-signature --verbose=2 "$DMG_PATH"
 
-      - name: Prepare downloadable installer files
+      - uses: actions/upload-artifact@v4
+        if: steps.release.outputs.tagged != 'true'
+        with:
+          name: knu-server-manager-macos-${{ steps.native.outputs.architecture }}
+          path: ${{ env.DMG_PATH }}
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Publish the latest DMG on Cloudflare R2
+        if: steps.storage.outputs.target == 'r2'
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KNU_R2_ACCOUNT_ID: ${{ vars.KNU_R2_ACCOUNT_ID }}
+          KNU_R2_BUCKET: ${{ vars.KNU_R2_BUCKET }}
+          KNU_R2_PUBLIC_BASE_URL: ${{ vars.KNU_R2_PUBLIC_BASE_URL }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.KNU_R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.KNU_R2_SECRET_ACCESS_KEY }}
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+          AWS_PAGER: ""
+          SIGNED: ${{ steps.signing.outputs.enabled }}
+        run: |
+          set -euo pipefail
+          if ! command -v aws >/dev/null; then brew install awscli; fi
+          node server/manager/scripts/publish-r2-release.mjs "$GITHUB_REF_NAME" "$DMG_PATH" "$SIGNED" "$(git rev-parse HEAD)"
+
+      - name: Publish installer files on GitHub Releases
+        if: steps.storage.outputs.target == 'github'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SIGNED: ${{ steps.signing.outputs.enabled }}
+          VERSION: ${{ steps.release.outputs.version }}
         run: |
           set -euo pipefail
           assets="$RUNNER_TEMP/knu-release-assets"
           bash server/manager/scripts/prepare-release-assets.sh "$DMG_PATH" "$assets"
-          echo "RELEASE_ASSETS=$assets" >> "$GITHUB_ENV"
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: knu-server-manager-macos-${{ steps.native.outputs.architecture }}
-          path: ${{ env.RELEASE_ASSETS }}
-          if-no-files-found: error
-
-      - name: Publish tagged release
-        if: steps.release.outputs.tagged == 'true'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          title="KNU Server Manager ${{ steps.release.outputs.version }}"
-          if [[ "${{ steps.signing.outputs.enabled }}" != "true" ]]; then
-            title="$title (unsigned)"
-          fi
-          files=("$RELEASE_ASSETS"/*)
+          title="KNU Server Manager $VERSION · macOS arm64"
+          if [[ "$SIGNED" != 'true' ]]; then title="$title (unsigned)"; fi
+          filename="${DMG_PATH##*/}"
+          notes="$RUNNER_TEMP/knu-release-notes.md"
+          {
+            echo '## 설치'
+            echo
+            echo 'Apple Silicon Mac과 macOS 14 이상을 지원합니다.'
+            if [[ "$SIGNED" != 'true' ]]; then echo '이 설치본은 ad-hoc 서명 빌드입니다. Apple Developer ID 공증을 받지 않았습니다.'; fi
+            if [[ -f "$assets/$filename.part-000" ]]; then
+              echo
+              echo '모든 DMG 조각과 SHA-256 파일을 같은 폴더에 내려받고 아래 명령으로 DMG를 합칩니다.'
+              echo
+              echo '```sh'
+              echo "cat $filename.part-* > $filename"
+              echo "shasum -a 256 -c $filename.sha256"
+              echo '```'
+            else
+              echo '아래의 DMG를 내려받아 엽니다.'
+            fi
+          } > "$notes"
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" "${files[@]}" --clobber
+            gh release upload "$GITHUB_REF_NAME" "$assets"/* --clobber
           else
-            gh release create "$GITHUB_REF_NAME" "${files[@]}" --verify-tag --title "$title" --generate-notes
+            gh release create "$GITHUB_REF_NAME" "$assets"/* --verify-tag --latest --title "$title" --notes-file "$notes"
           fi

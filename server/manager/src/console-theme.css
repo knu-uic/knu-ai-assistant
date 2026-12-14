@@ -60,6 +60,11 @@ header.console-header{align-items:center;gap:20px;flex-wrap:wrap}
 .console-operation{border-top:1px solid #354b40;margin-top:20px;padding-top:15px;color:#b3cdbd;font-size:12px;line-height:1.7}
 .console-operation.is-error{color:#efb6ad}
 .console-operation[hidden]{display:none}
+.office-setup{margin-bottom:16px}
+.office-setup h2{margin:0 0 6px;font-size:16px}
+.office-setup p{margin:0}
+.office-setup button{margin-top:12px}
+.office-setup[hidden],.office-setup [hidden]{display:none}
 .dot.busy{background:#d5be79;box-shadow:0 0 0 4px #d5be791a}
 @keyframes console-spin{to{transform:rotate(360deg)}}
 @media(prefers-reduced-motion:reduce){.console-spinner{animation:none}}

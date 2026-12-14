@@ -305,7 +305,37 @@ def test_board_position_column_removed_but_document_page_provenance_retained(dat
         assert conn.execute("SELECT count(*) FROM information_schema.columns WHERE table_name='content_chunk' AND column_name='provenance'").fetchone()[0]==1
     documents.register_crawl_records(database[1],[{'url':'https://example.test/no-page','title':'공지'}])
     documents.mark_crawl_url_stage('https://example.test/no-page','collecting','수집 중')
-    assert documents.registered_detail_urls(database[1],['https://example.test/no-page'])=={'https://example.test/no-page':{'title':'공지','stored':False}}
+    assert documents.registered_detail_urls(database[1],['https://example.test/no-page'])=={'https://example.test/no-page':{'title':'공지','stored':False,'is_pinned':False}}
+
+
+def test_registered_notice_history_updates_only_selected_urls(database, monkeypatch):
+    from datetime import date
+
+    dsn, sid, _, _ = database
+    monkeypatch.setattr(documents, "notice_today", lambda: date(2026, 12, 9))
+    pinned, old, other = [f"https://example.test/{name}" for name in ("pinned", "old", "other")]
+    posted = date(2024, 5, 27)
+    documents.register_crawl_records(sid, [
+        {"url": pinned, "posted_at": posted, "is_pinned": True},
+        {"url": old, "posted_at": posted},
+        {"url": other, "posted_at": posted},
+    ])
+    documents.insert_document(sid, pinned, "고정 공지", "본문", "장학", posted_at=posted)
+    documents.insert_document(sid, other, "다른 공지", "본문", "장학", posted_at=posted, is_pinned=True)
+    documents.archive_documents()
+    documents.reconcile_registered_notice_history([pinned])
+    documents.insert_document(sid, old, "개별 저장 공지", "본문", "장학", apply_registered_notice_history=True)
+
+    with psycopg.connect(dsn) as conn:
+        result = conn.execute("""
+            SELECT url, posted_at, is_pinned, archived_at IS NOT NULL, archive_reason
+            FROM content WHERE url = ANY(%s)
+        """, ([pinned, old, other],)).fetchall()
+    assert {url: fields for url, *fields in result} == {
+        pinned: [posted, True, False, None],
+        old: [posted, False, True, "notice_history"],
+        other: [posted, True, False, None],
+    }
 
 
 def test_batch_http_uses_one_job_and_real_registered_pairs_with_persisted_progress(database,monkeypatch,download_queue):

@@ -188,6 +188,12 @@ impl StandaloneRuntime {
         Ok(selected)
     }
 
+    pub fn managed_embedding_default() -> bool {
+        cfg!(all(target_os = "macos", target_arch = "aarch64"))
+            && env::var_os("EMBEDDING_PROVIDER").is_none()
+            && env::var_os("EMBEDDING_MODEL").is_none()
+    }
+
     pub fn configure_command(&self, command: &mut Command) {
         let postgres_password = &self.secrets.postgres_password;
         let ports = self.ports();
@@ -234,6 +240,13 @@ impl StandaloneRuntime {
             )
             .env("RERANKER_MAX_LENGTH", env_or("RERANKER_MAX_LENGTH", "512"))
             .env("HF_HOME", self.data_root.join("models/huggingface"))
+            .env("KNU_MANAGED_EMBEDDING_ROOT", self.data_root.join("models/embedding"))
+            .env("KNU_MANAGED_MINERU_ROOT", self.data_root.join("models/mineru"))
+            .env(
+                "KNU_MANAGED_EMBEDDING_DEFAULT",
+                if Self::managed_embedding_default() { "1" } else { "0" },
+            )
+            .env("KNU_MANAGED_EMBEDDING_ON_DEMAND", "1")
             .env("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
             .env(
                 "OPENAI_COMPAT_BASE_URL",
@@ -257,6 +270,15 @@ impl StandaloneRuntime {
             );
         #[cfg(target_os = "macos")]
         command.env("PLAYWRIGHT_NODEJS_PATH", self.node_path());
+        if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            let engine = self.runtime_root.join("private-ai-core/ai_core.bin");
+            if engine.is_file() {
+                command
+                    .env("KNU_PRIVATE_AI_CORE_BINARY", engine)
+                    .env("KNU_PRIVATE_AI_CORE_ROOT", self.data_root.join("models/private-ai-core"))
+                    .env("KNU_PRIVATE_AI_CORE_KEY_DIR", self.data_root.join("config/private-ai-core"));
+            }
+        }
         let fcm_credentials = self.data_root.join("config/notice-push-credentials.json");
         if fcm_credentials.is_file() {
             command.env("KNU_FCM_CREDENTIALS", fcm_credentials);

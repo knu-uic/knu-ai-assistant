@@ -40,6 +40,16 @@ fn main() {
                 );
             }
         }
+        if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64") {
+            let archive = runtime.join("knu/server/api/tools/LibreOffice.dmg");
+            println!("cargo:rerun-if-changed={}", archive.display());
+            if !archive.is_file() {
+                panic!(
+                    "bundled LibreOffice archive is missing ({}). Run `npm run bundle`",
+                    archive.display()
+                );
+            }
+        }
     }
     tauri_build::build()
 }

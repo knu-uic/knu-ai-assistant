@@ -15,7 +15,10 @@ def hybrid_database(database, monkeypatch):
     from retrieval import hybrid
     from api import runtime_settings
     monkeypatch.setattr(hybrid_search, 'sync_pool', documents.sync_pool)
-    monkeypatch.setattr(documents, 'load_settings', lambda: {'embedding': {'provider': 'test', 'model': 'hybrid', 'dimension': 2}})
+    def settings():
+        return {'embedding': {'provider': 'test', 'model': 'hybrid', 'dimension': 2}}
+    monkeypatch.setattr(documents, 'load_settings', settings)
+    monkeypatch.setattr(hybrid, 'load_settings', settings)
     monkeypatch.setattr(hybrid, 'embed_query', lambda *_: [1., 0.])
     monkeypatch.setattr(hybrid, 'rerank_scores', lambda *_: (_ for _ in ()).throw(RuntimeError('disabled for exact cosine assertions')))
     return database
@@ -294,3 +297,37 @@ def test_unembedded_keyword_document_is_retained_and_latest_dataset_text_only(hy
     assert result['candidates'][0]['content_id']==cid
     assert result['candidates'][0]['vector_score'] is None
     assert '과거 원문' not in str(result['candidates'])
+
+
+def test_building_and_rollback_datasets_keep_active_vectors_searchable(hybrid_database):
+    from db.documents import search_chunks
+
+    url, sid, _, _ = hybrid_database
+    with psycopg.connect(url) as conn:
+        cid = make(conn, sid, "장학 안내", "사용 중인 임베딩")
+        replacement = conn.execute(
+            """INSERT INTO embedding_dataset(provider,model,dimension,status)
+               VALUES ('mlx','new-model',2,'building') RETURNING embedding_dataset_id"""
+        ).fetchone()[0]
+        conn.execute(
+            """INSERT INTO content_chunk(content_id,chunk_idx,content,embedding,
+               embedding_provider,embedding_model,embedding_dimension,embedding_dataset_id,
+               created_at) VALUES (%s,0,'새 임베딩','[1,0]','mlx','new-model',2,%s,
+               now()+interval '1 second')""",
+            (cid, replacement),
+        )
+    assert [row[2] for row in search_chunks([1., 0.], content_ids=[cid], latest_only=True)] == [
+        "사용 중인 임베딩"
+    ]
+
+    with psycopg.connect(url) as conn:
+        conn.execute(
+            "UPDATE embedding_dataset SET status='ready', completed_at=now() WHERE embedding_dataset_id=%s",
+            (replacement,),
+        )
+        conn.execute(
+            "UPDATE embedding_dataset SET completed_at=now() WHERE provider='test' AND model='hybrid'"
+        )
+    assert [row[2] for row in search_chunks([1., 0.], content_ids=[cid], latest_only=True)] == [
+        "사용 중인 임베딩"
+    ]

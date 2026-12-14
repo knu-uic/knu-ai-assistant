@@ -45,7 +45,7 @@ def row(index, content, notice_id):
 def test_candidates_group_notices_without_hard_document_cap_or_full_documents(monkeypatch):
     from retrieval import hybrid as m
     calls = []
-    monkeypatch.setattr(m, 'embed_query', lambda _: [1.0])
+    monkeypatch.setattr(m, 'embed_query', lambda *_: [1.0])
     monkeypatch.setattr(m, 'search_chunks', lambda _vector, **kwargs: calls.append(kwargs) or
                         [row(i, '관련 청크', i + 1) for i in range(8)])
     monkeypatch.setattr(m, 'rerank_scores', lambda _query, rows: [.99 for _ in rows])
@@ -61,7 +61,7 @@ def test_scoped_rerank_reaches_beyond_global_top_50(monkeypatch):
     monkeypatch.setattr(m,'document_chunk_counts',lambda *_: {'source_chunk_count':61,'search_segment_count':61})
     monkeypatch.setattr(m, 'get_stored_document', lambda *_a, **_k: {'content_id': 9, 'source_kind': 'notice', 'title': '공지', 'url': 'u', 'figures': [], 'attachments': []})
     calls = []
-    monkeypatch.setattr(m, 'embed_query', lambda _: [1.0])
+    monkeypatch.setattr(m, 'embed_query', lambda *_: [1.0])
     monkeypatch.setattr(m, 'search_chunks', lambda _vector, **kwargs: calls.append(kwargs) or
                         [row(i, f'전체 청크 {i}', 9) for i in range(61)])
     monkeypatch.setattr(m, 'rerank_scores', lambda _query, rows: [.99 for _ in rows])
@@ -77,7 +77,7 @@ def test_next_offset_reuses_ranking_only_within_current_answer(monkeypatch):
     monkeypatch.setattr(m, 'get_stored_document', lambda *_a, **_k: {'content_id': 9, 'source_kind': 'notice', 'title': '공지', 'url': 'u', 'figures': [], 'attachments': []})
     from api.chat_context import CURRENT_TURN, TurnContext
     calls = []
-    monkeypatch.setattr(m, 'embed_query', lambda _: [1.0])
+    monkeypatch.setattr(m, 'embed_query', lambda *_: [1.0])
     monkeypatch.setattr(m, 'search_chunks', lambda _vector, **kwargs: calls.append(kwargs) or
                         [row(i, f'청크 {i}', 9) for i in range(12)])
     monkeypatch.setattr(m, 'rerank_scores', lambda _query, rows: [.99 for _ in rows])

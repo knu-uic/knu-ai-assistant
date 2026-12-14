@@ -33,7 +33,7 @@ def passage(cid, parent_id, text, start, *, attachment_id=40, block_id='doc:1', 
 @pytest.fixture
 def adapters(monkeypatch):
     calls = {'embed': [], 'vectors': [], 'rerank': [], 'keywords': []}
-    def embedding(query):
+    def embedding(query, _settings):
         calls['embed'].append(query); return [1., 0.]
     def vectors(*args, **kw):
         calls['vectors'].append(kw); return [vector(1), vector(2, .8, kind='academic')]

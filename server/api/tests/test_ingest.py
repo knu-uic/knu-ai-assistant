@@ -312,7 +312,7 @@ def test_document_resume_reads_stable_url_without_requiring_old_list_page(monkey
     monkeypatch.setattr(ingest, "mark_crawl_url_stage", lambda *args: None)
     checkpoints = {url: {"kind": "detail", "attachments": {}}}
     result = list(ingest._resume_detail_urls(crawler, [url, "https://other.test"], checkpoints, saved.append,
-                                            pinned_urls={url}))
+                                            registered={url: {"is_pinned": True}}))
     assert result == saved == [item]
     crawler.crawling.assert_not_called()
     assert crawler.crawl_detail.call_args.args == (url,)
