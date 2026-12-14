@@ -1169,7 +1169,7 @@ import api.main
 import psycopg
 import redis
 from db.schema import DB_URL
-from api.context_engine import estimate_request
+from api.operational_capacity import resolve as resolve_capacity
 from playwright.sync_api import sync_playwright
 assert pathlib.Path(api.main.__file__).resolve() == pathlib.Path('api/main.py').resolve()
 assert '.venv' not in sys.executable
@@ -1190,8 +1190,9 @@ if sys.platform == 'win32':
     import winloop
     loop_factory = winloop.new_event_loop
 with asyncio.Runner(loop_factory=loop_factory) as runner:
-    estimate = runner.run(estimate_request([{{'role': 'user', 'content': '테스트'}}], 'mock', 8000))
-assert estimate['tokens'] > 0 and estimate['budget']['inputBudget'] > 0
+    account = {{'provider': 'openai', 'base_url': 'https://example.test/v1', 'model': 'smoke-test'}}
+    window = runner.run(resolve_capacity(account, configured=65_536))
+assert window == 65_536
 print('ASYNC_NODE_CONTEXT_ENGINE_OK')
 with sync_playwright() as playwright:
     browser = playwright.chromium.launch(headless=True)
