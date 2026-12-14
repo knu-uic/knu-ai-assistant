@@ -12,11 +12,12 @@ from pathlib import Path
 from threading import RLock
 from api.generation_options import validated_reasoning_choice
 from api.serving_endpoint import vllm_base_url
+from embedding import managed_model
 
 ALLOWED_CRAWL_INTERVAL_HOURS = (1, 6, 12, 24)
 ALLOWED_REFINE_PROVIDERS = ("vllm", "ollama", "lmstudio", "openai", "google", "openai-codex")
 ALLOWED_SCHOOL_CHAT_PROVIDERS = ("vllm", "ollama", "lmstudio", "openai", "google")
-ALLOWED_EMBEDDING_PROVIDERS = ("ollama", "lmstudio", "openai", "google")
+ALLOWED_EMBEDDING_PROVIDERS = (managed_model.PROVIDER, "ollama", "lmstudio", "openai", "google")
 ALLOWED_RERANKER_PROVIDERS = ("local",)
 DEFAULT_RERANKER_MODEL = "BAAI/bge-reranker-v2-m3"
 DEFAULT_CHUNK_SIZE = 280
@@ -94,9 +95,12 @@ def default_settings() -> dict:
         },
         "embedding": {
             "provider": embedding_provider,
-            "model": os.getenv("EMBEDDING_MODEL") or "bge-m3:latest",
-            "base_url": os.getenv("OPENAI_COMPAT_BASE_URL") or "http://127.0.0.1:11434/v1",
-            "dimension": embedding_dimension,
+            "model": (managed_model.MODEL if embedding_provider == managed_model.PROVIDER
+                      else os.getenv("EMBEDDING_MODEL") or "bge-m3:latest"),
+            "base_url": ("" if embedding_provider == managed_model.PROVIDER
+                         else os.getenv("OPENAI_COMPAT_BASE_URL") or "http://127.0.0.1:11434/v1"),
+            "dimension": (managed_model.DIMENSION if embedding_provider == managed_model.PROVIDER
+                          else embedding_dimension),
             "chunk_size": DEFAULT_CHUNK_SIZE,
             "chunk_overlap": DEFAULT_CHUNK_OVERLAP,
             "api_key": embedding_key,
@@ -197,6 +201,10 @@ def _sanitize(raw: dict) -> dict:
     except (TypeError, ValueError):
         embedding_chunk_overlap = DEFAULT_CHUNK_OVERLAP
     embedding_chunk_overlap = min(embedding_chunk_overlap, embedding_chunk_size - 1)
+    is_managed_embedding = embedding_provider == managed_model.PROVIDER
+    default_embedding_model = (
+        managed_model.MODEL if is_managed_embedding else defaults["embedding"]["model"]
+    )
     reranker_raw = raw.get("reranker") if isinstance(raw.get("reranker"), dict) else {}
     reranker_provider = str(
         reranker_raw.get("provider", defaults["reranker"]["provider"])
@@ -254,16 +262,14 @@ def _sanitize(raw: dict) -> dict:
         },
         "embedding": {
             "provider": embedding_provider,
-            "model": str(
-                embedding_raw.get("model", defaults["embedding"]["model"])
-            ).strip(),
-            "base_url": str(
+            "model": str(embedding_raw.get("model", default_embedding_model)).strip(),
+            "base_url": "" if is_managed_embedding else str(
                 embedding_raw.get("base_url", defaults["embedding"]["base_url"])
             ).strip(),
-            "dimension": max(1, embedding_dimension),
+            "dimension": managed_model.DIMENSION if is_managed_embedding else max(1, embedding_dimension),
             "chunk_size": embedding_chunk_size,
             "chunk_overlap": embedding_chunk_overlap,
-            "api_key": str(
+            "api_key": "" if is_managed_embedding else str(
                 embedding_raw.get("api_key", defaults["embedding"]["api_key"])
             ),
         },

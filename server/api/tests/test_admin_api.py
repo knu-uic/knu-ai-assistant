@@ -795,6 +795,24 @@ def test_ollama_embedding_models_only_include_embedding_capability(tmp_path, mon
     assert result["models"] == ["bge-m3:latest"]
 
 
+def test_embedding_discovery_uses_saved_key_only_for_its_provider(monkeypatch):
+    saved = {"embedding": {"provider": "openai", "api_key": "saved-openai-key"}}
+    monkeypatch.setattr(admin, "load_settings", lambda: saved)
+    client = httpx.AsyncClient
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        return httpx.Response(200, json={"data": [], "models": []})
+
+    transport = httpx.MockTransport(respond)
+    monkeypatch.setattr(admin.httpx, "AsyncClient", lambda **kwargs: client(transport=transport, **kwargs))
+    asyncio.run(admin._discover_embedding_models(admin.EmbeddingSettings(provider="google")))
+    asyncio.run(admin._discover_embedding_models(admin.EmbeddingSettings(provider="openai")))
+    assert requests[0].url.params["key"] == ""
+    assert requests[1].headers["Authorization"] == "Bearer saved-openai-key"
+
+
 def test_ollama_embedding_model_info_reads_native_dimension(tmp_path, monkeypatch):
     monkeypatch.setenv("KNU_MANAGER_SETTINGS_PATH", str(tmp_path / "manager.json"))
     requested = []

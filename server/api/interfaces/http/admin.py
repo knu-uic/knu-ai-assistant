@@ -45,13 +45,14 @@ from api.runtime_settings import (
     update_settings_section,
 )
 from embedding.datasets import activate_dataset, delete_dataset, get_dataset, list_datasets
+from embedding import managed_model
 from embedding.rebuild import (
     rebuild_status,
     recover_interrupted_builds,
     resume_dataset,
     start_rebuild,
 )
-from model import get_embeddings
+from model import get_embeddings, local_inference_slot
 from retrieval.rerank import rerank_scores
 from retrieval.reranker_runtime import (
     SUPPORTED_MODELS,
@@ -59,9 +60,10 @@ from retrieval.reranker_runtime import (
     reranker_status,
     start_reranker_download,
 )
+from db.academic import edit_academic_profile
 from db.pool import pool
 from db.crawl_progress import load_crawl_progress, save_crawl_progress
-from db.documents import CURRENT_NOTICE_EXTRACTION_VERSION, NOTICE_CATEGORIES
+from db.documents import CURRENT_NOTICE_EXTRACTION_VERSION, NOTICE_CATEGORIES, reconcile_registered_notice_history
 from interfaces.mcp.server import get_public_tool_catalog
 from db.list_sync import start as start_list_sync, status as list_sync_status
 from workers.crawl_control import (
@@ -459,9 +461,15 @@ async def _discover_models(req: ModelConnectionSettings) -> dict:
 
 
 async def _discover_embedding_models(req: EmbeddingSettings) -> dict:
+    if req.provider == managed_model.PROVIDER:
+        return {
+            "ok": True, "provider": req.provider, "base_url": "",
+            "models": [managed_model.MODEL] if managed_model.supported() else [],
+        }
     saved = load_settings()["embedding"]
-    key = req.api_key or saved.get("api_key", "")
     provider = req.provider
+    saved_key = saved.get("api_key", "") if saved.get("provider") == provider else ""
+    key = req.api_key or saved_key
     base = _provider_base_url(provider, req.base_url)
     headers = {"Authorization": f"Bearer {key or 'local'}"}
     async with httpx.AsyncClient(timeout=12) as client:
@@ -520,6 +528,11 @@ async def _discover_embedding_models(req: EmbeddingSettings) -> dict:
 
 async def _discover_embedding_model_info(req: EmbeddingSettings) -> dict:
     provider = req.provider
+    if provider == managed_model.PROVIDER:
+        return {
+            "ok": True, "provider": provider, "model": managed_model.MODEL,
+            "base_url": "", "native_dimension": managed_model.DIMENSION,
+        }
     base = _provider_base_url(provider, req.base_url)
     if provider != "ollama":
         return {
@@ -762,7 +775,10 @@ async def get_settings() -> dict:
         "current_extraction_version": CURRENT_NOTICE_EXTRACTION_VERSION,
         "refine_providers": list(ALLOWED_REFINE_PROVIDERS),
         "school_chat_providers": list(ALLOWED_SCHOOL_CHAT_PROVIDERS),
-        "embedding_providers": list(ALLOWED_EMBEDDING_PROVIDERS),
+        "embedding_providers": [
+            provider for provider in ALLOWED_EMBEDDING_PROVIDERS
+            if provider != managed_model.PROVIDER or managed_model.supported()
+        ],
         "reranker_providers": list(ALLOWED_RERANKER_PROVIDERS),
         "reranker_models": list(SUPPORTED_MODELS),
         "codex_oauth": "available",
@@ -965,11 +981,34 @@ async def _checked_embedding(req: EmbeddingSettings) -> dict:
     target["api_key"] = req.api_key or (
         saved.get("api_key", "") if saved.get("provider") == req.provider else ""
     )
-    vector = await anyio.to_thread.run_sync(
-        lambda: get_embeddings(target).embed_query("KNU embedding connection test")
-    )
+    if req.provider == managed_model.PROVIDER:
+        if req.model != managed_model.MODEL:
+            raise HTTPException(status_code=422, detail="지원하지 않는 KNU 임베딩 모델입니다.")
+        if not managed_model.supported():
+            raise HTTPException(status_code=422, detail="Apple Silicon의 MLX 환경이 필요합니다.")
+        if await anyio.to_thread.run_sync(managed_model.installed_model) is None:
+            raise HTTPException(status_code=409, detail="KNU 임베딩 모델 준비를 먼저 완료하세요.")
+        target.update(base_url="", api_key="", dimension=managed_model.DIMENSION)
+    def probe():
+        with local_inference_slot(req.provider):
+            return get_embeddings(target).embed_query("KNU embedding connection test")
+
+    vector = await anyio.to_thread.run_sync(probe)
     target["dimension"] = len(vector)
     return target
+
+
+@router.get("/settings/managed-embedding", dependencies=[Admin])
+async def get_managed_embedding() -> dict:
+    return await anyio.to_thread.run_sync(managed_model.status)
+
+
+@router.post("/settings/managed-embedding", dependencies=[Admin])
+async def prepare_managed_embedding() -> dict:
+    try:
+        return await anyio.to_thread.run_sync(managed_model.start_download)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @router.post("/settings/test-embedding", dependencies=[Admin])
@@ -1156,6 +1195,8 @@ async def _enqueue_manual_crawl(request: CrawlRunRequest, *, resume: bool = Fals
     selected_url = request.notice_urls[0] if request.notice_urls else None
     if len(request.notice_urls) > 1 or notice_sources is not None:
         targets, already_stored = await _registered_notice_batch(request, notice_sources)
+        if already_stored:
+            await anyio.to_thread.run_sync(reconcile_registered_notice_history, already_stored)
         if not targets:
             return {'ok': True, 'already_stored': True, 'accepted_count': 0, 'already_stored_urls': already_stored}
         if not resume:
@@ -1180,6 +1221,8 @@ async def _enqueue_manual_crawl(request: CrawlRunRequest, *, resume: bool = Fals
         if selected is None:
             raise HTTPException(404, "목록에 등록된 공지를 찾을 수 없습니다.")
         if selected[2]:
+            if scope == "notice":
+                await anyio.to_thread.run_sync(reconcile_registered_notice_history, request.notice_urls)
             return {"ok": True, "already_stored": True}
         if scope == "source":
             request = request.model_copy(update={"notice_urls": []})
@@ -2009,17 +2052,9 @@ async def remove_student_llm_account(student_id: str, account_id: str) -> dict:
 
 @router.put("/accounts/{student_id}", dependencies=[Admin])
 async def update_account(student_id: str, req: UserAccountUpdate) -> dict:
-    async with pool.connection() as conn:
-        current = await (await conn.execute(
-            "SELECT 1 FROM users WHERE student_id=%s", (student_id,)
-        )).fetchone()
-        if not current:
-            raise HTTPException(status_code=404, detail="계정을 찾을 수 없습니다.")
-        await conn.execute(
-            "UPDATE users SET name=%s,major=%s,year=%s WHERE student_id=%s",
-            (req.name, req.major, req.year, student_id),
-        )
-        await conn.commit()
+    updated = await anyio.to_thread.run_sync(edit_academic_profile, student_id, req.model_dump())
+    if not updated:
+        raise HTTPException(status_code=404, detail="계정을 찾을 수 없습니다.")
     return {"ok": True}
 
 

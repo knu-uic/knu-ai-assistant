@@ -50,7 +50,7 @@ Manager를 열어도 서버는 자동으로 시작되지 않습니다. 대시보
 
 ### Office 화면과 대형 첨부파일
 
-PPT/PPTX와 DOC/DOCX는 외부 LibreOffice Headless로 PDF 화면을 만든 뒤,
+PPT/PPTX와 DOC/DOCX는 LibreOffice Headless로 PDF 화면을 만든 뒤,
 각 슬라이드·페이지를 한 장씩 Qwen 등 선택한 VLM에 전달한다. Markdown은
 원문 순서대로 저장하고 표·그림 묶음은 청크 경계에서 분할하지 않는다.
 PPT 출처는 `slide_number`, Word 출처는 `page_basis=libreoffice_layout`이다.
@@ -58,8 +58,9 @@ Word 쪽수는 해당 렌더러와 글꼴 환경의 배치 기준이며 MS Word�
 PDF는 원본 물리 페이지를 사용한다. HWP/HWPX는 계속 rhwp로 직접 읽으며,
 Excel은 POI의 시트·셀·수식·차트 데이터 추출 경로를 유지한다.
 
-로컬에는 LibreOffice 앱과 한글 글꼴이 필요하다. `OFFICE_RENDER_EXECUTABLE`로
-실행 파일을 지정할 수 있고, macOS는 `/Applications/LibreOffice.app`을 우선 찾는다.
+Apple Silicon Mac의 설치 앱은 처음 열 때 LibreOffice를 앱 데이터 폴더의
+`runtime/libreoffice/`에 준비한다. 개발 환경에서는 `OFFICE_RENDER_EXECUTABLE`로
+설치된 LibreOffice 실행 파일을 지정할 수 있다.
 macOS ARM64에서 확인한 버전은 **25.8.7.2**다. 26.8.1.1 Headless에서는 한글이
 PDF 텍스트 레이어에만 남고 화면에서 사라지는 현상이 재현되어 사용하지 않았다.
 변환 후 한글 텍스트와 픽셀을 비교하는 제한적인 검사를 수행하며, 이것이 모든
@@ -119,6 +120,23 @@ Server Manager의 `수집 관리 > 수집 설정`에서 자동 수집을 OFF로 
 완료되면 요약으로 자동 축소하고, 진행 중에도 축소하거나 표시를 닫을 수 있습니다.
 표시를 닫아도 작업은 계속되며 `동기화 진행 보기` 또는 `최근 동기화 결과`로 다시 엽니다.
 
+## Apple Silicon Private AI Core 빌드
+
+별도 Private AI Core 저장소에서 빌드하고 라이선스 고지를 넣은 Nuitka 배포 폴더를
+`KNU_BUILD_PRIVATE_AI_CORE`로 넘기면 서버 매니저가 컴파일된 엔진과 런타임을
+`runtime/private-ai-core`에 포함합니다. 배포 단계에서 추론 및 검색 정렬의 Python
+원본은 KNU API 리소스에서 제외됩니다.
+
+```bash
+KNU_BUILD_PRIVATE_AI_CORE=/path/to/ai_core.dist npm run bundle
+```
+
+KNU API가 엔진을 실행하고 API와 수집 워커가 같은 사용자 전용 소켓으로 요청합니다.
+기존 방식으로 내려받은 체크포인트는 고정 SHA-256을 다시 확인한 뒤 로컬 암호화 팩으로
+변환합니다. 추론은 팩에서 가중치를 메모리로 읽습니다. 기존 다운로드 캐시는 보존되며,
+팩이 손상되면 캐시의 검증된 파일로 복구를 시도합니다. 팩은 앱 데이터의 `models/private-ai-core`,
+팩 키는 소유자만 읽을 수 있는 `config/private-ai-core` 아래에 준비합니다.
+
 ## 개발 실행
 
 기본 개발 모드는 **배포용 실행 도구를 재사용하고 현재 repository의 Python 소스를 직접 실행**합니다.
@@ -145,7 +163,7 @@ npm run tauri dev
   기존 앱에 동봉된 브라우저를 변경하지 않음.
 - 설치된 LibreOffice의 UNO Java 라이브러리로 공통 Office 어댑터를 컴파일한다.
   DOC/DOCX/XLS/XLSX/PPT/PPTX의 본문·병합 표·그림·차트를 같은 엔진으로 읽는다.
-  개발·운영 호스트에 LibreOffice가 필요하다. `OFFICE_EXECUTABLE`, `OFFICE_HOME`, `OFFICE_JAVA_HOME`으로 경로를 지정할 수 있다.
+  `setup:dev`를 실행하는 개발 호스트에 LibreOffice가 필요하다. `OFFICE_EXECUTABLE`, `OFFICE_HOME`, `OFFICE_JAVA_HOME`으로 경로를 지정할 수 있다.
 - npm 라이브러리는 최초 또는 package-lock 변경 시 `npm ci`로 설치.
 - `.dev/runtime.json` 작성.
 
@@ -187,9 +205,10 @@ KNU_PYTHON_PATH=/path/to/python KNU_LEGACY_DEV=1 npm run tauri dev
 
 ## 독립 실행형 릴리스
 
-릴리스에 `.dmg`가 있으면 바로 열 수 있습니다. `.dmg.part-000`과 같은 분할 파일이
-있으면 같은 버전의 모든 조각과 `.dmg.sha256`을 한 폴더에 받습니다. 아래에서
-`이름.dmg`를 조각 파일 이름에서 `.part-NNN`을 뺀 실제 파일명으로 바꿉니다.
+최신 GitHub 릴리스의 **최신 macOS 설치 파일 다운로드 (DMG)** 링크에서 DMG 하나를
+받아 열면 됩니다. 예전 릴리스에 `.dmg.part-000`과 같은 분할 파일이 남아 있으면
+같은 버전의 모든 조각과 `.dmg.sha256`을 한 폴더에 받습니다. 아래에서 `이름.dmg`를
+조각 파일 이름에서 `.part-NNN`을 뺀 실제 파일명으로 바꿉니다.
 
 ```sh
 cat 이름.dmg.part-* > 이름.dmg
@@ -197,6 +216,13 @@ shasum -a 256 -c 이름.dmg.sha256
 ```
 
 검증에 성공한 DMG를 열어 설치합니다.
+
+Apple Silicon Mac에서 Server Manager를 처음 열면 대시보드에 **Office 문서 처리 준비**가 표시됩니다.
+릴리스 DMG에 포함된 LibreOffice 25.8.7.2의 SHA-256과 앱 서명을 확인한 후 KNU의 Application Support 폴더에
+준비합니다. 이 준비는 인터넷 없이 진행됩니다. 준비가 중단되면 화면에서 **다시 시도**를 누릅니다. 서버가 시작되면 API와
+크롤러 워커는 KNU 전용 버전을 사용하고, 문서 작업마다 별도의 임시 프로필을 사용합니다.
+KNU 전용 LibreOffice는 공식 파일을 검증한 뒤 macOS 백그라운드 앱으로 구성하므로
+Office 문서를 처리하는 동안에도 Dock에 표시되지 않습니다.
 
 ### 첨부 보관·사진 표시·백업
 
@@ -345,13 +371,32 @@ macOS용이다. 다른 데스크톱 플랫폼의 개발 소스는 dev 브랜치�
 
 초기 사용자용 배포는 macOS 14 이상을 대상으로 한다.
 `knu-server-vX.Y.Z` tag를 push하면 `KNU Server Manager macOS release`
-workflow가 독립 런타임을 build하고 DMG를 GitHub Release에 게시한다.
+workflow가 독립 런타임을 빌드하고 Cloudflare R2에 `KNU-Server-Manager-latest.dmg` 하나를
+게시한다. 최신 KNU Server Manager GitHub 릴리스에는 다운로드 링크와 SHA-256을 기록하고,
+이전에 자동으로 붙인 링크는 다음 릴리스 게시 후 정리한다. 다른 릴리스 설명과 첨부 파일은 보존한다.
+R2 설정을 전혀 등록하지 않은 저장소에서는 GitHub 릴리스에 DMG를 첨부한다.
+GitHub의 파일 크기 제한을 넘는 DMG는 조각과 SHA-256 파일로 게시하며, 릴리스 설명에 합치는 명령을 제공한다.
 Apple 자격증명이 모두 있으면 Developer ID 서명과 Apple 공증을 수행하고,
 없으면 앱을 ad-hoc 서명·무결성 검증한 뒤 `_unsigned.dmg`로 공개한다.
 ad-hoc 서명은 Apple이 개발자 신원을 확인하거나 공증한 정식 서명이 아니다. tag 버전은
 `server/manager/package.json`과 `src-tauri/tauri.conf.json`의 버전과
 일치해야 한다. workflow를 수동 실행하면 서명하지 않은
 개발 검증용 DMG만 artifact로 만든다.
+
+R2 버킷은 공개 HTTPS 다운로드 주소를 연결한 Standard 버킷을 사용한다. GitHub 저장소의
+**Settings → Secrets and variables → Actions**에 다음 값을 등록한다.
+
+| 구분 | 이름 | 값 |
+| --- | --- | --- |
+| Variable | `KNU_R2_ACCOUNT_ID` | Cloudflare 계정 ID |
+| Variable | `KNU_R2_BUCKET` | 배포 파일을 담을 R2 버킷 이름 |
+| Variable | `KNU_R2_PUBLIC_BASE_URL` | 버킷에 연결된 공개 HTTPS 주소 |
+| Secret | `KNU_R2_ACCESS_KEY_ID` | 해당 버킷의 Object Read & Write 액세스 키 ID |
+| Secret | `KNU_R2_SECRET_ACCESS_KEY` | 해당 버킷의 Secret Access Key |
+
+공개 주소에서 최신 파일 경로에 `Cache-Control: no-store`가 적용되도록 한다. 해당 경로를
+강제로 캐시하는 규칙이 있다면 제외한다. 같은 태그의 워크플로를 다시 실행하면 이미 업로드한
+파일로 GitHub 릴리스 링크 게시를 재시도한다.
 
 정식 배포에는 다음 GitHub Actions secret이 필요하다.
 

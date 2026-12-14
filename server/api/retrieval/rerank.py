@@ -19,6 +19,7 @@ from typing import List
 
 from api.runtime_settings import load_settings
 from model import _get_reranker
+from retrieval.private_ai_core import rerank_logits
 from retrieval.reranker_runtime import local_model_path
 
 
@@ -101,12 +102,14 @@ def _rerank_local(
     max_length: int,
 ) -> List[float]:
     """로컬 CrossEncoder를 호출하여 0~1 점수로 변환하여 리턴한다."""
-    pairs = [(query, p) for p in passages]
-    raw = _reranker_model(model, max_length).predict(
-        pairs,
-        show_progress_bar=False,
-        activation_fn=_identity,
-    )
+    raw = rerank_logits(query, passages, model=model, max_length=max_length)
+    if raw is None:
+        pairs = [(query, p) for p in passages]
+        raw = _reranker_model(model, max_length).predict(
+            pairs,
+            show_progress_bar=False,
+            activation_fn=_identity,
+        )
     return [_sigmoid(float(s)) for s in raw]
 
 

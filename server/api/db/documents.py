@@ -49,13 +49,18 @@ def _clean_date(value):
     return value
 
 
-def archive_documents(protected_urls: set[str] | None = None) -> int:
-    """Move notices to history after six months."""
-    notice_cutoff = _months_ago(notice_today(), 6)
-    protected = list(protected_urls or ())
-    with sync_pool.connection() as conn:
-        archived = conn.execute(
-            """
+def _archive_notice_history(conn, protected_urls=(), *, registered_urls=None) -> int:
+    scope = ""
+    params = [list(protected_urls), _months_ago(notice_today(), 6)]
+    if registered_urls is not None:
+        scope = """
+              AND url = ANY(%s)
+              AND EXISTS (SELECT 1 FROM crawl_url_state c
+                          WHERE c.url = content.url AND c.source_id = content.source_id)
+        """
+        params.append(list(registered_urls))
+    return conn.execute(
+        f"""
             UPDATE content
             SET archived_at = now(), archive_reason = 'notice_history', updated_at = now()
             WHERE content_type = 'notice'
@@ -63,13 +68,52 @@ def archive_documents(protected_urls: set[str] | None = None) -> int:
               AND NOT is_pinned
               AND NOT (url = ANY(%s))
               AND COALESCE(posted_at, (crawled_at AT TIME ZONE 'Asia/Seoul')::date) < %s
-            """,
-            (protected, notice_cutoff),
-        ).rowcount
+              {scope}
+        """,
+        params,
+    ).rowcount
+
+
+def archive_documents(protected_urls: set[str] | None = None) -> int:
+    """Move notices to history after six months."""
+    protected = protected_urls or set()
+    with sync_pool.connection() as conn:
+        archived = _archive_notice_history(conn, protected)
         conn.commit()
 
     print(f"🗄️ 과거 공지 분류 완료: {archived}건 (보호 URL {len(protected)}건)")
     return archived
+
+
+def _reconcile_registered_notice_history(conn, urls: Collection[str]) -> None:
+    conn.execute(
+        """
+        UPDATE content n
+        SET is_pinned = c.is_pinned,
+            posted_at = COALESCE(n.posted_at, c.posted_at),
+            archived_at = CASE WHEN c.is_pinned AND n.archive_reason = 'notice_history'
+                              THEN NULL ELSE n.archived_at END,
+            archive_reason = CASE WHEN c.is_pinned THEN NULLIF(n.archive_reason, 'notice_history')
+                                 ELSE n.archive_reason END,
+            updated_at = now()
+        FROM crawl_url_state c
+        WHERE n.url = c.url AND n.source_id = c.source_id
+          AND n.content_type = 'notice' AND n.url = ANY(%s)
+          AND (n.is_pinned IS DISTINCT FROM c.is_pinned
+               OR (n.posted_at IS NULL AND c.posted_at IS NOT NULL)
+               OR (c.is_pinned AND n.archive_reason = 'notice_history'))
+        """,
+        (list(urls),),
+    )
+    _archive_notice_history(conn, registered_urls=urls)
+
+
+def reconcile_registered_notice_history(urls: Collection[str]) -> None:
+    """Refresh the selected notices using their registered board metadata."""
+    if urls:
+        with sync_pool.connection() as conn:
+            _reconcile_registered_notice_history(conn, urls)
+            conn.commit()
 
 
 def sync_pinned_urls(pinned_urls: set[str]) -> None:
@@ -647,6 +691,7 @@ def insert_document(
     posted_at=None,
     is_pinned: bool = False,
     body_content: str | None = None,
+    apply_registered_notice_history: bool = False,
     **_removed_legacy_fields,
 ) -> int:
     if category not in NOTICE_CATEGORIES:
@@ -657,6 +702,9 @@ def insert_document(
     with sync_pool.connection() as conn:
         existing = conn.execute("SELECT n.content_id,e.content_id FROM content n LEFT JOIN content_editorial e USING(content_id) WHERE n.url=%s FOR UPDATE OF n", (url,)).fetchone()
         if existing and existing[1] is not None:
+            if apply_registered_notice_history:
+                _reconcile_registered_notice_history(conn, [url])
+                conn.commit()
             return existing[0]
         source = conn.execute('SELECT department,name,kind FROM source WHERE source_id=%s',(source_id,)).fetchone()
         if source[2]=='notice':
@@ -720,6 +768,8 @@ def insert_document(
         _replace_topics(conn, notice_id, [])
         _replace_periods(conn, notice_id, periods or [])
         _replace_audiences(conn, notice_id, audiences or [])
+        if apply_registered_notice_history:
+            _reconcile_registered_notice_history(conn, [url])
         conn.commit()
     print(f"✅ [{title}] notice 저장 완료 (id={notice_id})")
     return notice_id
@@ -1006,8 +1056,9 @@ def search_chunks(
     keyword_boost: float = 0.0,
     student_levels: list[str] | None = None,
     enrollment_statuses: list[str] | None = None,
+    embedding_settings: dict | None = None,
 ):
-    embedding = load_settings()["embedding"]
+    embedding = embedding_settings if embedding_settings is not None else load_settings()["embedding"]
     dimension = int(embedding["dimension"])
     distance_sql = (
         f"nc.embedding::vector({dimension}) <=> %s::vector({dimension})"
@@ -1027,10 +1078,24 @@ def search_chunks(
         embedding["model"],
         dimension,
     ]
+    if embedding["provider"] == "mlx":
+        from embedding.datasets import dataset_key
+        _, _, _, base_url, chunk_size, overlap = dataset_key(embedding)
+        conditions.append("""EXISTS (SELECT 1 FROM embedding_dataset d
+            WHERE d.embedding_dataset_id=nc.embedding_dataset_id
+              AND d.base_url=%s AND d.chunk_size=%s AND d.chunk_overlap=%s)""")
+        params.extend([base_url, chunk_size, overlap])
     if latest_only:
-        conditions.append("""nc.embedding_dataset_id=(SELECT c.embedding_dataset_id
-            FROM content_chunk c WHERE c.content_id=n.content_id
-            ORDER BY c.created_at DESC,c.chunk_id DESC LIMIT 1)""")
+        # Retain usable vectors while a replacement dataset is being generated.
+        # A complete, explicitly selected dataset is also usable after rollback.
+        conditions.append("""(EXISTS (SELECT 1 FROM embedding_dataset d
+            WHERE d.embedding_dataset_id=nc.embedding_dataset_id AND d.status='ready'
+              AND d.completed_at IS NOT NULL)
+            OR nc.embedding_dataset_id=(SELECT c.embedding_dataset_id
+                FROM content_chunk c JOIN embedding_dataset d USING(embedding_dataset_id)
+                WHERE c.content_id=n.content_id AND
+                    (d.status NOT IN ('building','failed') OR d.embedding_dataset_id=nc.embedding_dataset_id)
+                ORDER BY c.created_at DESC,c.chunk_id DESC LIMIT 1))""")
 
     if time_scope == "current":
         conditions.append("n.archived_at IS NULL")
@@ -1720,8 +1785,9 @@ def registered_detail_urls(source_id: int, urls) -> dict[str, dict]:
     """Only registered URLs belonging to this source may enter exact-detail crawling."""
     with sync_pool.connection() as conn:
         rows = conn.execute(
-            "SELECT c.url,c.title,EXISTS(SELECT 1 FROM content n WHERE n.url=c.url) "
+            "SELECT c.url,c.title,EXISTS(SELECT 1 FROM content n WHERE n.url=c.url),c.is_pinned "
             "FROM crawl_url_state c WHERE c.source_id=%s AND c.url=ANY(%s)",
             (source_id, list(urls)),
         ).fetchall()
-    return {str(url): {"title": title, "stored": stored} for url, title, stored in rows}
+    return {str(url): {"title": title, "stored": stored, "is_pinned": pinned}
+            for url, title, stored, pinned in rows}

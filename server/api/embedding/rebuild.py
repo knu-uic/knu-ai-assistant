@@ -303,19 +303,21 @@ def _run_rebuild_body(
             failures = conn.execute(
                 "SELECT count(*) FROM content_chunk_search WHERE embedding_dataset_id=%s AND error IS NOT NULL", (dataset_id,)
             ).fetchone()[0]
-            failure_message = f"검색 입력 {failures}개 임베딩 실패. 원문과 성공 벡터는 보존되었으며 기존 데이터셋을 유지합니다." if failures else None
+        if failures:
+            raise RuntimeError(
+                f"검색 입력 {failures}개 임베딩 실패. 원문과 성공 벡터는 보존되었으며 기존 데이터셋을 유지합니다."
+            )
+        ensure_search_index(dataset_id, int(target["dimension"]))
+        with sync_pool.connection() as conn:
             conn.execute(
                 """UPDATE embedding_dataset
-                SET status=%s, completed_notices=%s, total_notices=%s,
-                    total_chunks=%s, error=%s, completed_at=now(),
+                SET status='ready', completed_notices=%s, total_notices=%s,
+                    total_chunks=%s, error=NULL, completed_at=now(),
                     last_synced_at=now(), updated_at=now()
                 WHERE embedding_dataset_id=%s""",
-                ('failed' if failures else 'ready', len(notices), len(notices), total_chunks, failure_message, dataset_id),
+                (len(notices), len(notices), total_chunks, dataset_id),
             )
             conn.commit()
-        if failures:
-            raise RuntimeError(failure_message)
-        ensure_search_index(dataset_id, int(target["dimension"]))
         if activate_when_ready:
             activate_dataset(dataset_id, api_key=target.get("api_key", ""))
         _set_status(

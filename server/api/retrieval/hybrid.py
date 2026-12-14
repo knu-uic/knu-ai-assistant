@@ -6,10 +6,11 @@ from pathlib import Path
 
 from api.chat_context import CURRENT_TURN
 from api.figures import related_figures
+from api.runtime_settings import load_settings
 from common_tools.read_references import read_references
 from config import (RERANK_CANDIDATES, SEARCH_DIVERSITY_MARGIN,
                     SEARCH_CHUNKS_PER_DOCUMENT, SEARCH_CHUNK_LIMIT, SEARCH_KEYWORD_BOOST)
-from retrieval.diversity import diversify, relevance_order
+from retrieval.private_ai_core import order_rows
 from db.documents import search_chunks, get_stored_document
 from db.hybrid_search import search_keyword_documents, search_document_text_chunks, document_chunk_counts
 from db.keyword_search import normalize_keywords
@@ -89,7 +90,17 @@ def _order(query, rows):
             raise ValueError("Invalid reranker scores")
         for row, score in zip(rows, scores):
             row["rerank_score"] = float(score)
-        return relevance_order(rows), 'rerank', None
+        ordered = order_rows("order", rows)
+        if ordered is None:
+            try:
+                from retrieval.diversity import relevance_order
+            except ModuleNotFoundError as exc:
+                if exc.name != "retrieval.diversity":
+                    raise
+                ordered = sorted(rows, key=lambda row: -row["rerank_score"])
+            else:
+                ordered = relevance_order(rows)
+        return ordered, 'rerank', None
     except Exception:
         # Scores from different stages are never added together. Missing vectors
         # remain visible after scored rows; their order is explicitly lexical.
@@ -123,9 +134,10 @@ def _ranking(query, terms, *, content_type, content_id, departments,
             "warnings": []}
     vector_rows = []
     try:
-        vector = embed_query(query)
+        embedding = load_settings()["embedding"]
+        vector = embed_query(query, embedding)
         vector_rows = search_chunks(vector, departments=departments, categories=categories,
-            grades=grades, status=status,
+            grades=grades, status=status, embedding_settings=embedding,
             **({"student_levels":student_levels,"enrollment_statuses":enrollment_statuses} if student_levels or enrollment_statuses else {}),
             content_type=None if content_type == "all" else content_type, time_scope=time_scope, year=year,
             content_ids=[content_id] if content_id else [r["content_id"] for r in keyword_rows] or None,
@@ -244,8 +256,19 @@ def search_documents(query=None, keywords=None, *, content_type="all", content_i
                 "has_more": next_offset is not None, "attachments": document["attachments"],
                 "text_chars": sum(len(row["content"]) for row in selected)}, selected)
     if meta['ranking_method'] == 'rerank':
-        ranked = diversify(ranked, score_key='rerank_score', margin=SEARCH_DIVERSITY_MARGIN,
-                           document_target=limit, per_document_target=chunks_per_document)
+        options = dict(margin=SEARCH_DIVERSITY_MARGIN, document_target=limit,
+                       per_document_target=chunks_per_document)
+        ordered = order_rows("diversify", ranked, **options)
+        if ordered is not None:
+            ranked = ordered
+        else:
+            try:
+                from retrieval.diversity import diversify
+            except ModuleNotFoundError as exc:
+                if exc.name != "retrieval.diversity":
+                    raise
+            else:
+                ranked = diversify(ranked, score_key="rerank_score", **options)
     candidates, by_id, selected_rows, remaining, position = [], {}, [], max_chars, offset
     while position < len(ranked) and len(selected_rows) < chunk_limit:
         row = ranked[position]

@@ -4,7 +4,10 @@
 .provider-select{min-width:0;width:100%;position:relative}
 .provider-choice select[hidden]{display:none!important}
 .provider-select-trigger{position:relative;display:flex;align-items:center;justify-content:space-between;gap:10px;width:100%;min-width:0;min-height:40px;box-sizing:border-box;padding:10px 15px 10px 12px!important;border:1px solid #ccd9d0!important;border-radius:9px!important;background:#fff!important;color:#243c2f!important;font:inherit!important;font-size:13px!important;font-weight:500!important;text-align:left;cursor:pointer;box-shadow:0 1px 2px #142c1b05;transition:border-color .16s,box-shadow .16s}
-.provider-select-trigger>span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.provider-select-trigger>span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.provider-trigger-status{flex:none;color:#51665a;font-size:11px;white-space:nowrap}
+.provider-select-trigger[data-connection-state=connected] .provider-trigger-status{color:#226241}
+.provider-select-trigger[data-connection-state=disconnected] .provider-trigger-status{color:#973e34}
 .provider-select-trigger>svg{width:18px;height:18px;flex-shrink:0;color:#7c9083;transition:transform .16s}
 .provider-select-trigger[aria-expanded=true]>svg{transform:rotate(180deg)}
 .provider-select-trigger:after{content:'';position:absolute;right:-1px;top:7px;bottom:7px;width:3px;border-radius:3px;background:#b6c1ba}

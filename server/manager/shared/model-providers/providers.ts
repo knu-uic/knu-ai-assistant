@@ -20,6 +20,17 @@ export function localProvider(value:string):Provider|null{
   return providers.includes(normalized as Provider)?normalized as Provider:null;
 }
 
+export function managedProvider(value:string,baseUrl:string):Provider|null{
+  const provider=localProvider(value);
+  if(!provider)return null;
+  try{
+    const url=new URL(baseUrl||providerDefaults[provider]);
+    if(url.protocol==='http:'&&['localhost','127.0.0.1','[::1]'].includes(url.hostname)&&
+      !url.username&&!url.password&&!url.search&&!url.hash&&['','/','/v1','/v1/'].includes(url.pathname))return provider;
+  }catch{/* The model API reports invalid URLs. */}
+  return null;
+}
+
 // One controller per application keeps progress when the operator changes tabs.
 // Inspecting/mounting never installs, starts a server, or saves role settings.
 export class ProviderDownloads {
@@ -36,7 +47,7 @@ export class ProviderDownloads {
   private emit(){for(const receive of this.listeners)receive();}
   private listen(){return this.listening??=this.host.listen(event=>{
     if(event.id===this.pending?.id){this.feedback={...event.progress,error:false};this.emit();}
-  });}
+  }).catch(error=>{this.listening=undefined;throw error;});}
   async cancel(){if(this.pending)await this.host.cancel(this.pending.id);}
   async refresh(connections:Record<Provider,ProviderConnection>=this.fields){return this.perform('inspect_all',undefined,connections);}
   async inspect(provider:Provider){return this.perform('inspect',provider);}
@@ -61,7 +72,7 @@ export class ProviderDownloads {
     const allConnections=Object.fromEntries(providers.map(name=>[name,{...connections[name]}])) as Record<Provider,ProviderConnection>;
     this.pending={id:crypto.randomUUID(),provider,action};this.feedback={message:action==='inspect_all'?'프로그램 상태 확인 중…':'처리 중…'};this.emit();
     try{
-      await this.listen();
+      if(action!=='inspect'&&action!=='inspect_all')await this.listen();
       const request=provider?{provider,...connection}:{connections:allConnections};
       const result=await this.host.run(this.pending.id,{action,...request});
       if(action==='inspect_all'){
@@ -81,18 +92,19 @@ export class ProviderDownloads {
 }
 
 let pickerSequence=0;
-type ConnectionPresentation={state:'connected'|'disconnected'|'checking'|'neutral';label:string};
+export type ConnectionPresentation={state:'connected'|'disconnected'|'checking'|'neutral';label:string};
 
 // Keep the native select as the form/event contract, and render an accessible
 // popup separately: native OS option menus cannot display per-row status bars.
 function providerPicker(select:HTMLSelectElement,presentation:(value:string)=>ConnectionPresentation,onOpen:()=>void,onDisconnect:()=>void){
   const box=document.createElement('div');box.className='provider-select';
   const trigger=document.createElement('button');trigger.type='button';trigger.className='provider-select-trigger';
-  trigger.innerHTML='<span></span><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="m6 8 4 4 4-4"/></svg>';
-  const triggerText=trigger.querySelector('span')!;
+  trigger.innerHTML='<span class="provider-trigger-name"></span><small class="provider-trigger-status" role="status"></small><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="m6 8 4 4 4-4"/></svg>';
+  const triggerText=trigger.querySelector('span')!,triggerStatus=trigger.querySelector('small')!;
   trigger.setAttribute('role','combobox');trigger.setAttribute('aria-haspopup','listbox');trigger.setAttribute('aria-expanded','false');
   const menu=document.createElement('div');menu.className='provider-select-menu';menu.id=`provider-options-${++pickerSequence}`;
   menu.hidden=true;menu.setAttribute('role','listbox');menu.setAttribute('aria-label','제공자');
+  menu.innerHTML='<div class="provider-menu-heading" aria-hidden="true"><span>제공자</span><span>연결 상태</span></div>';
   trigger.setAttribute('aria-controls',menu.id);
   select.after(box);box.append(trigger);document.body.append(menu);select.hidden=true;
   let opened=false,active=0,disposed=false;
@@ -121,14 +133,27 @@ function providerPicker(select:HTMLSelectElement,presentation:(value:string)=>Co
     trigger.disabled=select.disabled;trigger.dataset.connectionState=status.state;
     trigger.setAttribute('aria-label',`제공자: ${selected?.textContent||'선택'}`);
     trigger.title=`${selected?.textContent||'제공자'} · ${status.label}`;
-    triggerText.textContent=selected?.textContent||'제공자 선택';
+    const name=selected?.textContent||'제공자 선택';
+    if(triggerText.textContent!==name)triggerText.textContent=name;
+    if(triggerStatus.textContent!==status.label)triggerStatus.textContent=status.label;
     if(opened){
-      const previousScroll=menu.scrollTop;
-      menu.innerHTML='<div class="provider-menu-heading" aria-hidden="true"><span>제공자</span><span>연결 상태</span></div>'+choices().map((option,index)=>{
-        const status=presentation(option.value),selected=option.value===select.value;
-        return `<div id="${menu.id}-${index}" role="option" aria-selected="${selected}" data-provider-value="${escapeHtml(option.value)}" data-connection-state="${status.state}" class="provider-menu-option ${index===active?'is-active':''}"><span class="provider-menu-check" aria-hidden="true">${selected?'✓':''}</span><span class="provider-menu-name">${escapeHtml(option.textContent)}</span><small>${escapeHtml(status.label)}</small></div>`;
-      }).join('');
-      menu.scrollTop=previousScroll;position();
+      const options=choices(), existing=Array.from(menu.querySelectorAll<HTMLElement>('[role=option]'));
+      if(existing.length!==options.length||options.some((option,index)=>option.value!==existing[index].dataset.providerValue)){
+        existing.forEach(row=>row.remove());
+        menu.insertAdjacentHTML('beforeend',options.map((option,index)=>
+          `<div id="${menu.id}-${index}" role="option" data-provider-value="${escapeHtml(option.value)}" class="provider-menu-option"><span class="provider-menu-check" aria-hidden="true"></span><span class="provider-menu-name"></span><small></small></div>`).join(''));
+      }
+      menu.querySelectorAll<HTMLElement>('[role=option]').forEach((row,index)=>{
+        const option=options[index], status=presentation(option.value), isSelected=option.value===select.value;
+        row.setAttribute('aria-selected',String(isSelected));
+        row.dataset.connectionState=status.state;
+        row.classList.toggle('is-active',index===active);
+        const [check,name,detail]=row.children;
+        if(check.textContent!==(isSelected?'✓':''))check.textContent=isSelected?'✓':'';
+        if(name.textContent!==option.textContent)name.textContent=option.textContent;
+        if(detail.textContent!==status.label)detail.textContent=status.label;
+      });
+      position();
       const row=menu.querySelectorAll<HTMLElement>('[role=option]')[active];if(row)trigger.setAttribute('aria-activedescendant',row.id);
     }
   }
@@ -173,13 +198,15 @@ function providerPicker(select:HTMLSelectElement,presentation:(value:string)=>Co
     if(disposed)return;disposed=true;close();observer.disconnect();removal.disconnect();menu.remove();box.remove();select.hidden=false;
     document.removeEventListener('pointerdown',outside);document.removeEventListener('scroll',position,true);window.removeEventListener('resize',position);
   }
-  render();return {render,dispose};
+  render();return {render,dispose,isOpen:()=>opened};
 }
 
 export function bindProviderInstall(select:HTMLSelectElement,controller:ProviderDownloads,options:{
   connection:()=>{baseUrl:string;apiKey?:string;model?:string};
   watch?:HTMLElement[];
   onChanged?:()=>Promise<unknown>|void;
+  liveStatus?: boolean;
+  externalStatus?:(value:string)=>ConnectionPresentation|undefined;
 }){
   const label=select.closest('label');if(!label)throw Error('제공자 선택란의 label이 없습니다.');
   const wrapper=document.createElement('div');wrapper.className='provider-choice';
@@ -190,30 +217,42 @@ export function bindProviderInstall(select:HTMLSelectElement,controller:Provider
   cancel.type='button';cancel.className='ghost';cancel.textContent='취소';cancel.dataset.providerCancel='';
   feedback.append(feedbackText,progressBar,cancel);
   const originalTitle=select.title;
+  const selectedProvider=()=>options.liveStatus?managedProvider(select.value,options.connection().baseUrl):localProvider(select.value);
   let dirty=true,checking=false,checkingAll=false,wantAll=false,working=false,disposed=false,message='',failed=false;
   function presentation(value:string):ConnectionPresentation{
-    const provider=localProvider(value);
-    if(!provider)return {state:'neutral',label:value==='openai-codex'?'계정 인증':'API 키 연결'};
     const selected=value===select.value;
-    if(selected&&failed)return {state:'disconnected',label:'연결 안 됨'};
+    const provider=selected?selectedProvider():localProvider(value);
+    if(!provider)return options.externalStatus?.(value) ?? {state:'neutral',label:value==='openai-codex'?'계정 인증':value==='mlx'?'앱 관리 모델':'API 키 연결'};
     const connection=selected?options.connection():{baseUrl:providerDefaults[provider],apiKey:''};
     const state=controller.connectionState(provider,connection);
-    if(selected&&(dirty||checking)||!state)return {state:'checking',label:'확인 중'};
-    return {state:state.running?'connected':'disconnected',label:state.running?'연결됨':state.installed?'연결 안 됨':'미설치'};
+    if(!state)return {state: selected&&failed ? 'disconnected' : 'checking',label: selected&&failed ? '확인 실패' : '확인 중'};
+    return {state:state.running?'connected':'disconnected',label:state.running?'연결됨':state.installed||state.error?.includes('HTTP')?'연결 안 됨':'미설치'};
   }
   const picker=providerPicker(select,presentation,()=>{wantAll=true;render();},()=>dispose());
   function sync(){
-    const provider=localProvider(select.value);if(!provider)return null;
+    const provider=selectedProvider();if(!provider)return null;
     const connection=options.connection();
     Object.assign(controller.fields[provider],{baseUrl:connection.baseUrl||providerDefaults[provider],apiKey:connection.apiKey||'',model:connection.model||''});
     return provider;
+  }
+  function refreshModelsOnReconnect(provider:Provider,connection:ReturnType<typeof options.connection>,before?:ProviderState){
+    if(!options.liveStatus||before?.running!==false||!controller.connectionState(provider,connection)?.running||
+      !select.isConnected||provider!==selectedProvider())return;
+    const current=options.connection();
+    if(connection.baseUrl===current.baseUrl&&connection.apiKey===current.apiKey)void options.onChanged?.();
   }
   async function inspect(){
     if(checking||disposed)return;
     if(controller.pending){dirty=true;return;}
     const provider=sync();dirty=false;if(!provider){render();return;}
+    const connection=options.connection();
+    const before=controller.connectionState(provider,connection);
     checking=true;render();
-    try{await controller.inspect(provider);}catch(error){message=error instanceof Error?error.message:String(error);failed=true;}
+    try{
+      await controller.inspect(provider);
+      if(failed){message='';failed=false;}
+      refreshModelsOnReconnect(provider,connection,before);
+    }catch(error){message=error instanceof Error?error.message:String(error);failed=true;}
     finally{checking=false;render();}
   }
   async function inspectAll(){
@@ -221,16 +260,22 @@ export function bindProviderInstall(select:HTMLSelectElement,controller:Provider
     if(controller.pending){wantAll=true;return;}
     wantAll=false;checkingAll=true;sync();dirty=false;
     const connections=Object.fromEntries(providers.map(provider=>[provider,{baseUrl:providerDefaults[provider],apiKey:'',model:''}])) as Record<Provider,ProviderConnection>;
-    const selected=localProvider(select.value);if(selected)connections[selected]={...connections[selected],...options.connection(),apiKey:options.connection().apiKey||''};
-    try{await controller.refresh(connections);failed=false;}catch(error){message=String(error);failed=true;}
+    const selected=selectedProvider(), connection=options.connection();
+    if(selected)connections[selected]={...connections[selected],...connection,apiKey:connection.apiKey||''};
+    const before=selected?controller.connectionState(selected,connection):undefined;
+    try{
+      await controller.refresh(connections);
+      if(failed){message='';failed=false;}
+      if(selected)refreshModelsOnReconnect(selected,connection,before);
+    }catch(error){message=String(error);failed=true;}
     finally{checkingAll=false;render();}
   }
   function render(){
     if(!select.isConnected){dispose();return;}
-    const provider=localProvider(select.value),state=provider?controller.connectionState(provider,options.connection()):undefined;
+    const provider=selectedProvider(),state=provider?controller.connectionState(provider,options.connection()):undefined;
     const enabled=!!provider;
     select.classList.toggle('provider-connection-bar',enabled);
-    const status=failed?'disconnected':dirty||checking||!state?'checking':state.running?'connected':'disconnected';
+    const status=presentation(select.value).state;
     if(enabled){
       select.dataset.connectionState=status;
       select.title=`${providerNames[provider!]} · ${status==='checking'?'연결 확인 중':status==='connected'?'연결됨':'연결 안 됨'}${state?.installed?' · 설치됨':state?' · 미설치':''}`;
@@ -266,7 +311,17 @@ export function bindProviderInstall(select:HTMLSelectElement,controller:Provider
   const unsubscribe=controller.subscribe(render);
   cancel.onclick=()=>void controller.cancel().catch(error=>{message=String(error);failed=true;render();});
   const watched=[select,...(options.watch||[])];for(const node of watched)node.addEventListener('change',changed);
-  function dispose(){if(disposed)return;disposed=true;unsubscribe();picker.dispose();for(const node of watched)node.removeEventListener('change',changed);}
+  function refreshLive(){
+    if(disposed||document.hidden||!wrapper.getClientRects().length)return;
+    if(picker.isOpen())wantAll=true;
+    else if(selectedProvider())dirty=true;
+    render();
+  }
+  const liveTimer=options.liveStatus?window.setInterval(refreshLive,4000):undefined;
+  if(options.liveStatus)window.addEventListener('focus',refreshLive);
+  select.addEventListener('provider-status',render);
+  select.addEventListener('provider-refresh',refreshLive);
+  function dispose(){if(disposed)return;disposed=true;window.clearInterval(liveTimer);window.removeEventListener('focus',refreshLive);select.removeEventListener('provider-status',render);select.removeEventListener('provider-refresh',refreshLive);unsubscribe();picker.dispose();for(const node of watched)node.removeEventListener('change',changed);}
   render();
   return dispose;
 }

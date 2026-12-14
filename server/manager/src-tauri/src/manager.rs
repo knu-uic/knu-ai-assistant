@@ -15,6 +15,7 @@ use tauri::{AppHandle, Manager};
 
 use crate::network::{self, NetworkSettings};
 use crate::gateway;
+use crate::managed_office::{ManagedOffice, OfficeSetup};
 use crate::standalone::{stop_child as stop_embedded_child, EmbeddedProcesses, StandaloneRuntime};
 
 const MAX_LOGS: usize = 1200;
@@ -84,6 +85,7 @@ pub struct ManagerState {
     standalone: Option<StandaloneRuntime>,
     standalone_error: Option<String>,
     native_development: bool,
+    managed_office: Option<ManagedOffice>,
     transfer_active: Mutex<bool>,
 }
 
@@ -92,6 +94,8 @@ pub struct RuntimeStatus {
     operation: ServerOperation,
     operation_message: String,
     operation_error: Option<String>,
+    office_setup: Option<OfficeSetup>,
+    model_setup: Option<ModelSetup>,
     running: bool,
     api_running: bool,
     worker_running: bool,
@@ -104,6 +108,13 @@ pub struct RuntimeStatus {
     data_root: String,
     database_running: bool,
     redis_running: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ModelSetup {
+    FirstLaunch,
+    Available,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -287,6 +298,11 @@ impl ManagerState {
             }
         }
         recover_orphaned_processes(&data_root, &logs);
+        let managed_office = (cfg!(all(target_os = "macos", target_arch = "aarch64"))
+            && !cfg!(debug_assertions)
+            && !native_development
+            && standalone.is_some())
+            .then(|| ManagedOffice::new(&data_root));
         Self {
             lifecycle: Mutex::new(Lifecycle::default()),
             processes: Mutex::new(Processes {
@@ -311,6 +327,7 @@ impl ManagerState {
             standalone,
             standalone_error,
             native_development,
+            managed_office,
             transfer_active: Mutex::new(false),
         }
     }
@@ -553,6 +570,23 @@ fn lifecycle_snapshot(processes:&Mutex<Processes>,lifecycle:&Mutex<Lifecycle>)->
 }
 
 #[tauri::command]
+pub fn prepare_office(app: AppHandle) {
+    let state = app.state::<ManagerState>();
+    if !state.managed_office.as_ref().is_some_and(ManagedOffice::begin) {
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<ManagerState>();
+        if let Some(office) = &state.managed_office {
+            if let Err(error) = office.prepare(&state.python, &state.root.join("server/api")) {
+                push_log(&state.logs, format!("[office] {error}"));
+            }
+        }
+    });
+}
+
+#[tauri::command]
 pub fn runtime_status(state: tauri::State<ManagerState>) -> RuntimeStatus {
     let api_port = state
         .standalone
@@ -560,8 +594,22 @@ pub fn runtime_status(state: tauri::State<ManagerState>) -> RuntimeStatus {
         .map(|runtime| runtime.ports().api)
         .unwrap_or(DEVELOPMENT_API_PORT);
     let (operation,operation_message,operation_error,(api_running,worker_running,database_running,redis_running)) = lifecycle_snapshot(&state.processes,&state.lifecycle);
+    let model_setup = (cfg!(all(target_os = "macos", target_arch = "aarch64"))
+        && state.standalone.is_some() && state.standalone_error.is_none())
+        .then(|| {
+            if StandaloneRuntime::managed_embedding_default()
+                && !state.runtime_settings_path.exists()
+                && !state.data_root.join("postgres/PG_VERSION").is_file()
+            {
+                ModelSetup::FirstLaunch
+            } else {
+                ModelSetup::Available
+            }
+        });
     RuntimeStatus {
         operation,operation_message,operation_error,
+        office_setup: state.managed_office.as_ref().map(ManagedOffice::status),
+        model_setup,
         running: api_running
             && worker_running
             && (state.standalone.is_none() || (database_running && redis_running)),
@@ -600,6 +648,9 @@ fn spawn_python(state: &ManagerState, args: &[&str], name: &'static str) -> Resu
     let mut command = Command::new(&state.python);
     if let Some(runtime) = &state.standalone {
         runtime.configure_command(&mut command);
+    }
+    if let Some(office) = &state.managed_office {
+        command.env("KNU_MANAGED_OFFICE_ROOT", office.require_root()?);
     }
     let network = state.network_settings()?;
     let mut child = command
@@ -922,6 +973,9 @@ async fn dispatch_server_operation(app:AppHandle,starting:bool)->Result<(),Strin
 pub async fn start_server(app:AppHandle)->Result<(),String>{dispatch_server_operation(app,true).await}
 
 pub(crate) fn start_managed_server(state: &ManagerState) -> Result<(), String> {
+    if let Some(office) = &state.managed_office {
+        office.require_root()?;
+    }
     lifecycle_stage(state,"실행 환경과 네트워크 설정을 확인하고 있습니다.");
     let gateway_hosts_changed=gateway::refresh_auto_hosts(&state.data_root)?;
     let mut network_settings=state.network_settings()?;
@@ -1093,6 +1147,7 @@ mod tests {
             data_root: data.clone(),
             standalone_error: None,
             native_development: true,
+            managed_office: None,
             transfer_active: Mutex::new(false),
         };
         // No automatic crawling, models or user credentials are needed.
@@ -1224,7 +1279,7 @@ print('LIVE_SOURCE_AND_FRESH_DATABASE_AND_WORKER_OK')
             lifecycle:Mutex::new(Lifecycle::default()),
             processes:Mutex::new(Processes{gateway:None,api:None,worker:None,postgres:None,redis:None}),logs:Arc::new(Mutex::new(VecDeque::new())),
             admin_token:"network-test-only".into(),root:root.clone(),python,runtime_settings_path:root.join("runtime-settings.json"),data_root:root.clone(),
-            standalone:None,standalone_error:None,native_development:false,transfer_active:Mutex::new(false),
+            standalone:None,standalone_error:None,native_development:false,managed_office:None,transfer_active:Mutex::new(false),
         };
         if let Ok(binary)=env::var("KNU_NETWORK_TEST_CADDY") {
             let mut config=gateway::initialize(&root,&PathBuf::from(binary),vec!["127.0.0.1".into(),"localhost".into()]).unwrap();

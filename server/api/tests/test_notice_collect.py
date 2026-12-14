@@ -50,6 +50,7 @@ def queue(monkeypatch):
     monkeypatch.setattr(admin,'rebuild_status',lambda:{'state':'idle'})
     monkeypatch.setattr(admin,'load_crawl_progress',lambda:{'status':'complete'})
     monkeypatch.setattr(admin,'save_crawl_progress',snapshots.append)
+    monkeypatch.setattr(admin, 'reconcile_registered_notice_history', lambda urls: calls.append(('history', list(urls))))
     monkeypatch.setattr(crawlers,'CRAWLERS',[SimpleNamespace(SOURCE_CODE='cse_notice',crawl_detail=lambda:None)])
     return state,calls,snapshots
 
@@ -76,6 +77,7 @@ def test_existing_stored_notice_does_not_download_again(queue):
     state,calls,_=queue;state['row']=('공지','게시판',True)
     assert run()['already_stored']
     assert not any(c[0]=='enqueue' for c in calls)
+    assert ('history', ['https://school.test/a']) in calls
 
 def test_enqueue_failure_keeps_the_fifo_request_and_releases_reservation(queue):
     state,calls,snapshots=queue;state['job']=False
@@ -118,10 +120,11 @@ def test_unregistered_exact_url_is_not_sent_to_crawler(monkeypatch):
     monkeypatch.setattr(ingest,'mark_crawl_url_stage',lambda *args:stages.append(args))
     crawler.crawl_detail.return_value={'url':'known'}
     result=list(ingest._resume_detail_urls(crawler,['known','other'],{},saved.append,
-        registered={'known':{'title':'공지'}}))
+        registered={'known':{'title':'공지','is_pinned':True}}))
     assert [i['url'] for i in result]==['known'];assert '_crawl_page' not in result[0]
     crawler.crawl_detail.assert_called_once()
     assert crawler.crawl_detail.call_args.args==('known',);assert stages[0][0]=='known'
+    assert crawler.crawl_detail.call_args.kwargs["is_pinned"] is True
 
 def test_exact_run_filters_other_checkpoints_and_does_not_visit_list(monkeypatch):
     from pipelines import ingest
@@ -249,8 +252,11 @@ def test_completed_exact_urls_are_skipped_before_downloading_on_resume(monkeypat
     monkeypatch.setattr(ingest,'load_crawl_checkpoints',lambda *a:[])
     monkeypatch.setattr(ingest,'load_crawl_detail_checkpoints',lambda *a:{})
     monkeypatch.setattr(documents,'registered_detail_urls',lambda *a:{'done':{'title':'완료','stored':True}})
+    refreshed = []
+    monkeypatch.setattr(documents, 'reconcile_registered_notice_history', refreshed.extend)
     events=[]
     result=ingest.run_ingest({'source_codes':['cse_notice'],'notice_urls':['done']},on_progress=events.append)
     assert result['skipped']==1 and result['crawled']==0
+    assert refreshed == ['done']
     assert any(event.get('url')=='done' and event.get('status')=='skipped' for event in events)
     source.crawling.assert_not_called();source.crawl_detail.assert_not_called()

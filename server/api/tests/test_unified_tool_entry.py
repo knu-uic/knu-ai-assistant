@@ -136,7 +136,7 @@ def test_hybrid_fallback_keeps_all_sql_filters(monkeypatch, keywords):
     from test_hybrid_search import vector
     calls = []
     monkeypatch.setattr(server, 'MCP_AUTH_TOKEN', 'unit-mcp-token')
-    monkeypatch.setattr(hybrid, 'embed_query', lambda _: [1., 0.])
+    monkeypatch.setattr(hybrid, 'embed_query', lambda *_: [1., 0.])
     monkeypatch.setattr(hybrid, 'search_keyword_documents', lambda *_, **__: ([], 0))
     monkeypatch.setattr(hybrid, 'search_chunks', lambda *_, **kw: calls.append(kw) or [vector(1)])
     monkeypatch.setattr(hybrid, 'rerank_scores', lambda *_: [1.])
@@ -154,7 +154,7 @@ def test_changing_notice_filters_invalidates_turn_ranking(monkeypatch):
     from api.chat_context import CURRENT_TURN, TurnContext
     from retrieval import hybrid
     calls = []
-    monkeypatch.setattr(hybrid, 'embed_query', lambda _: calls.append(True) or [1.,0.])
+    monkeypatch.setattr(hybrid, 'embed_query', lambda *_: calls.append(True) or [1.,0.])
     monkeypatch.setattr(hybrid, 'search_chunks', lambda *_, **__: [])
     token = CURRENT_TURN.set(TurnContext())
     try:

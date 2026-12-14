@@ -42,7 +42,24 @@ def file_lock(path,timeout=300):
             else:fcntl.flock(handle.fileno(),fcntl.LOCK_UN)
 
 
+def _managed_file(relative):
+    configured = os.getenv('KNU_MANAGED_OFFICE_ROOT')
+    if configured is None:
+        return None
+    root = Path(configured)
+    if not root.is_absolute():
+        raise RuntimeError('KNU 전용 LibreOffice 경로가 올바르지 않습니다.')
+    root = root.resolve()
+    file = (root / relative).resolve()
+    if not file.is_relative_to(root) or not file.is_file():
+        raise RuntimeError(f'KNU 전용 LibreOffice 파일이 없습니다: {relative}')
+    return file
+
+
 def executable():
+    managed = _managed_file('MacOS/soffice')
+    if managed is not None:
+        return managed
     explicit = os.getenv('OFFICE_EXECUTABLE') or os.getenv('OFFICE_RENDER_EXECUTABLE')
     candidates = [explicit] if explicit else []
     home = os.getenv('OFFICE_HOME')
@@ -74,6 +91,9 @@ def font_inventory():
 
 
 def uno_jar(app=None):
+    managed = _managed_file('Resources/java/libreoffice.jar')
+    if managed is not None:
+        return managed
     app = Path(app or executable())
     candidates = [app.parent/'classes/libreoffice.jar', app.parent.parent/'Resources/java/libreoffice.jar',
                   Path('/usr/share/java/libreoffice.jar'), Path('/usr/lib/libreoffice/program/classes/libreoffice.jar')]
@@ -103,18 +123,23 @@ def java_binary(name='java'):
 
 
 def prepare():
+    if os.getenv('KNU_MANAGED_OFFICE_ROOT') is not None:
+        return _prepare(compile_missing=False)
     with file_lock(ROOT/'build/.prepare.lock'):return _prepare()
 
 
-def _prepare():
-    """Compile our small adapter; no Maven downloads or POI dependencies."""
-    app=executable();jar=uno_jar(app);source=ROOT/'java/OfficeEngine.java';build=ROOT/'build';build.mkdir(exist_ok=True)
+def _prepare(*, compile_missing=True):
+    """Use the packaged adapter or compile it in a writable development tree."""
+    app=executable();jar=uno_jar(app);source=ROOT/'java/OfficeEngine.java';build=ROOT/'build'
     # UNO interfaces are supplied by the installed suite at runtime. Updating
     # LibreOffice must not force end users with a packaged JRE to install javac.
     digest=hashlib.sha256(source.read_bytes()).hexdigest()
     marker=build/'version.json';expected={'source':digest,'version':VERSION}
     if (build/'OfficeEngine.class').is_file() and marker.is_file() and json.loads(marker.read_text())==expected:
         return build
+    if not compile_missing:
+        raise RuntimeError('Server Manager에 포함된 Office 연결 도구가 올바르지 않습니다.')
+    build.mkdir(exist_ok=True)
     result=subprocess.run([java_binary('javac'),'-encoding','UTF-8','--release','17','-cp',str(jar),'-d',str(build),str(source)],
                           capture_output=True,text=True,timeout=60)
     if result.returncode:raise RuntimeError('LibreOffice UNO adapter build failed: '+result.stderr[-2000:])

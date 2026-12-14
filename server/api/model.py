@@ -49,11 +49,11 @@ _LOCAL_INFERENCE_LOCK_PATH = Path(tempfile.gettempdir()) / "knu-local-inference.
 
 @contextmanager
 def local_inference_slot(provider: str | None = None):
-    """Serialize local Ollama/LM Studio inference across worker and API processes."""
+    """Serialize local inference across worker and API processes."""
     active_provider = str(
         provider or load_settings().get("refine", {}).get("provider") or ""
     ).lower()
-    if active_provider not in {"ollama", "lmstudio", "local"}:
+    if active_provider not in {"ollama", "lmstudio", "local", "mlx"}:
         yield
         return
     with _LOCAL_INFERENCE_THREAD_LOCK:
@@ -640,6 +640,15 @@ def _active_embedding() -> dict:
 
 @lru_cache(maxsize=12)
 def _embedding_client(provider: str, model: str, base_url: str, api_key: str, dimension: int):
+    if provider == "mlx":
+        from embedding import managed_model
+        if not managed_model.supported():
+            raise RuntimeError("이 환경에서는 앱 관리 MLX 임베딩을 사용할 수 없습니다.")
+        if model != managed_model.MODEL or dimension != managed_model.DIMENSION:
+            raise ValueError("지원하지 않는 앱 관리 임베딩 모델 또는 출력 차원입니다.")
+        from retrieval.private_ai_core import CompiledEmbeddings
+        return CompiledEmbeddings()
+
     if provider == "ollama":
         from embedding.ollama import OllamaEmbeddings
         return OllamaEmbeddings(model, base_url, api_key, dimension)
@@ -677,10 +686,11 @@ def _embedding_client(provider: str, model: str, base_url: str, api_key: str, di
 
 def get_embeddings(settings: dict | None = None):
     value = settings or _active_embedding()
+    provider = str(value.get("provider") or EMBEDDING_PROVIDER).lower()
     return _embedding_client(
-        str(value.get("provider") or EMBEDDING_PROVIDER).lower(),
+        provider,
         str(value.get("model") or EMBEDDING_MODEL),
-        str(value.get("base_url") or OPENAI_COMPAT_BASE_URL),
-        str(value.get("api_key") or ""),
+        "" if provider == "mlx" else str(value.get("base_url") or OPENAI_COMPAT_BASE_URL),
+        "" if provider == "mlx" else str(value.get("api_key") or ""),
         int(value.get("dimension") or EMBEDDING_DIM),
     )

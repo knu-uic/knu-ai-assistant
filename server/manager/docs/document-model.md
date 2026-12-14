@@ -4,35 +4,19 @@ Codmes와 KNU는 MinerU Pro를 내장 문서 추출 엔진으로 제공한다.
 모델은 `opendatalab/MinerU2.5-Pro-2605-1.2B`, 리비전은
 `08aaea840498d49ce16247b6263196cf02814885`로 고정한다.
 
-## 설치와 실행
+## KNU에서 설치와 실행
 
-- 배포 패키지를 만들 때 OCR 실행 라이브러리와 모델 가중치를 함께 준비한다.
-  모델 준비에 실패하면 패키징을 중단한다.
-- 모델은 추출 실행기 옆의 `models/mineru/<revision>/`에 포함한다.
-  Hub 캐시의 심볼릭 링크는 실제 파일로 복사하므로 다른 컴퓨터로 옮겨도 동작한다.
-- 모델·처리기·토크나이저·원본 모델 설명 파일을 포함하며 파일별 크기와 SHA256을
-  `model-manifest.json`에 기록한다. 패키징 중에는 전체 체크섬을 검증한다.
-- 실행 시 동봉된 모델을 우선 사용한다. 동봉 디렉터리가 손상되면 오류를 보고하고
-  다른 캐시를 찾아 정상 설치처럼 표시하지 않는다. 일반 조회는 크기·리비전을 확인한다.
-- OCR 중 모델·의존 라이브러리를 다운로드하거나 pip로 설치하지 않는다.
-  모델 로딩에도 `local_files_only=True`를 사용한다.
-- 모델 파일은 설치되어 있어도 RAM/GPU에는 OCR 작업 시에만 올린다.
-  작업 종료 후 모델·캐시를 해제하고 자식 프로세스를 종료한다.
+- DMG에는 OCR 실행 라이브러리를 포함한다. MinerU Pro 모델은 **모델 설정 → 문서 인식**에서 받거나 **AI 모델 준비**에서 **Document VLM**을 선택해 다운로드할 수 있다.
+- 앱은 고정 리비전의 파일을 내려받아 파일별 크기와 SHA-256을 검증한 후 앱 데이터 폴더의 `models/mineru/<revision>/`에 저장한다. 다운로드와 검증이 끝나면 진행 중인 파일을 모델 경로로 옮긴다.
+- OCR 모델을 내려받기 전에도 디지털 PDF와 Office 문서의 텍스트와 표를 읽을 수 있다. OCR이 필요한 파일은 기존 검토·오류 흐름에 다운로드 안내를 표시한다.
+- OCR 작업 시에만 모델을 메모리에 올리고 작업 종료 후 해제한다. 이미 배포된 설치본에 들어 있는 모델과 명시적으로 지정한 `PDF_MINERU_MODEL_PATH`도 사용할 수 있다.
+- 모델 상태는 `GET /api/admin/settings/document-model`에서 확인하고, `POST /api/admin/settings/document-model/download`로 다운로드를 시작한다.
 
 ## 개발 환경
 
-- Codmes: `npm run runtime:bootstrap`에서 문서 라이브러리와 모델 캐시를 준비한다.
-- KNU: `server/manager`의 `npm run setup:dev`에서 모델 캐시까지 자동 준비한다.
-- 개발 환경은 완료된 고정 리비전 캐시를 재사용한다. 처음 준비할 때는 네트워크가 필요하다.
-- `scripts/prepare-document-model.mjs`가 공통 준비 호출을 담당한다.
-  실제 복사·검증은 양쪽의 동일한 `mineru_runtime.py`가 수행한다.
-
-## 관리자 화면과 API
-
-KNU 모델 설정에는 사용자가 변경할 항목이 없는 내장 문서 추출 안내 카드를 표시하지 않는다.
-문서 추출 상태 API는 진단용으로 유지하고, 추출 실패는 기존 수집 결과와 로그에 보고한다.
-별도 OCR 모델 준비 버튼과 `/api/admin/settings/document-model/prepare`는 제거한다.
-상태 조회·종료 시 메모리 해제는 유지한다. 일반 채팅 provider 선택과 분리한다.
+- KNU의 `npm run setup:dev`는 OCR 라이브러리를 점검한다. 모델은 앱 내부에서 준비하며 개발 데이터 폴더 아래에 저장한다.
+- `npm run check:document-model-native`는 앱에서 모델을 받은 뒤 실행하면 실제 OCR을 검사한다.
+- Codmes의 문서 모델은 Codmes 자체 런타임 준비 절차를 따른다.
 
 ## 실행 엔진
 

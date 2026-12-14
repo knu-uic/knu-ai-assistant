@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { pipeline } from 'node:stream/promises';
 import { Readable, Transform } from 'node:stream';
 import { createWriteStream } from 'node:fs';
-import { prepareDocumentModel,validatePreparedDocumentModel } from './prepare-document-model.mjs';
+import { validatePreparedDocumentModel } from './prepare-document-model.mjs';
 
 export const managerRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const repoRoot = path.resolve(managerRoot, '../..');
@@ -263,7 +263,7 @@ export async function setup(args = process.argv.slice(2)) {
   await prepareOfficeEngine({ apiRoot: path.join(repoRoot, 'server/api'), javaHome: path.join(runtimeRoot, 'java'), python: pythonPath });
   const { prepareHwpReader } = await import('./prepare-hwp-reader.mjs');
   await prepareHwpReader({ apiRoot: path.join(repoRoot, 'server/api'), python: pythonPath });
-  await prepareDocumentModel({python:pythonPath,runtime:path.join(repoRoot,'server/api/parsers/mineru_runtime.py')});
+  await run(pythonPath, ['-B', 'parsers/mineru_runtime.py', '--check-runtime'], { cwd: path.join(repoRoot, 'server/api') });
   await run(pythonPath, ['-B', '-c', 'from retrieval.local_reranker import check_runtime; print(check_runtime())'], { cwd: path.join(repoRoot,'server/api') });
   if (!args.includes('--skip-npm')) {
     const lock = await fs.readFile(path.join(managerRoot, 'package-lock.json'), 'utf8');

@@ -5,13 +5,16 @@ import os
 import shutil
 import threading
 from pathlib import Path
+import logging
 
 from api.runtime_settings import DEFAULT_RERANKER_MODEL, load_settings
 from retrieval.local_reranker import backend
 
 SUPPORTED_MODELS = (DEFAULT_RERANKER_MODEL,)
+RERANKER_MLX_REVISION = "953dc6f6f85a1b2dbfca4c34a2796e7dde08d41e"
 _LOCK = threading.RLock()
 _DOWNLOAD = {"state": "idle", "model": None, "error": None}
+_LOGGER = logging.getLogger(__name__)
 
 
 def _cache_root() -> Path:
@@ -69,9 +72,11 @@ def local_model_path(model: str) -> str | None:
     from huggingface_hub import snapshot_download
     from huggingface_hub.errors import LocalEntryNotFoundError
 
+    from retrieval.private_ai_core import configured
+    revision = RERANKER_MLX_REVISION if configured() and model == DEFAULT_RERANKER_MODEL else None
     try:
         path = Path(snapshot_download(
-            model,
+            model, revision=revision,
             cache_dir=str(_cache_root()),
             local_files_only=True,
         ))
@@ -112,7 +117,18 @@ def _download_model(model: str) -> None:
     try:
         from huggingface_hub import snapshot_download
 
-        snapshot_download(model, cache_dir=str(_cache_root()))
+        from retrieval.private_ai_core import configured, prepare_model
+        if configured():
+            snapshot_download(
+                model, revision=RERANKER_MLX_REVISION, cache_dir=str(_cache_root()),
+                allow_patterns=["config.json", "tokenizer*.json", "model.safetensors"],
+            )
+            try:
+                prepare_model("reranker")
+            except Exception as exc:
+                _LOGGER.warning("Reranker pack preparation failed (%s).", type(exc).__name__)
+        else:
+            snapshot_download(model, cache_dir=str(_cache_root()))
         with _LOCK:
             _DOWNLOAD.update(state="complete", model=model, error=None)
     except Exception as exc:
@@ -143,6 +159,8 @@ def delete_reranker_model(model: str) -> dict:
     from retrieval.rerank import clear_reranker_runtime_cache
 
     clear_reranker_runtime_cache()
+    from retrieval.private_ai_core import drop_reranker_pack
+    drop_reranker_pack()
     deleted = False
     try:
         from huggingface_hub import scan_cache_dir
