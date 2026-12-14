@@ -74,6 +74,7 @@ class InterestSettings(BaseModel):
 
 
 class MeProfile(BaseModel):
+    academic_sync: bool = False
     student_id: Optional[str] = None
     name: Optional[str] = None
     major: Optional[str] = None
@@ -139,6 +140,8 @@ class RecommendationCandidate(BaseModel):
     category: Optional[str] = None
     d_label: Optional[str] = None
     days_left: Optional[int] = None
+    posted_at: Optional[str] = None
+    end_date: Optional[str] = None
     search_text: str
     department: Optional[str] = None
     target: List[str] = []

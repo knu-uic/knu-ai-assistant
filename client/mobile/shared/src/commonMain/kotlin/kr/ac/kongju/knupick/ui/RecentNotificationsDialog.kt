@@ -27,6 +27,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import kr.ac.kongju.knupick.data.RecentNotification
+import kr.ac.kongju.knupick.data.hasUnseenBadge
 import kotlin.time.Duration.Companion.hours
 import kotlin.time.Instant
 
@@ -34,7 +35,9 @@ import kotlin.time.Instant
 internal fun RecentNotificationsDialog(
     notifications: List<RecentNotification>, back: () -> Unit, openNotificationSettings: () -> Unit,
     settings: (@Composable () -> Unit)?,
-    dismiss: (String) -> Unit, clear: () -> Unit, open: (RecentNotification) -> Unit,
+    dismiss: (String) -> Unit, clear: () -> Unit,
+    showNewBadge: (RecentNotification) -> Boolean = RecentNotification::hasUnseenBadge,
+    open: (RecentNotification) -> Unit,
 ) {
     val listState = rememberLazyListState()
     Dialog(onDismissRequest = back, properties = DialogProperties(usePlatformDefaultWidth = false)) {
@@ -87,7 +90,11 @@ internal fun RecentNotificationsDialog(
                                     }
                                 },
                             ) {
-                                NotificationRow(notification, dismiss = { dismiss(notification.key) }) { open(notification) }
+                                NotificationRow(
+                                    notification,
+                                    showNewBadge = showNewBadge(notification),
+                                    dismiss = { dismiss(notification.key) },
+                                ) { open(notification) }
                             }
                         }
                     }
@@ -98,7 +105,12 @@ internal fun RecentNotificationsDialog(
 }
 
 @Composable
-private fun NotificationRow(notification: RecentNotification, dismiss: () -> Unit, open: () -> Unit) {
+private fun NotificationRow(
+    notification: RecentNotification,
+    showNewBadge: Boolean,
+    dismiss: () -> Unit,
+    open: () -> Unit,
+) {
     val local = (Instant.fromEpochMilliseconds(notification.receivedAt) + 9.hours).toString()
     val received = local.substring(5, 10).replace('-', '.') + " " + local.substring(11, 16)
     val unread = !notification.isRead
@@ -114,7 +126,12 @@ private fun NotificationRow(notification: RecentNotification, dismiss: () -> Uni
             Surface(shape = RoundedCornerShape(10.dp), color = if (unread) MaterialTheme.colorScheme.surface else Soft,
                 contentColor = Blue) {
                 Box(Modifier.size(34.dp), contentAlignment = Alignment.Center) {
-                    PickIcon(if (notification.noticeId != null) 1 else 12, Modifier.size(18.dp))
+                    val icon = when {
+                        notification.lmsInbox -> LmsInboxIcon
+                        notification.noticeId != null -> 1
+                        else -> 12
+                    }
+                    PickIcon(icon, Modifier.size(18.dp))
                 }
             }
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
@@ -124,7 +141,7 @@ private fun NotificationRow(notification: RecentNotification, dismiss: () -> Uni
             }
             Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(5.dp)) {
                 Text(received, color = Muted, fontSize = 11.sp, maxLines = 1)
-                if (unread) Box(Modifier.size(6.dp).background(MaterialTheme.colorScheme.error, CircleShape))
+                if (showNewBadge) Box(Modifier.size(6.dp).background(MaterialTheme.colorScheme.error, CircleShape))
             }
         }
     }

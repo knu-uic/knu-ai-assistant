@@ -6,8 +6,12 @@
 
     // These siblings are the school's custom control, touch-mask and icon
     // layers. They must not intercept touches meant for Chromium's controls.
+    const hiddenControls = 'knu-paused-controls-hidden';
     const style = document.createElement('style');
-    style.textContent = '.knu-native-video-controls .vc-vplay-container > :not(video) { display: none !important; }';
+    style.textContent = `
+        .knu-native-video-controls .vc-vplay-container > :not(video) { display: none !important; }
+        video.${hiddenControls}::-webkit-media-controls { display: none !important; }
+    `;
     document.documentElement.appendChild(style);
     function updateNativeSurface() {
         document.documentElement.classList.toggle('knu-native-video-controls',
@@ -18,8 +22,10 @@
         {subtree: true, childList: true, attributes: true, attributeFilter: ['controls']});
 
     const holdDelay = 450;
+    const doubleTapDelay = 350;
     const movementTolerance = 12;
     let previousTap = null;
+    let pausedTouch = null;
     let pendingHold = null;
     let hold = null;
     let consumeRelease = false;
@@ -31,15 +37,19 @@
         const bounds = video.getBoundingClientRect();
         const x = point.clientX - bounds.left;
         const y = point.clientY - bounds.top;
-        // Do not intercept the browser's bottom control bar.
-        if (bounds.width <= 0 || x < 0 || x > bounds.width || y < 0 ||
-            y > bounds.height - Math.max(56, bounds.height * 0.2)) return null;
-        return {video, side: x < bounds.width * 0.4 ? -1 : x > bounds.width * 0.6 ? 1 : 0};
+        if (bounds.width <= 0 || bounds.height <= 0 || x < 0 || x > bounds.width || y < 0 || y > bounds.height) return null;
+        const hidden = video.classList.contains(hiddenControls);
+        const bottomControls = y > bounds.height - Math.max(56, bounds.height * 0.2);
+        if (bottomControls && !hidden) return null;
+        // Chromium retargets touches on its native play button to the video.
+        const centerButton = Math.abs(x - bounds.width / 2) < 64 &&
+            Math.abs(y - (bounds.height / 2 - 12)) < 64;
+        const side = bottomControls ? 0 : x < bounds.width * 0.4 ? -1 : x > bounds.width * 0.6 ? 1 : 0;
+        return {video, side, canToggleOnPause: hidden || !centerButton};
     }
 
     function showHold(active) {
-        // This bridge can only show/hide a fixed native indicator. It has no
-        // access to authentication, navigation or playback controls.
+        // Keep the gesture in the player while showing its native indicator.
         try { window.KnuPlayerGestureUi?.setSpeedHold(active); } catch (_) {}
     }
 
@@ -77,7 +87,7 @@
             !settings.playbackRateRange.some(rate => Number(rate) === 2)) return;
         const originalRate = video.playbackRate;
         if (!Number.isFinite(originalRate) || originalRate <= 0) return;
-        hold = {video, controller, originalRate, point: candidate};
+        hold = {video, controller, originalRate, touchId: candidate.id};
         try {
             // Use the same media-controller method as the school speed menu.
             // Do not call uniPlayer.setPlaybackRate: it persists a preference
@@ -92,6 +102,7 @@
     }
 
     document.addEventListener('touchstart', event => {
+        pausedTouch = null;
         if (event.touches.length !== 1) {
             previousTap = null;
             finishHold();
@@ -101,13 +112,19 @@
         consumeRelease = false;
         const point = event.touches[0];
         const area = videoArea(event, point);
-        if (!area || area.video.paused || area.video.ended) return;
+        if (!area || area.video.ended) return;
         const candidate = {video: area.video, id: point.identifier, x: point.clientX, y: point.clientY};
+        if (area.video.paused) {
+            if (area.canToggleOnPause) pausedTouch = {...candidate, time: performance.now()};
+            return;
+        }
         candidate.timer = setTimeout(() => beginHold(candidate), holdDelay);
         pendingHold = candidate;
     }, {capture: true, passive: true});
 
     document.addEventListener('touchend', event => {
+        const pausedStart = pausedTouch;
+        pausedTouch = null;
         if (hold || consumeRelease) {
             const video = hold?.video || event.target;
             finishHold();
@@ -122,38 +139,62 @@
         if (event.touches.length || event.changedTouches.length !== 1) { previousTap = null; return; }
         const point = event.changedTouches[0];
         const area = videoArea(event, point);
-        if (!area?.side) { previousTap = null; return; }
+        if (!area) { previousTap = null; return; }
         const {video, side} = area;
         const now = performance.now();
         const last = previousTap;
-        previousTap = {video, side, x: point.clientX, y: point.clientY, time: now};
-        if (!last || last.video !== video || last.side !== side || now - last.time > 350 ||
-            Math.hypot(point.clientX - last.x, point.clientY - last.y) > 64) return;
+        const tap = {video, side, x: point.clientX, y: point.clientY, time: now};
+        previousTap = side ? tap : null;
         const player = window.uniPlayer;
         const method = side < 0 ? 'onMobileBackwardMove' : 'onMobileForwardMove';
-        if (!player || typeof player[method] !== 'function' || typeof window.bcPlayController === 'undefined') return;
-        previousTap = null;
+        const canSeek = side && typeof player?.[method] === 'function' && typeof window.bcPlayController !== 'undefined';
+        if (canSeek && last?.video === video && last.side === side && now - last.time <= doubleTapDelay &&
+            Math.hypot(point.clientX - last.x, point.clientY - last.y) <= 64) {
+            clearTimeout(last.controlsTimer);
+            previousTap = null;
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            const before = video.currentTime;
+            player[method](event);
+            log('double-tap ' + (side < 0 ? 'backward' : 'forward') + ' ' +
+                before.toFixed(1) + ' -> ' + video.currentTime.toFixed(1));
+            return;
+        }
+        if (!area.canToggleOnPause || !video.paused || video.ended || pausedStart?.video !== video ||
+            pausedStart.id !== point.identifier || now - pausedStart.time >= holdDelay ||
+            Math.hypot(point.clientX - pausedStart.x, point.clientY - pausedStart.y) > movementTolerance) return;
         event.preventDefault();
         event.stopImmediatePropagation();
-        const before = video.currentTime;
-        player[method](event);
-        log('double-tap ' + (side < 0 ? 'backward' : 'forward') + ' ' +
-            before.toFixed(1) + ' -> ' + video.currentTime.toFixed(1));
+        suppressedClick = {video, until: now + 500};
+        const toggle = () => {
+            if (video.isConnected && video.paused && !video.ended) video.classList.toggle(hiddenControls);
+        };
+        // Give the school seek gesture first claim on two taps on the same side.
+        if (canSeek) tap.controlsTimer = setTimeout(toggle, doubleTapDelay);
+        else toggle();
     }, {capture: true, passive: false});
 
     document.addEventListener('touchmove', event => {
         previousTap = null;
-        if (event.touches.length !== 1) { finishHold(); return; }
+        if (event.touches.length !== 1) { pausedTouch = null; finishHold(); return; }
         const point = event.touches[0];
-        const candidate = pendingHold;
-        // Once active, retain the original touch position until release.
-        const start = candidate || hold?.point;
-        if (start && (point.identifier !== start.id ||
-            Math.hypot(point.clientX - start.x, point.clientY - start.y) > movementTolerance)) finishHold();
-    }, {capture: true, passive: true});
+        if (pausedTouch && (point.identifier !== pausedTouch.id ||
+            Math.hypot(point.clientX - pausedTouch.x, point.clientY - pausedTouch.y) > movementTolerance)) pausedTouch = null;
+        if (hold) {
+            if (point.identifier !== hold.touchId) finishHold();
+            else {
+                event.preventDefault();
+                event.stopImmediatePropagation();
+            }
+            return;
+        }
+        if (pendingHold && (point.identifier !== pendingHold.id ||
+            Math.hypot(point.clientX - pendingHold.x, point.clientY - pendingHold.y) > movementTolerance)) cancelPendingHold();
+    }, {capture: true, passive: false});
 
     document.addEventListener('touchcancel', () => {
         previousTap = null;
+        pausedTouch = null;
         finishHold();
         consumeRelease = false;
     }, {capture: true, passive: true});
@@ -170,6 +211,16 @@
     for (const type of ['pause', 'ended', 'emptied', 'loadstart']) {
         document.addEventListener(type, event => {
             if (event.target === (hold?.video || pendingHold?.video)) finishHold();
+        }, true);
+    }
+    for (const type of ['play', 'ended', 'emptied', 'loadstart']) {
+        document.addEventListener(type, event => {
+            if (!(event.target instanceof HTMLVideoElement)) return;
+            event.target.classList.remove(hiddenControls);
+            if (previousTap?.video === event.target) {
+                clearTimeout(previousTap.controlsTimer);
+                previousTap = null;
+            }
         }, true);
     }
     document.addEventListener('ratechange', event => {

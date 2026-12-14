@@ -10,8 +10,6 @@ async function collect(overrides = {}, request = {}) {
   const fixtures = {
     '/api/v1/users/self/profile': { login_id: '20990001', name: '시험 학생' },
     '/api/v1/courses': [{ id: 7, name: '수업' }],
-    '/api/v1/users/self/todo': [{ assignment: { id: 11, name: '과제', course_id: 7, due_at: '2026-11-20T00:00:00Z' } }],
-    '/api/v1/planner/items': [{ plannable_type: 'assignment', plannable_id: 11, course_id: 7, plannable: { title: '과제' }, submissions: { submitted: true } }],
     '/api/v1/announcements': [{ id: 12, title: '강의 공지', html_url: '/courses/7/discussion_topics/12', posted_at: '2026-11-16T10:25:00Z' }],
     '/api/v1/courses/7/modules': [],
     '/api/v1/users/self/favorites/courses': [{ id: 7, name: '수업' }],
@@ -34,10 +32,7 @@ async function collect(overrides = {}, request = {}) {
 test('normalizes and deduplicates Canvas data without storing session or raw profile', async () => {
   const { job, calls } = await collect();
   assert.equal(job.success, true);
-  assert.equal(job.data.tasks.length, 2);
-  assert.equal(job.data.tasks.find(t => t.external_id === 'assignment:11').is_done, true);
-  assert.equal(job.data.tasks.find(t => t.external_id === 'assignment:11').is_submitted, true);
-  assert.equal(job.data.tasks.find(t => t.external_id === 'assignment:11').due_at, Date.parse('2026-11-20T00:00:00Z'));
+  assert.equal(job.data.tasks.length, 1);
   assert.equal(job.data.tasks.find(t => t.external_id === 'announcement:12').activity_at, Date.parse('2026-11-16T10:25:00Z'));
   assert.ok(job.data.tasks.every(t => t.id < 0));
   assert.ok(calls.every(c => c.options.credentials === 'include' && c.options.redirect === 'error'));
@@ -94,15 +89,12 @@ test('manual lecture extraction reuses the verified Canvas course list without r
   assert.deepEqual(calls.map(call => new URL(call.url).pathname), ['/learningx/api/v1/courses/7/modules']);
 });
 
-test('planner completion is distinct from submission, and calendar entries are not assignments', async () => {
-  const { job } = await collect({ '/api/v1/planner/items': [
-    { plannable_type: 'assignment', plannable_id: 11, course_id: 7, plannable: { title: '과제' },
-      planner_override: { marked_complete: true }, submissions: { submitted: false } },
-    { plannable_type: 'calendar_event', plannable_id: 19, course_id: 7, plannable: { title: '일정' } },
-  ] });
-  const assignments = job.data.tasks.filter(t => t.task_type === 'assignment');
-  assert.deepEqual(assignments.map(t => [t.external_id, t.is_done, t.is_submitted]), [['assignment:11', true, false]]);
-  assert.ok(job.data.tasks.every(t => t.title !== '일정'));
+test('the WebView collects announcements and lectures without requesting the Canvas planner or to-do', async () => {
+  const { calls } = await collect();
+  const paths = calls.map(call => new URL(call.url).pathname);
+  assert.ok(paths.includes('/api/v1/announcements'));
+  assert.ok(paths.includes('/api/v1/courses/7/modules'));
+  assert.ok(!paths.includes('/api/v1/planner/items') && !paths.includes('/api/v1/users/self/todo'));
 });
 
 test('missing or mismatched identity aborts before collecting another account', async () => {
@@ -152,7 +144,7 @@ test('the verified course list is available while the remaining LMS requests are
       let data = [];
       if (path === '/api/v1/users/self/profile') data = { login_id: '20990001' };
       if (path === '/api/v1/courses') data = [course];
-      if (path === '/api/v1/users/self/todo') await waitForRelease;
+      if (path === '/api/v1/announcements') await waitForRelease;
       return { ok: true, status: 200, text: async () => JSON.stringify(data), headers: { get: () => null } };
     },
   };

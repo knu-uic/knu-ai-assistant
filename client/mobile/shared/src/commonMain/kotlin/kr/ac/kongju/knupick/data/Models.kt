@@ -14,6 +14,7 @@ import kotlinx.serialization.json.JsonObject
     val portal_sync_error: String? = null, val lms_sync_error: String? = null,
     val lms_linked: Boolean = false, val admission_year: Int? = null,
     val interest_settings: RemoteInterestSettings? = null,
+    val academic_sync: Boolean = false,
 )
 @Serializable data class Notice(
     val url: String, val title: String, val content: String? = null,
@@ -54,6 +55,7 @@ import kotlinx.serialization.json.JsonObject
     val days_left: Int? = null, val end_date: String? = null,
     val matched_keywords: List<String> = emptyList(),
     val search_text: String = "", val department: String? = null, val target: List<String> = emptyList(),
+    val posted_at: String? = null,
 )
 @Serializable data class HomeData(
     val candidates: List<HomeNotice> = emptyList(), val deadlines: List<HomeNotice> = emptyList(),
@@ -71,6 +73,7 @@ import kotlinx.serialization.json.JsonObject
     val activity_at: Long? = null,
     val due_at: Long? = null,
     val is_submitted: Boolean? = null,
+    val submission_ends_at: Long? = null,
 )
 @Serializable data class TaskPage(val tasks: List<LmsTask> = emptyList())
 @Serializable data class LmsCourse(val course_id: Int, val course_name: String, val term: String? = null)

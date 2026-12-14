@@ -197,6 +197,31 @@ class AcademicSyncTest {
         } finally { f.controller.close(); Dispatchers.resetMain() }
     }
 
+    @Test fun hidingARecommendationPersistsForTheAccountWithoutUploadingIt() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val storage = object : InterestSettingsStore {
+            val records = mutableMapOf<String, LocalInterestSettings>()
+            override fun read(scope: String) = records[scope] ?: LocalInterestSettings()
+            override fun write(scope: String, settings: LocalInterestSettings) { records[scope] = settings }
+        }
+        val f = Fixture(storage)
+        try {
+            val notice = HomeNotice("장학 안내", "https://school.example.test/notice", posted_at = "2026-12-09")
+            f.home = HomeData(candidates = listOf(notice))
+            f.profile = f.profile.copy(portal_syncing = false, interest_settings = f.remoteInterests)
+            f.login(); runCurrent()
+            val requests = f.requests.toList()
+            f.controller.hideRecommendedNotice(notice.url)
+            assertEquals(setOf(notice.url), f.controller.state.value.hiddenRecommendedNoticeUrls)
+            assertEquals(listOf(notice), f.controller.state.value.home.candidates)
+            val saved = storage.records.getValue("https://knu.example.test\ntest-student")
+            assertEquals(setOf(notice.url), saved.hiddenRecommendedNoticeUrls)
+            assertEquals(saved.hiddenRecommendedNoticeUrls,
+                saved.receive(RemoteInterestSettings(1, listOf("새 키워드"))).hiddenRecommendedNoticeUrls)
+            assertEquals(requests, f.requests)
+        } finally { f.controller.close(); Dispatchers.resetMain() }
+    }
+
     @Test fun interestEditsKeepFifteenKeywordsAndNeverUploadSixteen() = runTest {
         Dispatchers.setMain(StandardTestDispatcher(testScheduler))
         val storage = object : InterestSettingsStore {

@@ -4,7 +4,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -34,14 +33,11 @@ internal fun LazyListScope.lmsCourseAnnouncementList(
     val target = LmsRefreshTarget.Announcements(id)
     val loading = target in state.lmsRefreshStages
     val error = state.lmsRefreshErrors[target]
-    if (loading && notices == null) item(key = "lms_announcements_loading") {
-        LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp))
-    }
     if (error != null) item(key = "lms_announcements_error") {
         PickCard {
             Text(error, color = MaterialTheme.colorScheme.error, fontSize = 13.sp)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                TextButton(onClick = { controller.loadLmsAnnouncements(id) }) { Text("다시 시도") }
+                TextButton(onClick = { controller.loadLmsAnnouncements(id, refresh = true) }) { Text("다시 시도") }
                 TextButton(onClick = {
                     openSchool(LmsPageRequest(id, "https://knulms.kongju.ac.kr/courses/$id/announcements", "과목 공지"))
                 }) { Text("학교 공지 목록 열기") }

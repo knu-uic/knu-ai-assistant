@@ -6,12 +6,12 @@ from api.recommend import build_home
 TODAY = date(2026, 6, 11)
 
 
-def _row(url, title, *, content="", end_date=None, category="academic",
+def _row(url, title, *, content="", posted_at=TODAY, end_date=None, category="academic",
          target=None, department=None, summary=None):
     # get_documents SELECT 순서: url,title,content,posted_at,start_date,end_date,
     # category,target,legacy_topics_placeholder,code,name,kind,department,summary
     return (
-        url, title, content, None, None, end_date,
+        url, title, content, posted_at, None, end_date,
         category, target or [], [], "code", "name", "kind",
         department, summary,
     )
@@ -26,16 +26,22 @@ def test_candidate_includes_text_and_ranking_fields():
     assert candidate["department"] == "컴퓨터공학과"
     assert candidate["target"] == ["3학년", "전체"]
     assert candidate["days_left"] == 0
+    assert candidate["posted_at"] == "2026-06-11"
+    assert candidate["end_date"] == "2026-06-11"
 
 
-def test_build_home_keeps_original_order_and_filters_expired():
+def test_build_home_sorts_by_posted_date_and_filters_to_three_months():
     rows = [
-        _row("hit", "인턴 채용 공고", target=["전체"]),
+        _row("older", "경계일 공지", posted_at=date(2026, 3, 11), end_date=TODAY),
         _row("expired", "지난 인턴 공지", end_date=TODAY - timedelta(days=1)),
-        _row("nomatch", "관련없는 공지"),
+        _row("old", "3개월 초과 공지", posted_at=date(2026, 3, 10), end_date=TODAY),
+        _row("unknown", "게시일 없는 공지", posted_at=None),
+        _row("future", "미래 날짜 공지", posted_at=TODAY + timedelta(days=1)),
+        _row("new", "마감일 없는 최신 공지"),
     ]
     out = build_home(rows, today=TODAY)
-    assert [r["url"] for r in out["candidates"]] == ["hit", "nomatch"]
+    assert [r["url"] for r in out["candidates"]] == ["new", "older"]
+    assert out["candidates"][0]["days_left"] is None
 
 
 def test_build_home_deadlines_within_30_days_sorted():

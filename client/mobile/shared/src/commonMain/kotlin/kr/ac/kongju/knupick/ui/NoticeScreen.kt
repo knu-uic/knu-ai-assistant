@@ -49,20 +49,22 @@ private val closedNoticeShape = RoundedCornerShape(16.dp)
 private val closedNoticeShade = Brush.verticalGradient(listOf(Color(0xFFF7F8FA), Color(0xFFE9EDF2)))
 private val closedNoticeInk = Color(0xFF455165)
 
+internal fun deadlineBadgeColors(daysLeft: Long?, closed: Boolean = false): Pair<Color, Color> = when {
+    closed || (daysLeft != null && daysLeft < 0) -> closedNoticeInk to Color(0xFFE1E5EB)
+    daysLeft == 0L -> Color(0xFF9A2125) to Color(0xFFFFDBDD)
+    daysLeft in 1L..3L -> Color(0xFFA62833) to Color(0xFFFDEBEC)
+    daysLeft in 4L..7L -> Color(0xFF884611) to Color(0xFFFFEDDB)
+    daysLeft in 8L..14L -> Color(0xFF77561A) to Color(0xFFFFF4D9)
+    else -> Blue to Soft
+}
+
 @Composable
 internal fun NoticeDeadlineBadge(label: String, daysLeft: Int? = null, compact: Boolean = false) {
     val remaining = daysLeft ?: when (label) {
         "오늘 마감", "D-DAY" -> 0
         else -> label.removePrefix("D-").toIntOrNull()
     }
-    val (ink, background) = when {
-        label == "마감" || (remaining != null && remaining < 0) -> closedNoticeInk to Color(0xFFE1E5EB)
-        remaining == 0 -> Color(0xFF9A2125) to Color(0xFFFFDBDD)
-        remaining in 1..3 -> Color(0xFFA62833) to Color(0xFFFDEBEC)
-        remaining in 4..7 -> Color(0xFF884611) to Color(0xFFFFEDDB)
-        remaining in 8..14 -> Color(0xFF77561A) to Color(0xFFFFF4D9)
-        else -> Blue to Soft
-    }
+    val (ink, background) = deadlineBadgeColors(remaining?.toLong(), closed = label == "마감")
     Surface(shape = RoundedCornerShape(8.dp), color = background, contentColor = ink) {
         Text(
             label, modifier = Modifier.padding(horizontal = if (compact) 7.dp else 9.dp, vertical = if (compact) 2.dp else 4.dp),
@@ -75,6 +77,7 @@ internal fun NoticeDeadlineBadge(label: String, daysLeft: Int? = null, compact: 
 @Composable
 internal fun NoticeScreen(state: AppState, controller: AppController, openUrl: (String) -> Unit) {
     val connected = state.knuServerConnected
+    val loadingEmpty = connected && state.noticesLoading && state.notices.isEmpty()
     val filters = state.noticeFilters
     val latestFilters by rememberUpdatedState(filters)
     var query by rememberSaveable { mutableStateOf(filters.query) }
@@ -138,7 +141,9 @@ internal fun NoticeScreen(state: AppState, controller: AppController, openUrl: (
                 when {
                     state.pushedNoticeError != null -> Text(state.pushedNoticeError)
                     !connected -> Text("KNU 서버에 연결되면 공지를 엽니다.")
-                    else -> CircularProgressIndicator(Modifier.size(22.dp))
+                    else -> Box(Modifier.fillMaxWidth().heightIn(min = 80.dp), contentAlignment = Alignment.Center) {
+                        LoadingStatus("공지 가져오는 중..", fontSize = 13.sp)
+                    }
                 }
             },
             confirmButton = {
@@ -150,15 +155,25 @@ internal fun NoticeScreen(state: AppState, controller: AppController, openUrl: (
         )
     }
 
+    val refreshPage = if (state.noticesLoading) state.noticeRequestedPage else state.noticePage
+    val noticeTarget = state.noticeFilters to refreshPage
     RefreshablePage(
-        refreshing = state.noticesRefreshing,
-        enabled = connected && !state.noticesLoading,
-        onRefresh = { controller.notices(page = state.noticePage, keepExisting = true, refreshing = true) },
+        refreshKey = noticeTarget,
+        loadingEmptyContent = loadingEmpty,
+        loadingLabel = "공지 가져오는 중..",
+        enabled = connected,
+        refreshing = state.noticesLoading,
+        onRefresh = {
+            controller.requestPullRefresh(
+                noticeTarget, refreshing = { it.noticesLoading },
+                relevant = { it.noticeFilters == noticeTarget.first && it.noticeRequestedPage == refreshPage && it.knuServerConnected },
+            ) {
+                controller.notices(noticeTarget.first, refreshPage, keepExisting = true, refreshing = true)
+            }
+        },
         header = {
             Column(Modifier.fillMaxWidth()) {
-                PageTitle("공지", syncState = state, refreshStage = "공지 갱신 중…".takeIf { state.noticesRefreshing }) {
-                    RecentNotificationsButton()
-                }
+                PageTitle("공지", syncState = state, refreshStage = "공지 갱신 중…".takeIf { state.noticesRefreshing })
                 AnimatedVisibility(
                     visible = searchVisible || searchFocused,
                     enter = expandVertically(expandFrom = Alignment.Bottom),
@@ -256,7 +271,7 @@ internal fun NoticeScreen(state: AppState, controller: AppController, openUrl: (
             }
         },
     ) {
-        if (state.noticesLoading && !state.noticesRefreshing) {
+        if (state.noticesLoading && !state.noticesRefreshing && !loadingEmpty) {
             LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp))
         }
         LazyColumn(
@@ -274,7 +289,7 @@ internal fun NoticeScreen(state: AppState, controller: AppController, openUrl: (
                 }
             }
             if (connected) {
-                if (state.notices.isEmpty() && (!state.noticesLoading || state.noticesRefreshing) && state.noticesError == null && !state.busy) item {
+                if (state.notices.isEmpty() && !state.noticesLoading && state.noticesError == null && !state.busy) item {
                     PickCard { Caption("조건에 맞는 공지가 없습니다.") }
                 }
             } else if (state.notices.isEmpty()) item {
@@ -396,7 +411,9 @@ private fun NoticeDetailDialog(
                 notice.deadline_label?.let { NoticeDeadlineBadge(it) }
                 val preview = html
                 when {
-                    loading -> CircularProgressIndicator(Modifier.size(22.dp))
+                    loading -> Box(Modifier.fillMaxWidth().heightIn(min = 88.dp), contentAlignment = Alignment.Center) {
+                        LoadingStatus("공지 내용 가져오는 중..")
+                    }
                     !preview.isNullOrBlank() ->
                         DocumentBodyView(preview, body, controller.serverUrl, Modifier.fillMaxWidth().weight(1f))
                     else -> Text(body, modifier = Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()),

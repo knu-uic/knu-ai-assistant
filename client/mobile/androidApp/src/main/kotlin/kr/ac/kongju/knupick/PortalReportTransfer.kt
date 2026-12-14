@@ -14,22 +14,26 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 internal const val REPORT_MAX_BYTES = 30_720_000L
 
-internal fun ContentResolver.reportFile(uri: Uri): PortalReportFile {
+internal fun ContentResolver.selectedDocument(uri: Uri): PortalReportFile {
     require(uri.scheme == ContentResolver.SCHEME_CONTENT) { "기기의 파일을 선택해주세요." }
     return query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { data ->
         check(data.moveToFirst()) { "선택한 파일을 열 수 없습니다." }
         val name = data.getString(data.getColumnIndexOrThrow(OpenableColumns.DISPLAY_NAME))
-        require(name != null && name.isNotBlank() && name.none { it in "/\\=" || it.isISOControl() }) { "학교에 제출할 수 있는 파일명이 아닙니다." }
+        require(name != null && name.isNotBlank() && name.none { it in "/\\" || it.isISOControl() }) { "학교에 제출할 수 있는 파일명이 아닙니다." }
         val sizeIndex = data.getColumnIndex(OpenableColumns.SIZE)
         val size = if (sizeIndex >= 0 && !data.isNull(sizeIndex)) data.getLong(sizeIndex).takeIf { it >= 0 } else null
-        require(size == null || size in 1..REPORT_MAX_BYTES) { "파일이 비어 있거나 학교의 제출 용량 제한을 넘었습니다." }
         PortalReportFile(uri.toString(), name, size)
     } ?: error("선택한 파일 정보를 읽지 못했습니다.")
 }
 
+internal fun ContentResolver.reportFile(uri: Uri): PortalReportFile = selectedDocument(uri).also {
+    require('=' !in it.name) { "학교에 제출할 수 있는 파일명이 아닙니다." }
+    require(it.size == null || it.size in 1..REPORT_MAX_BYTES) { "파일이 비어 있거나 학교의 제출 용량 제한을 넘었습니다." }
+}
+
 /** Provides one file to the verified school page through this WebView only. */
 internal class PortalReportTransfer private constructor(
-    val name: String, val type: String, private val bytes: ByteArray,
+    val name: String, val type: String, internal val bytes: ByteArray,
 ) {
     val path = uploadPrefix + UUID.randomUUID().toString().replace("-", "")
     val size: Int get() = bytes.size

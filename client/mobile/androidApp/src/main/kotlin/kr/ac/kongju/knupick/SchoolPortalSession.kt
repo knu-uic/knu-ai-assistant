@@ -10,28 +10,78 @@ import android.webkit.WebView
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kr.ac.kongju.knupick.data.AcademicField
 import kr.ac.kongju.knupick.data.PortalAcademicSection
 import kr.ac.kongju.knupick.data.SchoolPortalConnection
 import kr.ac.kongju.knupick.data.SchoolPortalLoginRequired
+import kotlin.coroutines.resume
+
+internal class BackgroundPortalBoardReadDeferred : CancellationException("A direct portal board request is waiting")
+
+/** One Webcrea E-Class frame, accessed on the main thread. Only automatic list reads can be deferred. */
+internal class PortalEclassAccess {
+    private val mutex = Mutex()
+    private var automaticRead: Job? = null
+    private var foregroundRequests = 0
+    private var foregroundIdle = CompletableDeferred(Unit)
+
+    suspend fun <T> withForeground(work: suspend () -> T): T {
+        if (foregroundRequests == 0) foregroundIdle = CompletableDeferred()
+        foregroundRequests++
+        try {
+            automaticRead?.cancel(BackgroundPortalBoardReadDeferred())
+            return mutex.withLock { work() }
+        } finally {
+            foregroundRequests--
+            if (foregroundRequests == 0) foregroundIdle.complete(Unit)
+        }
+    }
+
+    suspend fun awaitForeground() {
+        while (foregroundRequests > 0) foregroundIdle.await()
+    }
+
+    suspend fun <T> withBackgroundRead(work: suspend () -> T): T = coroutineScope {
+        if (foregroundRequests > 0) throw BackgroundPortalBoardReadDeferred()
+        mutex.withLock {
+            if (foregroundRequests > 0) throw BackgroundPortalBoardReadDeferred()
+            automaticRead = coroutineContext.job
+            try { work() } finally { automaticRead = null }
+        }
+    }
+}
 
 /** One verified integrated portal per app process. All access to the WebView is on the main thread. */
 internal class SchoolPortalSession(val browser: WebView, val owner: SchoolSyncBrowser, val credentialsVerified: Boolean) {
     val id = android.os.SystemClock.elapsedRealtime()
     private val locks = mutableMapOf<String, Mutex>()
+    private val eclass = PortalEclassAccess()
     val readers = mutableSetOf<SchoolSyncBrowser>()
     @Volatile var reportReader: SchoolSyncBrowser? = null
     private var ended: Exception? = null
     val valid get() = ended == null
 
-    suspend fun <T> withTabs(tabs: List<String>, work: suspend () -> T): T {
+    suspend fun awaitForegroundEclass() = eclass.awaitForeground()
+
+    suspend fun <T> withTabs(tabs: List<String>, backgroundBoardRead: Boolean, work: suspend () -> T): T {
         suspend fun lock(index: Int): T {
             ended?.let { throw it }
-            return if (index == tabs.size) work() else locks.getOrPut(tabs[index]) { Mutex() }.withLock { lock(index + 1) }
+            if (index == tabs.size) return work()
+            val tab = tabs[index]
+            if (tab == SchoolPortalSessions.Eclass) {
+                return if (backgroundBoardRead) eclass.withBackgroundRead { lock(index + 1) }
+                else eclass.withForeground { lock(index + 1) }
+            }
+            return locks.getOrPut(tab) { Mutex() }.withLock { lock(index + 1) }
         }
         return lock(0)
     }
@@ -58,12 +108,14 @@ internal object SchoolPortalSessions {
 
     data class Account(val server: String, val student: String)
     data class ConnectionState(val server: String, val student: String, val status: SchoolPortalConnection)
+    private data class LmsReconnectResult(val account: Account, val verified: Boolean)
 
     private val status = MutableStateFlow<ConnectionState?>(null)
     val connectionState = status.asStateFlow()
     private val rejectedPassword = MutableStateFlow<Account?>(null)
     val passwordRejection = rejectedPassword.asStateFlow()
     private val connection = Mutex()
+    private var completedLmsReconnect: LmsReconnectResult? = null
     private var pendingConnection: Pair<Account, CompletableDeferred<SchoolPortalSession>>? = null
     // These browser owners use the application context and are unmounted on Activity destruction.
     @SuppressLint("StaticFieldLeak")
@@ -93,16 +145,41 @@ internal object SchoolPortalSessions {
         if (clearPasswordRejection) rejectedPassword.value = null
         val end = CancellationException("학교 계정이 변경되었습니다.")
         status.value = null
+        completedLmsReconnect = null
         pendingConnection?.second?.completeExceptionally(end)
         connecting?.close()
         session?.second?.invalidate(end)
         session = null
     }
 
-    suspend fun <T> authenticating(work: suspend () -> T): T = withContext(Dispatchers.Main.immediate) {
+    suspend fun prepareAuthentication() = withContext(Dispatchers.Main.immediate) {
+        reset(clearPasswordRejection = false)
         connection.withLock {
-            reset(clearPasswordRejection = false)
-            work()
+            suspendCancellableCoroutine<Unit> { continuation ->
+                CookieManager.getInstance().removeAllCookies {
+                    if (continuation.isActive) continuation.resume(Unit)
+                }
+            }
+        }
+    }
+
+    suspend fun connectDuringLogin(
+        context: Context, server: String, student: String, password: String, allowPassword: () -> Boolean,
+    ) = withContext(Dispatchers.Main.immediate) {
+        acquire(context, Account(server, student), false, {}, "login", allowPassword) { password }
+        Unit
+    }
+
+    // Both school login flows use WebView's SSO cookies.
+    suspend fun reconnectLms(account: Account, reuseVerifiedSession: Boolean, work: suspend () -> Boolean): Boolean {
+        val previous = completedLmsReconnect
+        return connection.withLock {
+            val completed = completedLmsReconnect
+            // Share the outcome of a reconnect that finished while this caller was waiting.
+            if (reuseVerifiedSession && completed !== previous && completed?.account == account) return@withLock completed.verified
+            work().also { verified ->
+                if (reuseVerifiedSession || verified) completedLmsReconnect = LmsReconnectResult(account, verified)
+            }
         }
     }
 
@@ -122,6 +199,20 @@ internal object SchoolPortalSessions {
     }
 
     private fun tabs(request: AndroidPortalClient.Request): List<String> {
+        request.academicFields?.let { fields ->
+            return buildList {
+                fields.forEach { field ->
+                    add(when (field) {
+                        AcademicField.Profile -> Profile
+                        AcademicField.Timetable -> Timetable
+                        AcademicField.GradeDistribution -> GradeDistribution
+                        AcademicField.CumulativeGrades -> CumulativeGrades
+                        AcademicField.GraduationCredits -> Graduation
+                    })
+                }
+                if (request.initialSync?.readBoards == true) add(Eclass)
+            }.sorted()
+        }
         val academic = when (request.academicSection) {
             PortalAcademicSection.Timetable -> listOf(Timetable)
             PortalAcademicSection.Grades -> listOf(GradeDistribution, CumulativeGrades)
@@ -132,7 +223,8 @@ internal object SchoolPortalSessions {
             "eclass" -> listOf(Eclass)
             "counseling" -> when (request.counseling) {
                 is SchoolCounselingRequest.Submit -> listOf(CounselingForm, CounselingHistory)
-                is SchoolCounselingRequest.History, is SchoolCounselingRequest.Verify -> listOf(CounselingHistory)
+                is SchoolCounselingRequest.History, is SchoolCounselingRequest.Verify,
+                is SchoolCounselingRequest.Cancellation -> listOf(CounselingHistory)
                 else -> listOf(CounselingForm)
             }
             "profile" -> if (request.academicBatch == null) listOf(Profile) else listOf(Profile) + academic
@@ -154,7 +246,7 @@ internal object SchoolPortalSessions {
         val account = Account(server, request.studentId)
         val requireCachedAccount = request.kind == "eclass" || request.kind == "counseling"
         val (portal, verification) = acquire(context, account, requireCachedAccount, request.progress, "query") { request.password }
-        portal.withTabs(tabs) {
+        portal.withTabs(tabs, request.backgroundBoardRead) {
             requireAccount(context, account, requireCachedAccount)
             work(portal, verification)
         }
@@ -162,9 +254,29 @@ internal object SchoolPortalSessions {
 
     suspend fun warmUp(context: Context, server: String, student: String, password: suspend () -> String?) =
         withContext(Dispatchers.Main.immediate) {
-            acquire(context, Account(server, student), true, {}, "warmup", password)
+            acquire(context, Account(server, student), true, {}, "warmup", password = password)
             Unit
         }
+
+    suspend fun awaitForegroundEclass(server: String, student: String) = withContext(Dispatchers.Main.immediate) {
+        session?.takeIf { it.first == Account(server, student) }?.second?.awaitForegroundEclass()
+    }
+
+    suspend fun warmUpSaved(context: Context, server: String, student: String) {
+        val credentials = AndroidSchoolCredentials(context.applicationContext)
+        var password: String? = null
+        try {
+            warmUp(context, server, student) {
+                withContext(Dispatchers.IO) { credentials.read(server, student) }.also { password = it }
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: SchoolCredentialsRejected) {
+            password?.let { credentials.discardRejected(server, student, it) }
+        } catch (error: Exception) {
+            if (BuildConfig.DEBUG) android.util.Log.d("KnuPortalSync", "portal_warmup_failed type=${error.javaClass.simpleName}")
+        }
+    }
 
     private fun requireAccount(context: Context, account: Account, requireCachedAccount: Boolean) {
         val app = context.applicationContext
@@ -177,7 +289,7 @@ internal object SchoolPortalSessions {
 
     private suspend fun acquire(
         context: Context, account: Account, requireCachedAccount: Boolean, progress: (String) -> Unit,
-        source: String, password: suspend () -> String?,
+        source: String, allowPassword: (() -> Boolean)? = null, password: suspend () -> String?,
     ): Pair<SchoolPortalSession, Boolean> {
         val pending = pendingConnection
         if (pending?.first == account) {
@@ -195,7 +307,9 @@ internal object SchoolPortalSessions {
                 traceConnection("reused source=$source session=${current.second.id}")
                 return@withLock current.second to false
             }
-            if (needsNewPassword(account.server, account.student)) throw SchoolCredentialsRejected(passwordMismatch = true)
+            if (allowPassword == null && needsNewPassword(account.server, account.student)) {
+                throw SchoolCredentialsRejected(passwordMismatch = true)
+            }
             current?.second?.invalidate(CancellationException("학교 로그인 세션이 바뀌었습니다."))
             session = null
             val result = CompletableDeferred<SchoolPortalSession>()
@@ -208,7 +322,8 @@ internal object SchoolPortalSessions {
                 val secret = password()
                 if (result.isCompleted) result.await()
                 requireAccount(context, account, requireCachedAccount)
-                bootstrap = AndroidPortalClient.Request(account.student, secret, progress, "portal_session", null)
+                bootstrap = AndroidPortalClient.Request(account.student, secret, progress, "portal_session", null,
+                    allowPortalPassword = allowPassword)
                 owner = SchoolSyncBrowser(context.applicationContext, account.server, bootstrap)
                 connecting = owner
                 owner.start()

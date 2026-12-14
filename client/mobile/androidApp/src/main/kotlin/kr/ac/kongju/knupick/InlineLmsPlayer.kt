@@ -14,7 +14,9 @@ import kr.ac.kongju.knupick.data.LmsPageRequest
 
 /** Sizes the school page for the app's vertical scroll. */
 @Composable
-internal fun InlineLmsPlayer(activity: ComponentActivity, request: LmsPageRequest, modifier: Modifier, close: () -> Unit) {
+internal fun InlineLmsPlayer(
+    activity: ComponentActivity, request: LmsPageRequest, filePicker: LmsFilePicker, modifier: Modifier, close: () -> Unit,
+) {
     var viewer by remember { mutableStateOf<SchoolLmsPlayerView?>(null) }
     var fullscreen by remember { mutableStateOf(false) }
     var documentHeight by remember { mutableIntStateOf(0) }
@@ -23,7 +25,7 @@ internal fun InlineLmsPlayer(activity: ComponentActivity, request: LmsPageReques
     val closeCurrent by rememberUpdatedState(close)
     BackHandler(enabled = fullscreen) { viewer?.handleBack() }
     AndroidView(modifier = modifier.height(height), onReset = null, factory = {
-        SchoolLmsPlayerView(activity, request, inlineMode = true,
+        SchoolLmsPlayerView(activity, request, filePicker, inlineMode = true,
             onClosed = { closeCurrent() }, onFullscreenChanged = { fullscreen = it },
             onDocumentHeightChanged = { documentHeight = it }).also { viewer = it }
     }, onRelease = {

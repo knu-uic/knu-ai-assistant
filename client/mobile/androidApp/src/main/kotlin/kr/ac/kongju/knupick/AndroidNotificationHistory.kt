@@ -23,7 +23,14 @@ internal class AndroidNotificationHistory(private val context: Context) {
     }
 
     fun markRead(owner: String, notificationKey: String) = updateHistory(owner) { entries ->
-        entries.map { if (it.key == notificationKey && !it.isRead) it.copy(isRead = true) else it }
+        entries.map {
+            if (it.key == notificationKey && (!it.isRead || !it.isSeen)) it.copy(isRead = true, isSeen = true)
+            else it
+        }
+    }
+
+    fun markAllSeen(owner: String) = updateHistory(owner) { entries ->
+        entries.map { if (!it.isSeen) it.copy(isSeen = true) else it }
     }
 
     fun dismiss(owner: String, notificationKey: String) = updateHistory(owner) { entries ->

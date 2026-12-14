@@ -19,7 +19,7 @@ import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
-import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.pulltorefresh.pullToRefresh
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.*
 import androidx.navigationevent.NavigationEventInfo
@@ -46,6 +46,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import kr.ac.kongju.knupick.AppController
@@ -66,6 +67,7 @@ internal fun CounselingScreen(available: Boolean, controller: AppController, all
     }
     var advisor by remember { mutableStateOf<CounselingAdvisor?>(null) }
     var historySelection by remember { mutableStateOf<PortalCounselingSelection?>(null) }
+    var cancellations by remember { mutableStateOf<Map<String, CounselingCancellation>>(emptyMap()) }
     var mode by remember { mutableStateOf("online") }
     var slot by remember { mutableStateOf<CounselingSlot?>(null) }
     var title by remember { mutableStateOf("") }
@@ -88,6 +90,11 @@ internal fun CounselingScreen(available: Boolean, controller: AppController, all
     val ready = options?.takeIf { it.first == key }?.second
     val canSubmit = available && ready != null && advisor != null && title.isNotBlank() &&
         content.isNotBlank() && topics.isNotEmpty() && (mode == "online" || slot in ready.slots)
+
+    LaunchedEffect(controller, available) {
+        cancellations = emptyMap()
+        if (available && controller.counselingOnDevice) controller.portalCounselingCancellations().collect { cancellations = it }
+    }
 
     LaunchedEffect(available, key) {
         optionsError = null
@@ -195,8 +202,8 @@ internal fun CounselingScreen(available: Boolean, controller: AppController, all
     )
     Column(Modifier.fillMaxSize().imePadding()) {
         when {
-            selection != null -> PageTitle("상담 내용", showMenu = false, onBack = ::back, backDescription = "상담 내역으로 돌아가기")
-            professor != null -> PageTitle("상담 신청", showMenu = false, onBack = ::back, backDescription = "교수 목록으로 돌아가기")
+            selection != null -> PageTitle("상담 내용", onBack = ::back, backDescription = "상담 내역으로 돌아가기")
+            professor != null -> PageTitle("상담 신청", onBack = ::back, backDescription = "교수 목록으로 돌아가기")
             else -> PageTitle("상담")
         }
         BoxWithConstraints(Modifier.fillMaxWidth().weight(1f)) {
@@ -306,7 +313,11 @@ internal fun CounselingScreen(available: Boolean, controller: AppController, all
                         TextButton(onClick = { historyRefresh++ }, enabled = available && !historyLoading,
                             modifier = Modifier.semantics { contentDescription = "신청 내역 새로고침" }) { PickIcon(18) }
                     }
-                    if (historyLoading) LinearProgressIndicator(Modifier.fillMaxWidth())
+                    if (historyLoading && history.isEmpty()) {
+                        Box(Modifier.fillMaxWidth().heightIn(min = 96.dp), contentAlignment = Alignment.Center) {
+                            LoadingStatus("신청 내역 가져오는 중..", fontSize = 13.sp)
+                        }
+                    } else if (historyLoading) LinearProgressIndicator(Modifier.fillMaxWidth())
                     historyFeedback?.let { Caption(it) }
                     if (historyError) Caption("신청 내역을 불러오지 못했습니다.")
                     if (available && !historyError && !historyLoading && history.isEmpty()) Caption("아직 신청한 상담이 없습니다.")
@@ -329,8 +340,10 @@ internal fun CounselingScreen(available: Boolean, controller: AppController, all
                 if (controller.counselingOnDevice) {
                     PortalCounselingHistoryCard(controller, visible = showList, available = available,
                         modifier = if (showList) Modifier.weight(1f, fill = false) else Modifier,
+                        cancellations = cancellations,
                         reconnect = ::reconnect, open = { historySelection = it })
-                    if (selection != null) PortalCounselingDetailsCard(controller, selection, available, ::reconnect)
+                    if (selection != null) PortalCounselingDetailsCard(controller, selection, available,
+                        cancellations[selection.record.portal_key], ::reconnect)
                 }
             }
         }
@@ -357,6 +370,7 @@ private fun DeviceAdvisorPicker(
     var directory by remember { mutableStateOf<CounselingAdvisors?>(null) }
     var directoryError by remember { mutableStateOf<String?>(null) }
     var directoryLoading by remember { mutableStateOf(false) }
+    var directoryRefreshQueued by remember { mutableStateOf(false) }
     val name = remember { TextFieldState() }
     var searchRequest by remember { mutableStateOf<Pair<String, Int>?>(null) }
     var searchAttempt by remember { mutableIntStateOf(0) }
@@ -367,7 +381,10 @@ private fun DeviceAdvisorPicker(
     fun canSearch(input: String) = available && enabled && !searchLoading && input.count { !it.isWhitespace() } >= 2
 
     LaunchedEffect(available, directoryRefresh) {
-        if (!available) return@LaunchedEffect
+        if (!available) {
+            directoryRefreshQueued = false
+            return@LaunchedEffect
+        }
         directoryError = null
         directoryLoading = true
         try {
@@ -380,6 +397,11 @@ private fun DeviceAdvisorPicker(
             directoryError = error.message ?: "교수 목록을 불러오지 못했습니다."
         } finally {
             directoryLoading = false
+        }
+        if (directoryRefreshQueued) {
+            directoryRefreshQueued = false
+            directoryLoading = true
+            directoryRefresh++
         }
     }
 
@@ -471,21 +493,27 @@ private fun DeviceAdvisorPicker(
             }
             if (available && !searchOpen) {
                 val pullState = rememberPullToRefreshState()
-                PullToRefreshBox(
-                    isRefreshing = directoryLoading,
-                    onRefresh = { if (canChoose && !directoryLoading) directoryRefresh++ },
-                    state = pullState,
-                    modifier = Modifier.fillMaxWidth().clipToBounds(),
-                    indicator = {
-                        if (!directoryLoading) {
-                            val fraction = pullState.distanceFraction
-                            KnuPullRefreshIndicator(
-                                fraction,
-                                Modifier.align(Alignment.TopCenter).offset(y = 48.dp * fraction.coerceIn(0f, 1f) - 36.dp),
-                            )
+                var releasedQueued by rememberReleasedPullResult(pullState)
+                Box(
+                    Modifier.fillMaxWidth().clipToBounds().pullToRefresh(false, pullState, enabled = canChoose, onRefresh = {
+                        releasedQueued = directoryLoading
+                        if (directoryLoading) {
+                            directoryRefreshQueued = true
+                        } else {
+                            directoryLoading = true
+                            directoryRefresh++
                         }
-                    },
-                ) { list() }
+                    }),
+                ) {
+                    list()
+                    val fraction = pullState.distanceFraction
+                    KnuPullRefreshIndicator(
+                        fraction = fraction,
+                        isReady = fraction >= 1f,
+                        queued = releasedQueued ?: directoryLoading,
+                        modifier = Modifier.align(Alignment.TopCenter),
+                    )
+                }
             } else list()
         }
     }
@@ -646,7 +674,9 @@ private fun AdvisorList(
                         size = Size(size.width, thumb), cornerRadius = CornerRadius(size.width / 2))
                 }
             }
-            if (loading) LinearProgressIndicator(Modifier.align(Alignment.TopCenter).fillMaxWidth())
+            if (loading && choices.isEmpty()) {
+                LoadingStatus("교수 목록 가져오는 중..", Modifier.align(Alignment.Center).padding(horizontal = 24.dp))
+            } else if (loading) LinearProgressIndicator(Modifier.align(Alignment.TopCenter).fillMaxWidth())
             if (message != null) {
                 val alignment = if (choices.isEmpty()) Alignment.Center else Alignment.BottomCenter
                 Column(

@@ -31,6 +31,19 @@ internal class AndroidCounselingHistoryCache(context: Context, server: String, s
         return stored.copy(items = history.items, items_complete = history.items_complete)
     }
 
+    fun confirmCancellation(portalKey: String, removed: Boolean) {
+        val current = history() ?: return
+        fun update(record: PortalCounselingRecord): PortalCounselingRecord? = when {
+            record.portal_key != portalKey -> record
+            removed -> null
+            else -> record.copy(status = "취소", result_confirmed = null, result_confirmed_at = null)
+        }
+        val stored = current.copy(items = current.items.mapNotNull(::update),
+            stored_records = current.stored_records?.mapNotNull { item -> update(item.record)?.let { item.copy(record = it) } })
+        if (stored != current) write("last-query", owner, stored)
+        file("detail-${hash(portalKey)}").delete()
+    }
+
     fun detail(record: PortalCounselingRecord): PortalCounselingDetail? {
         val id = requireNotNull(record.portal_key)
         return read<CachedDetail>("detail-${hash(id)}", "$owner\n$id")

@@ -113,10 +113,11 @@ fun timetableBlocks(grid: WeekTimetable): List<TimetableBlock> = buildList {
     }
 }
 
-/** Keep empty periods between classes; include weekends only when they contain classes. */
+private val standardTimetablePeriods = 1..9
+
+/** Keep the nine standard periods and extend the grid around them for earlier or later classes. */
 fun weekTimetable(data: JsonElement?): WeekTimetable {
-    val rows = ((data as? JsonArray)?.firstOrNull() as? JsonObject)?.get("rows") as? JsonArray
-        ?: return WeekTimetable(listOf("월", "화", "수", "목", "금"), emptyList())
+    val rows = (((data as? JsonArray)?.firstOrNull() as? JsonObject)?.get("rows") as? JsonArray).orEmpty()
     val header = (rows.firstOrNull() as? JsonArray)?.map { it.text() }.orEmpty()
     val columns = header.mapIndexedNotNull { index, value ->
         if (index == 0) null else value.firstOrNull { it in "월화수목금토일" }?.let { it.toString() to index }
@@ -128,9 +129,12 @@ fun weekTimetable(data: JsonElement?): WeekTimetable {
     val all = rows.drop(1).mapNotNull { raw ->
         val row = raw as? JsonArray ?: return@mapNotNull null
         val periodRaw = row.firstOrNull().text()
-        val period = Regex("(\\d+)\\s*교시").find(periodRaw)?.value ?: periodRaw.trim()
+        val periodMatch = Regex("(\\d+)\\s*교시").find(periodRaw)
+        val period = periodMatch?.value ?: periodRaw.trim()
+        val number = periodMatch?.groupValues?.get(1)?.toIntOrNull()
+        val position = if ("야간" in periodRaw) standardTimetablePeriods.last + 1 else number
         val time = Regex("\\d{1,2}:\\d{2}\\s*~\\s*\\d{1,2}:\\d{2}").find(periodRaw)?.value.orEmpty().replace(" ", "")
-        WeekTimetableRow(period, time, days.map { day ->
+        position to WeekTimetableRow(period, time, days.map { day ->
             val name = columns[day]?.let { row.getOrNull(it).text().trim() }.orEmpty()
             if (name.isEmpty()) null else {
                 val split = Regex("^(.*\\))\\s*(.+)$").matchEntire(name)
@@ -138,9 +142,30 @@ fun weekTimetable(data: JsonElement?): WeekTimetable {
             }
         })
     }
-    val first = all.indexOfFirst { row -> row.cells.any { it != null } }
-    val last = all.indexOfLast { row -> row.cells.any { it != null } }
-    return WeekTimetable(days, if (first < 0) emptyList() else all.subList(first, last + 1))
+    val visible = all.indices.filter { index ->
+        val (position, row) = all[index]
+        (position != null && position in standardTimetablePeriods) || row.cells.any { it != null }
+    }
+    val grid = buildList {
+        var nextStandard = standardTimetablePeriods.first
+        val emptyCells = List<Lesson?>(days.size) { null }
+        fun fillBefore(position: Int) {
+            while (nextStandard < position && nextStandard <= standardTimetablePeriods.last) {
+                add(WeekTimetableRow("${nextStandard}교시", "", emptyCells))
+                nextStandard++
+            }
+        }
+        if (visible.isNotEmpty()) {
+            for (index in visible.first()..visible.last()) {
+                val (position, row) = all[index]
+                if (position != null) fillBefore(position)
+                add(row)
+                if (position == nextStandard) nextStandard++
+            }
+        }
+        fillBefore(standardTimetablePeriods.last + 1)
+    }
+    return WeekTimetable(days, grid)
 }
 
 /** Read the portal's original rows without assigning a guessed weekday. */

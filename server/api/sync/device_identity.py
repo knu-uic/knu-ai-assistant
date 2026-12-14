@@ -9,9 +9,17 @@ class SchoolSessionRejected(Exception):
 
 
 def verify_device_identity(student_id: str, cookie: str) -> dict:
+    return _verify_canvas_identity(student_id, {"Cookie": cookie})
+
+
+def verify_canvas_token(student_id: str, token: str) -> dict:
+    return _verify_canvas_identity(student_id, {"Authorization": f"Bearer {token}"})
+
+
+def _verify_canvas_identity(student_id: str, authorization: dict[str, str]) -> dict:
     # The destination is fixed. Never follow a redirect carrying the session to another host.
     try:
-        response = requests.get(LMS_PROFILE_URL, headers={"Cookie": cookie, "Accept": "application/json"},
+        response = requests.get(LMS_PROFILE_URL, headers={**authorization, "Accept": "application/json"},
                                 timeout=(5, 15), allow_redirects=False)
         if response.status_code in (401, 403) or 300 <= response.status_code < 400:
             raise SchoolSessionRejected()

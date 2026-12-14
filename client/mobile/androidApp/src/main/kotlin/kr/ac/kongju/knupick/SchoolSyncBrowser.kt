@@ -29,6 +29,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
+import kr.ac.kongju.knupick.data.AcademicField
 import kr.ac.kongju.knupick.data.DeviceLmsData
 import kr.ac.kongju.knupick.data.DevicePortalCodec
 import kr.ac.kongju.knupick.data.DevicePortalData
@@ -42,16 +43,20 @@ import kr.ac.kongju.knupick.data.PortalQuestionReply
 import kr.ac.kongju.knupick.data.PortalWriteStage
 import kr.ac.kongju.knupick.data.SchoolPasswordMismatchMessage
 import kr.ac.kongju.knupick.data.SchoolPortalLoginRequired
+import kr.ac.kongju.knupick.data.TimetableTerm
 import kr.ac.kongju.knupick.data.withLocalTaskIds
 import org.json.JSONArray
 import org.json.JSONObject
 import org.json.JSONTokener
+import kotlin.time.Clock
 
 internal class SchoolCredentialsRejected(passwordMismatch: Boolean = false) : SchoolPortalLoginRequired(
     if (passwordMismatch) SchoolPasswordMismatchMessage else "학교 포털이 로그인 정보를 거절했습니다. 학번과 비밀번호를 확인해 주세요.",
 )
 
-private val schoolLoginHosts = setOf("portal.kongju.ac.kr", "login.kongju.ac.kr", "kncu.kongju.ac.kr")
+internal val schoolLoginHosts = setOf("portal.kongju.ac.kr", "login.kongju.ac.kr", "kncu.kongju.ac.kr")
+internal const val SchoolDesktopUserAgent =
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36"
 
 internal fun isSchoolPasswordMismatch(url: String, message: String): Boolean {
     val source = url.toUri()
@@ -62,6 +67,22 @@ internal fun isSchoolPasswordMismatch(url: String, message: String): Boolean {
 internal open class SchoolPortalInterrupted(message: String) : IllegalArgumentException(message)
 internal class SchoolPortalSessionExpired : SchoolPortalInterrupted("학교 포털 로그인이 만료되었습니다.")
 internal class PortalBoardWriteRejected(message: String, val beforeWrite: Boolean = false) : IllegalArgumentException(message)
+
+internal class PortalStageReload {
+    private val retried = mutableSetOf<String>()
+    private var stage: String? = null
+    private var progress: String? = null
+    private var changedAt = 0L
+
+    fun shouldReload(stage: String, progress: String, now: Long, stallMs: Long = 12_000L): Boolean {
+        if (stage != this.stage || progress != this.progress) {
+            this.stage = stage
+            this.progress = progress
+            changedAt = now
+        }
+        return now - changedAt >= stallMs && retried.add(stage)
+    }
+}
 
 /** School SSO and collection use the app's WebView session, including in the periodic worker. */
 internal class SchoolSyncBrowser(
@@ -86,6 +107,8 @@ internal class SchoolSyncBrowser(
     private var writeDocument: Long? = null
     private var draftTarget: JSONObject? = null
     private var boardState: String? = null
+    private val stageReload = PortalStageReload()
+    private val readingEclassLists get() = draft == null && report == null && question == null
     private var questionContext: JSONObject? = null
     private val lmsAuthOnly = request.kind in listOf("login", "lms_reconnect")
     private val handler = Handler(Looper.getMainLooper())
@@ -106,7 +129,7 @@ internal class SchoolSyncBrowser(
     private var stageStarted = 0L
     private var opened = false
     private var academicCallbackTimeouts = 0
-    private var academicRead: Job? = null
+    private var portalRead: Job? = null
     private var loginSubmitted = false
     private var lmsBrowser: WebView? = null
     private var lmsStarted = false
@@ -122,7 +145,6 @@ internal class SchoolSyncBrowser(
     private var syncPhase: String? = null
     private var phaseStartedAt = 0L
     private var closed = false
-    private var zombieChildFirstSeenAt = 0L
     private val isFinishing get() = closed || activity?.isFinishing == true
     private val isDestroyed get() = closed || activity?.isDestroyed == true
     private val stages = listOf(
@@ -130,19 +152,25 @@ internal class SchoolSyncBrowser(
         Triple("시간표", SchoolPortalSessions.Timetable, "WHHSKV0580"),
         Triple("성적분포", SchoolPortalSessions.GradeDistribution, "WHHSJV0275"),
         Triple("누적성적", SchoolPortalSessions.CumulativeGrades, "WHHSJV0270"),
-        Triple("졸업정보", SchoolPortalSessions.Graduation, ""),
+        Triple("취득학점", SchoolPortalSessions.Graduation, "WHHJUV0910"),
     )
+    private val academicFieldKeys = listOf("profile", "timetable", "grade_distribution", "cumulative_grades", "graduation_credits")
+    private val academicObservedAt = mutableMapOf<Int, Long>()
+
     // The extraction script uses these original indexes even for partial syncs.
-    private fun sectionStages(section: PortalAcademicSection) = when (section) {
-        PortalAcademicSection.Timetable -> listOf(1)
-        PortalAcademicSection.Grades -> listOf(2, 3)
-        PortalAcademicSection.Credits -> listOf(4)
-    }
+    private fun sectionStages(section: PortalAcademicSection) =
+        AcademicField.entries.mapIndexedNotNull { index, field -> index.takeIf { field in section.fields } }
     private val initialAcademicSection = request.academicBatch?.section ?: request.academicSection
-    private val cachedAcademicProfile = request.previous?.takeIf { initialAcademicSection != null }
+    private val cachedAcademicProfile = request.previous?.takeIf {
+        it.student_id == request.studentId && it.name.isNotBlank() && it.major.isNotBlank() && it.year in 0..12
+    }
     private val requestedStages = mutableListOf<Int>().apply {
         if (request.kind == "portal_session") return@apply
-        if (cachedAcademicProfile == null && counseling == null) add(0)
+        request.academicFields?.let { fields ->
+            AcademicField.entries.forEachIndexed { index, field -> if (field in fields) add(index) }
+            return@apply
+        }
+        if ((initialAcademicSection == null || cachedAcademicProfile == null) && counseling == null) add(0)
         if (request.kind !in listOf("profile", "counseling", "portal_session")) {
             addAll(initialAcademicSection?.let(::sectionStages) ?: (1 until stages.size))
         }
@@ -219,7 +247,7 @@ internal class SchoolSyncBrowser(
             }
             tick()
         }
-        if (request.kind == "login") CookieManager.getInstance().removeAllCookies { start() } else start()
+        start()
     }
 
     fun mount(activity: Activity?) {
@@ -266,7 +294,7 @@ internal class SchoolSyncBrowser(
             mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
             setSupportMultipleWindows(true); javaScriptCanOpenWindowsAutomatically = true
             useWideViewPort = true; loadWithOverviewMode = true
-            userAgentString = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36"
+            userAgentString = SchoolDesktopUserAgent
         }
         CookieManager.getInstance().setAcceptCookie(true)
         installClients(browser)
@@ -446,22 +474,20 @@ internal class SchoolSyncBrowser(
             }
             override fun onJsConfirm(view: WebView, url: String, message: String, result: JsResult): Boolean {
                 if (!allowed(url)) { result.cancel(); return true }
+                val counselingConfirmation = Uri.parse(url).path?.endsWith("/WEESDV0060.html") == true &&
+                    message.replace(Regex("\\s+"), "") in
+                    setOf("상담신청을하시겠습니까?", "상담신청하시겠습니까?", "자료를저장하시겠습니까?", "저장하시겠습니까?")
                 sharedRoot(view)?.let { portal ->
-                    val normalized = message.replace(Regex("\\s+"), "")
                     if (expiredPortalSession(message)) {
                         result.cancel()
                         portal.invalidate()
-                    } else if (portal.readers.any { it.counseling?.awaitingConfirmation == true } &&
-                        Uri.parse(url).path?.endsWith("/WEESDV0060.html") == true &&
-                        normalized in setOf("상담신청을하시겠습니까?", "상담신청하시겠습니까?", "자료를저장하시겠습니까?", "저장하시겠습니까?")) {
+                    } else if (counselingConfirmation && portal.readers.any { it.counseling?.acceptNativeConfirmation() == true }) {
                         result.confirm()
                     } else result.cancel()
                     return true
                 }
                 if (counseling != null) {
-                    val normalized = message.replace(Regex("\\s+"), "")
-                    if (counseling.awaitingConfirmation && isIntegratedPortal(view) &&
-                        normalized in setOf("상담신청을하시겠습니까?", "상담신청하시겠습니까?", "자료를저장하시겠습니까?", "저장하시겠습니까?")) {
+                    if (counselingConfirmation && isIntegratedPortal(view) && counseling.acceptNativeConfirmation()) {
                         result.confirm()
                     } else result.cancel()
                     if (expiredPortalSession(message)) expireAcademicPortal()
@@ -565,7 +591,9 @@ internal class SchoolSyncBrowser(
             if (!isFinishing && !request.result.isCompleted) {
                 if (BuildConfig.DEBUG) android.util.Log.d("KnuPortalSync",
                     "academic_callback_timeout op=${command.optString("op")} host=${Uri.parse(url.orEmpty()).host}")
-                if (readingAcademicPortal && ++academicCallbackTimeouts >= 2) {
+                // The connection loop already bounds startup while the KNUIS frames initialize.
+                if (readingAcademicPortal && request.kind != "portal_session" && !command.has("tab_read_key") &&
+                    ++academicCallbackTimeouts >= 2) {
                     interruptAcademicPortal("학교 포털 화면이 응답하지 않았습니다.")
                 } else callback(JSONObject())
             }
@@ -597,7 +625,9 @@ internal class SchoolSyncBrowser(
             callback(JSONObject())
             return
         }
-        if (request.kind != "login" && SchoolPortalSessions.needsNewPassword(server, request.studentId)) {
+        if (request.kind != "login" && request.allowPortalPassword == null &&
+            SchoolPortalSessions.needsNewPassword(server, request.studentId)
+        ) {
             val error = SchoolCredentialsRejected(passwordMismatch = true)
             fail(requireNotNull(error.message), error)
             return
@@ -615,7 +645,26 @@ internal class SchoolSyncBrowser(
     private fun tick() {
         if (isFinishing || isDestroyed || request.result.isCompleted) return
         if (request.kind == "portal_session") { tickPortalConnection(); return }
-        if (request.kind == "eclass") { tickBoards(); return }
+        if (request.kind == "eclass") {
+            if (readingEclassLists) {
+                if (portalRead?.isActive != true) {
+                    val browser = requireNotNull(session).browser
+                    portalRead = CoroutineScope(Dispatchers.Main + request.result).launch {
+                        try {
+                            val boards = readEclassTab(browser, request.boardCourses, request.boardCategory)
+                            request.result.complete(AndroidPortalClient.Result(
+                                boards = boards, credentialsVerified = verifiedWhileConnecting || loginSubmitted,
+                            ))
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            request.result.completeExceptionally(e)
+                        }
+                    }
+                }
+            } else tickBoards()
+            return
+        }
         if (stage >= requestedStages.size) {
             val batch = request.academicBatch
             if (counseling != null) tickCounseling(counseling)
@@ -629,13 +678,14 @@ internal class SchoolSyncBrowser(
             else complete()
             return
         }
-        if (academicRead?.isActive != true) {
+        if (portalRead?.isActive != true) {
             val browser = requireNotNull(session).browser
-            academicRead = CoroutineScope(Dispatchers.Main + request.result).launch {
+            portalRead = CoroutineScope(Dispatchers.Main + request.result).launch {
                 try { readSharedAcademic(browser) }
                 catch (e: CancellationException) { throw e }
                 catch (e: Exception) {
-                    val message = "학교 학사정보를 불러오지 못했습니다."
+                    val message = (e as? IllegalArgumentException)?.message?.takeIf { request.timetableTerm != null }
+                        ?: "학교 학사정보를 불러오지 못했습니다."
                     fail(message, IllegalArgumentException(message, e))
                 }
             }
@@ -654,7 +704,13 @@ internal class SchoolSyncBrowser(
             request.progress("통합정보시스템 연결 중…")
             evaluate(portal, JSONObject().put("op", "session_status")) { result ->
                 when (result.optString("student_id")) {
-                    "" -> handler.postDelayed({ tick() }, 350L)
+                    "" -> {
+                        if (stageReload.shouldReload("portal_identity", portal.url.orEmpty(), SystemClock.elapsedRealtime())) {
+                            if (BuildConfig.DEBUG) android.util.Log.d("KnuPortalSync", "portal_stage_reload stage=portal_identity")
+                            portal.loadUrl("https://knuis-s.kongju.ac.kr/index.jsp")
+                        }
+                        handler.postDelayed({ tick() }, 350L)
+                    }
                     request.studentId -> {
                         ownedSession = SchoolPortalSession(portal, this, loginSubmitted)
                         portal.visibility = View.VISIBLE
@@ -672,17 +728,16 @@ internal class SchoolSyncBrowser(
             return
         }
         request.progress("포털 연결 중…")
-        if (browsers.size > 1) {
-            if (zombieChildFirstSeenAt == 0L) zombieChildFirstSeenAt = now
-            if (now - zombieChildFirstSeenAt > 8_000L) {
-                val child = browsers.last()
-                if (BuildConfig.DEBUG) android.util.Log.d("KnuPortalSync", "portal_popup_restarting")
-                discardBrowser(child)
-                browsers.lastOrNull()?.visibility = View.VISIBLE
-                zombieChildFirstSeenAt = 0L
-                handler.post { tick() }
-                return
-            }
+        val entry = browsers.firstOrNull()
+        val entryProgress = candidates.joinToString("|") { Uri.parse(it.url.orEmpty()).let { url -> "${url.host}${url.path}" } }
+        if (entry != null && stageReload.shouldReload("portal_entry", entryProgress, now,
+                stallMs = if (browsers.size > 1) 8_000L else 12_000L)) {
+            if (BuildConfig.DEBUG) android.util.Log.d("KnuPortalSync", "portal_stage_reload stage=portal_entry")
+            browsers.drop(1).forEach(::discardBrowser)
+            entry.visibility = View.VISIBLE
+            entry.loadUrl("https://portal.kongju.ac.kr/index.jsp")
+            handler.postDelayed({ tick() }, 350L)
+            return
         }
 
         fun openPortal() {
@@ -701,7 +756,9 @@ internal class SchoolSyncBrowser(
                 } else login(index + 1)
             }
         }
-        login(0)
+        // Start navigation right away. If both services prompt for a password, let LMS
+        // validate it first so an incorrect password is not submitted twice.
+        if (request.allowPortalPassword?.invoke() == false) openPortal() else login(0)
     }
 
     private fun watchForSessionExtension(portal: WebView) {
@@ -711,27 +768,37 @@ internal class SchoolSyncBrowser(
     }
 
     private suspend fun readSharedAcademic(browser: WebView) = coroutineScope {
+        if (request.timetableTerm != null) {
+            val timetable = requireNotNull(readAcademicTab(browser, stage)?.first) {
+                "학교에서 선택한 학기의 시간표를 불러오지 못했습니다. 다시 시도해주세요."
+            }
+            finishPhase("complete")
+            request.result.complete(AndroidPortalClient.Result(timetable = Json.parseToJsonElement(timetable.toString())))
+            return@coroutineScope
+        }
         // Open and query each frame independently, but publish snapshots in the established section order.
         val reads = (stage until requestedStages.size).associateWith { slot -> async { readAcademicTab(browser, slot) } }
         for ((slot, pending) in reads) {
             val index = requestedStages[slot]
             val name = stages[index].first
             request.progress("${slot + 1}/${requestedStages.size} $name 동기화 중…")
-            val data = pending.await()
-            if (data == null && index == 0) {
-                interruptAcademicPortal("학교 포털에서 학적정보를 불러오지 못했습니다. 잠시 후 다시 시도해주세요.")
+            val read = pending.await()
+            if (read == null && index == 0 && (cachedAcademicProfile == null || requestedStages.size == 1)) {
+                fail("학교 포털에서 학적정보를 불러오지 못했습니다. 잠시 후 다시 시도해주세요.")
                 return@coroutineScope
             }
-            if (data == null) warnings.put("${name}를 가져오지 못했습니다.")
+            if (read == null) warnings.put("${name}를 가져오지 못했습니다.")
             else {
+                val (data, observedAt) = read
                 if (index == 0) {
                     val profile = data as JSONObject
                     if (profile.optString("student_id") != request.studentId) {
                         session?.invalidate()
                         return@coroutineScope
                     }
-                    profile.put("checked_at", System.currentTimeMillis())
+                    profile.put("checked_at", observedAt)
                 }
+                academicObservedAt[index] = observedAt
                 collected.put(index.toString(), data)
                 if (!publishAcademicStage(index)) return@coroutineScope
             }
@@ -740,27 +807,91 @@ internal class SchoolSyncBrowser(
         handler.post { tick() }
     }
 
-    private suspend fun readAcademicTab(browser: WebView, slot: Int): Any? {
+    private suspend fun evaluateTabCommand(browser: WebView, command: JSONObject, source: String = script): JSONObject =
+        suspendCancellableCoroutine { continuation ->
+            evaluate(browser, command, source) { value ->
+                if (continuation.isActive) continuation.resume(value)
+            }
+        }
+
+    private suspend fun readPortalTab(
+        browser: WebView,
+        menu: JSONObject,
+        readKey: String,
+        active: () -> Boolean = { true },
+        onOpened: suspend (JSONObject) -> Unit = {},
+        onProgress: suspend (JSONObject) -> Unit = {},
+        read: suspend (String) -> JSONObject,
+    ): JSONObject? {
+        menu.put("op", "open_menu").put("await_tab", true).put("tab_read_key", readKey)
+        var opened = false
+        var openingAttempt = 0
+        var progress = 0
+        var retriedProgress: Int? = null
+        var deadline = SystemClock.elapsedRealtime() + 25_000L
+        while (active()) {
+            val attemptKey = "$readKey:$openingAttempt"
+            val result = if (opened) read(attemptKey) else {
+                evaluateTabCommand(browser, menu.put("reuse_key", attemptKey).put("reload_tab", openingAttempt > 0))
+            }
+            if (!active()) return null
+            val now = SystemClock.elapsedRealtime()
+            if (!opened && result.optBoolean("menu_opened")) {
+                opened = true
+                deadline = now + 25_000L
+                onOpened(result)
+                continue
+            }
+            if (opened) {
+                if (result.optBoolean("success") || result.has("error") || result.optBoolean("invalid_timetable_term")) {
+                    return result
+                }
+                val nextProgress = result.optInt("progress", progress)
+                if (nextProgress > progress) {
+                    progress = nextProgress
+                    deadline = now + 25_000L
+                }
+                onProgress(result)
+            }
+            if (result.optBoolean("retry_tab") || now >= deadline) {
+                if (retriedProgress == progress) return null
+                retriedProgress = progress
+                openingAttempt++
+                opened = false
+                deadline = now + 25_000L
+                if (BuildConfig.DEBUG) android.util.Log.d("KnuPortalSync",
+                    "portal_tab_retry frame=${menu.optString("frame")} progress=$progress")
+            }
+            delay(350L)
+        }
+        return null
+    }
+
+    private suspend fun readAcademicTab(browser: WebView, slot: Int): Pair<Any, Long>? {
         val index = requestedStages[slot]
         val (_, menu, frame) = stages[index]
-        val command = JSONObject().put("menu", menu).put("frame", frame)
-            .put("kind", index).put("specs", specs).put("reuse_key", "$operationId:academic:$slot")
-        var op = "open_menu"
-        return withTimeoutOrNull(if (index == 0) 35_000L else 25_000L) {
-            var data: Any? = null
-            while (data == null) {
-                val result = suspendCancellableCoroutine { continuation ->
-                    evaluate(browser, command.put("op", op)) { value ->
-                        if (continuation.isActive) continuation.resume(value)
-                    }
-                }
-                if (result.optBoolean("menu_opened")) op = if (index == 3) "search_all" else "snapshot"
-                if (result.optBoolean("requested")) op = "snapshot"
-                if (result.optBoolean("success")) data = result.get("data")
-                else delay(350L)
-            }
-            data
+        val readKey = "$operationId:academic:$slot"
+        val open = JSONObject().put("menu", menu).put("frame", frame)
+        val term = request.timetableTerm
+        val op = when {
+            term != null -> "timetable_term"
+            index == AcademicField.CumulativeGrades.ordinal -> "search_all"
+            else -> "snapshot"
         }
+        val query = JSONObject().put("op", op).put("kind", index).put("frame", frame)
+            .put("specs", specs).put("tab_read_key", readKey).put("student_id", request.studentId)
+        if (term != null) query.put("term", JSONObject().put("year", term.year).put("semester", term.semester))
+        else if (index == AcademicField.Timetable.ordinal) {
+            val current = TimetableTerm.regularTermAt(Clock.System.now())
+            query.put("current_regular_term", JSONObject().put("year", current.year).put("semester", current.semester))
+        }
+        val result = readPortalTab(browser, open, readKey) { attemptKey ->
+            evaluateTabCommand(browser, query.put("reuse_key", attemptKey))
+        } ?: return null
+        if (term != null && result.optBoolean("invalid_timetable_term")) {
+            throw IllegalArgumentException("학교에서 선택한 학년도와 학기를 조회할 수 없습니다.")
+        }
+        return result.takeIf { it.optBoolean("success") }?.let { it.get("data") to System.currentTimeMillis() }
     }
 
     private fun boardCoursePayload(boardCourses: List<LmsCourse>): JSONArray {
@@ -773,6 +904,7 @@ internal class SchoolSyncBrowser(
     }
 
     private fun tickCounseling(flow: SchoolCounselingFlow) {
+        if (portalRead?.isActive == true) return
         val command = flow.command()
         flow.error?.let { fail(it); return }
         flow.result?.let {
@@ -780,20 +912,56 @@ internal class SchoolSyncBrowser(
             return
         }
         flow.submissionStage?.let { request.writeStage?.invoke(it) }
+        if (flow.usesSharedInquiryTab) {
+            portalRead = CoroutineScope(Dispatchers.Main + request.result).launch {
+                try {
+                    val browser = requireNotNull(session).browser
+                    val outcome = readCounselingInquiry(browser, flow)
+                    if (outcome == null) {
+                        // The read-only baseline finished. Continue on the separate application form.
+                        handler.post { tick() }
+                        return@launch
+                    }
+                    if (outcome.cancellation == CounselingCancellationObservation.Ready) {
+                        val task = request.counseling as SchoolCounselingRequest.Cancellation
+                        if (task.beforeDispatch?.invoke() == true) {
+                            request.writeDispatched = true
+                            request.writeStage?.invoke(PortalWriteStage.Sending)
+                            val target = task.selection
+                            val send = JSONObject().put("op", "SendCancellation")
+                                .put("portal_key", target.record.portal_key).put("from", target.from).put("to", target.to)
+                            // The persisted queue owns all subsequent attempts, which only read the receipt.
+                            evaluateTabCommand(browser, send, counselingScript)
+                        }
+                    }
+                    request.result.complete(AndroidPortalClient.Result(counseling = outcome))
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    request.result.completeExceptionally(e)
+                }
+            }
+            return
+        }
         val candidates = browsers.filter(::isIntegratedPortal).asReversed()
         val opening = command.optString("op") == "open_menu"
         if (opening && session != null) {
             val frame = if (command.optString("menu") == SchoolPortalSessions.CounselingHistory) "WEESDV0050" else "WEESDV0060"
-            command.put("frame", frame).put("reuse_key", "$operationId:counseling:$counselingMenuNumber")
+            command.put("frame", frame).put("reuse_key", "$operationId:counseling:$counselingMenuNumber").put("await_tab", true)
         }
+        val writing = flow.isWriteCommand(command)
         val source = if (opening) script else counselingScript
         fun visit(index: Int) {
             val browser = candidates.getOrNull(index)
             if (browser == null) { handler.postDelayed({ tick() }, 350L); return }
+            if (writing && !flow.issueWrite(command)) {
+                handler.post { tick() }
+                return
+            }
             evaluate(browser, command, source) { value ->
                 CoroutineScope(Dispatchers.Main.immediate + request.result).launch {
                     try {
-                        if (flow.accept(command, value)) {
+                        if (flow.accept(command, value) || writing) {
                             if (opening && value.optBoolean("menu_opened")) counselingMenuNumber++
                             request.writeDispatched = flow.dispatched
                             handler.postDelayed({ tick() }, 550L)
@@ -811,19 +979,70 @@ internal class SchoolSyncBrowser(
         visit(0)
     }
 
-    private fun openBoardMenu() = JSONObject().put("op", "open_menu").put("menu", SchoolPortalSessions.Eclass)
-        .put("frame", "WHHECV0170").put("reuse_key", session?.let { "$operationId:eclass" })
-        .put("activate_tab", true)
-        .put("reuse_eclass_reader", draft == null && report == null && question == null)
+    private suspend fun readCounselingInquiry(browser: WebView, flow: SchoolCounselingFlow): SchoolCounselingResult? {
+        val menu = JSONObject().put("menu", SchoolPortalSessions.CounselingHistory).put("frame", "WEESDV0050")
+        val purpose = if (flow.preparingSubmission) "baseline" else "inquiry"
+        val readKey = "$operationId:counseling:$purpose"
+        withTimeoutOrNull(240_000L) {
+            readPortalTab(browser, menu, readKey, onOpened = flow::inquiryOpened) { attemptKey ->
+                val command = flow.command().put("tab_read_key", readKey).put("reuse_key", attemptKey)
+                val value = evaluateTabCommand(browser, command, counselingScript)
+                val retry = value.optString("error") in setOf("history_search_failed", "history_detail_failed", "inquiry_search_failed")
+                if (!retry) flow.accept(command, value)
+                JSONObject().put("progress", flow.historyProgress).put("retry_tab", retry)
+                    .put("success", flow.result != null || flow.error != null || !flow.usesSharedInquiryTab)
+            }
+        }
+        flow.error?.let { throw IllegalArgumentException(it) }
+        if (!flow.usesSharedInquiryTab) return null
+        return flow.result ?: flow.savedHistoryResult
+            ?: if (request.counseling is SchoolCounselingRequest.History) {
+                val message = if (request.counseling.portalKey == null) "학교 포털에서 상담 내역을 불러오지 못했습니다."
+                else "학교 포털에서 상담 내용을 불러오지 못했습니다."
+                throw IllegalArgumentException(message)
+            } else if (flow.preparingSubmission) {
+                throw IllegalArgumentException("학교 포털에서 기존 상담 신청 내역을 확인하지 못했습니다.")
+            } else if ((request.counseling as? SchoolCounselingRequest.Cancellation)?.beforeDispatch != null) {
+                throw IllegalArgumentException("학교 포털에서 취소할 상담을 확인하지 못했습니다.")
+            } else SchoolCounselingResult()
+    }
 
-    private fun readBoardCommand(courses: JSONArray) =
-        JSONObject().put("op", "eclass_boards").put("student_id", request.studentId).put("courses", courses)
+    private fun openBoardMenu() = JSONObject().put("op", "open_menu").put("menu", SchoolPortalSessions.Eclass)
+        .put("frame", "WHHECV0170").put("reuse_key", "$operationId:eclass")
+        .put("await_tab", true).put("activate_tab", true).put("reuse_eclass_reader", readingEclassLists)
+
+    private suspend fun readEclassTab(
+        browser: WebView,
+        courses: List<LmsCourse>,
+        category: PortalBoardCategory?,
+        active: () -> Boolean = { true },
+    ): PortalBoardsSnapshot? {
+        if (courses.isEmpty()) return null
+        val readKey = "$operationId:eclass"
+        val query = JSONObject().put("op", "eclass_boards").put("student_id", request.studentId).put("tab_read_key", readKey)
+            .put("courses", boardCoursePayload(courses)).put("category", category?.name)
+        val result = readPortalTab(browser, openBoardMenu(), readKey, active, onProgress = { event ->
+            if (event.has("data")) {
+                decodeBoards(event)?.let { snapshot ->
+                    request.boardsReadSoFar = snapshot.copy(incomplete = true)
+                    query.put("boards_seen", snapshot.courses.size)
+                    request.onBoardSnapshot?.invoke(snapshot.copy(incomplete = true))
+                }
+            }
+        }) { attemptKey -> evaluateTabCommand(browser, query.put("reuse_key", attemptKey)) }
+        if (!active() || result?.has("error") == true) return null
+        return (result?.let(::decodeBoards) ?: request.boardsReadSoFar)?.takeIf { it.courses.isNotEmpty() }
+    }
 
     private fun decodeBoards(result: JSONObject): PortalBoardsSnapshot? = runCatching {
         val snapshot = Json.decodeFromString<PortalBoardsSnapshot>(result.getJSONObject("data").toString())
         val now = System.currentTimeMillis()
-        snapshot.copy(reportsCheckedAt = snapshot.courses.filterValues { PortalBoardCategory.Reports in it }
-            .mapValues { now })
+        snapshot.copy(
+            reportsCheckedAt = snapshot.courses.filterValues { PortalBoardCategory.Reports in it }.mapValues { now },
+            checked = snapshot.courses.mapValues { (_, categories) ->
+                categories.mapValues { request.boardRead.copy(checkedAt = now) }
+            },
+        )
     }.getOrNull()
 
     private fun tickBoards() {
@@ -864,7 +1083,7 @@ internal class SchoolSyncBrowser(
                             .put("upload", JSONObject().put("path", transfer.path).put("name", transfer.name)
                                 .put("type", transfer.type).put("size", transfer.size))
                     }
-                    else -> readBoardCommand(courses).put("category", request.boardCategory?.name)
+                    else -> error("E-Class list reads use the portal tab reader")
                 }
                 evaluate(browser, command) { result ->
                     if (BuildConfig.DEBUG) {
@@ -947,13 +1166,10 @@ internal class SchoolSyncBrowser(
                             finish()
                             return@evaluate
                         }
-                        val boards = decodeBoards(result)
-                        if (boards == null) { fail("포털 게시판의 자료 형식을 확인하지 못했습니다."); return@evaluate }
-                        if (BuildConfig.DEBUG) android.util.Log.d("KnuPortalSync",
-                            "eclass_read courses=${boards.courses.size} incomplete=${boards.incomplete}")
-                        request.result.complete(AndroidPortalClient.Result(boards = boards, credentialsVerified = verifiedWhileConnecting || loginSubmitted))
-                        finish()
-                    } else visit(index + 1)
+                        fail("학교 포털 응답의 형식을 확인하지 못했습니다.")
+                    } else {
+                        visit(index + 1)
+                    }
                 }
             } else if (!opened && !loginSubmitted && url.host in listOf("portal.kongju.ac.kr", "login.kongju.ac.kr")) {
                 attemptLogin(browser, script) { auth ->
@@ -1066,6 +1282,13 @@ internal class SchoolSyncBrowser(
                 .put("profile_checked_at", profile.opt("checked_at"))
                 .put("timetable", collected.opt("1")).put("grade_distribution", collected.opt("2"))
                 .put("cumulative_grades", collected.opt("3")).put("graduation_credits", collected.opt("4"))
+                .put("academic_observations", JSONObject().apply {
+                    academicObservedAt.forEach { (index, observedAt) ->
+                        if (collected.has(index.toString())) {
+                            put(academicFieldKeys[index], JSONObject().put("observed_at", observedAt).put("pending", true))
+                        }
+                    }
+                })
         }
         collected.optJSONObject("lms")?.let { payload.put("lms", it) }
         payload.put("synced_at", System.currentTimeMillis()).put("warnings", warnings)
@@ -1134,7 +1357,7 @@ internal class SchoolSyncBrowser(
         finishPhase("complete")
         retainIntegratedPortal()
         initial.academicRead.complete(Unit)
-        if (reusablePortal == null) { complete(data); return }
+        if (reusablePortal == null || !initial.readBoards) { complete(data); return }
         if (!initial.courses.isCompleted) request.progress("LMS 과목 목록 확인 중…")
         boardPreparation = CoroutineScope(Dispatchers.Main).launch {
             reusePortalForBoards(data, initial.courses.await())
@@ -1150,42 +1373,16 @@ internal class SchoolSyncBrowser(
         request.progress("포털 게시판 동기화 중…")
         val startedAt = SystemClock.elapsedRealtime()
         if (BuildConfig.DEBUG) android.util.Log.d("KnuPortalSync", "portal_boards_reuse_started")
-        fun finishBoards(boards: PortalBoardsSnapshot?) {
-            if (request.result.isCompleted) return
+        fun active() = !isFinishing && !request.result.isCompleted &&
+            reusablePortal == portal && documents[browser] == document && isIntegratedPortal(browser)
+        boardPreparation = CoroutineScope(Dispatchers.Main).launch {
+            val boards = withTimeoutOrNull(75_000L) { readEclassTab(browser, courses, category = null, ::active) }
+                ?: request.boardsReadSoFar
+            if (request.result.isCompleted || isFinishing) return@launch
             if (BuildConfig.DEBUG) android.util.Log.d("KnuPortalSync",
                 "portal_boards_reuse_finished success=${boards != null} elapsed_ms=${SystemClock.elapsedRealtime() - startedAt}")
             complete(data, boards)
         }
-        val timeout = Runnable { finishBoards(null) }
-        handler.postDelayed(timeout, 12_000L)
-        val boardCommand = readBoardCommand(boardCoursePayload(courses))
-        var menuOpened = false
-        var readingBoards = false
-        fun poll() {
-            if (isFinishing || request.result.isCompleted) return
-            if (reusablePortal != portal || documents[browser] != document || !isIntegratedPortal(browser)) {
-                finishBoards(null)
-                return
-            }
-            evaluate(browser, if (menuOpened) boardCommand else openBoardMenu()) { result ->
-                if (reusablePortal != portal || documents[browser] != document || result.has("error")) {
-                    finishBoards(null)
-                    return@evaluate
-                }
-                if (result.optBoolean("success")) {
-                    finishBoards(decodeBoards(result))
-                    return@evaluate
-                }
-                if (result.optBoolean("menu_opened")) menuOpened = true
-                if (!readingBoards && result.optBoolean("working")) {
-                    readingBoards = true
-                    handler.removeCallbacks(timeout)
-                    handler.postDelayed(timeout, 60_000L)
-                }
-                handler.postDelayed({ poll() }, 400)
-            }
-        }
-        poll()
     }
 
     private fun isIntegratedPortal(browser: WebView): Boolean {
@@ -1234,7 +1431,7 @@ internal class SchoolSyncBrowser(
         val cache = AndroidCanvasReadCache(context, server, request.studentId) {
             request.result.isActive && session.serverUrl == server
         }
-        val source = AndroidLmsReader(readCache = cache)
+        val source = schoolCanvasReader(context, request.studentId, cache)
         try {
             // A manual refresh revalidates the full recent announcement window for edits and deletions.
             canvasSnapshot = withContext(Dispatchers.IO) { source.read(request.studentId) }
@@ -1413,7 +1610,7 @@ internal class SchoolSyncBrowser(
         learningxDiscovery?.cancel()
         canvasRead?.cancel()
         boardPreparation?.cancel()
-        academicRead?.cancel()
+        portalRead?.cancel()
         handler.removeCallbacksAndMessages(null)
         if (session != null && session.readers.remove(this) && BuildConfig.DEBUG) {
             android.util.Log.d("KnuPortalSync", "tab_request event=end kind=${request.kind} section=${request.academicSection} session=${session.id}")
@@ -1436,13 +1633,15 @@ internal class SchoolSyncBrowser(
 internal suspend fun readPortalBoards(
     context: Context, server: String, studentId: String, courses: List<LmsCourse>, password: String? = null,
     progress: (String) -> Unit = {},
-    category: PortalBoardCategory? = null,
+    category: PortalBoardCategory? = null, backgroundRead: Boolean = false,
+    onSnapshot: (suspend (PortalBoardsSnapshot) -> Unit)? = null,
 ): PortalBoardsSnapshot? = withContext(Dispatchers.Main) {
     val eligible = courses.filter { !it.term.isNullOrBlank() }
     if (eligible.isEmpty()) return@withContext null
     val credentials = AndroidSchoolCredentials(context.applicationContext)
     val loginSecret = password ?: credentials.read(server, studentId)
-    fun request() = AndroidPortalClient.Request(studentId, loginSecret, progress, "eclass", null, eligible, boardCategory = category)
+    fun request() = AndroidPortalClient.Request(studentId, loginSecret, progress, "eclass", null, eligible,
+        boardCategory = category, backgroundBoardRead = backgroundRead, onBoardSnapshot = onSnapshot)
     progress("포털 게시판 동기화 중…")
     try {
         val result = retrySchoolRead { runBackgroundBrowser(context, server, request()) }
@@ -1458,13 +1657,29 @@ internal suspend fun readPortalBoards(
 
 internal suspend fun reconnectSchoolLms(
     context: Context, server: String, studentId: String, password: String?, learningxCourseId: Int? = null,
+    reuseVerifiedSession: Boolean = false,
 ): Boolean = withContext(Dispatchers.Main) {
-    val request = AndroidPortalClient.Request(studentId, password, {}, "lms_reconnect", null, learningxCourseId = learningxCourseId)
-    try {
-        !runBackgroundBrowser(context, server, request)?.lmsCookie.isNullOrBlank()
-    } catch (_: SchoolCredentialsRejected) {
-        password?.let { AndroidSchoolCredentials(context).discardRejected(server, studentId, it) }
-        false
+    SchoolPortalSessions.reconnectLms(SchoolPortalSessions.Account(server, studentId), reuseVerifiedSession) {
+        // A viewer and its background refresh may encounter the same expired session.
+        // Check inside the login lock, after any earlier reconnect has finished.
+        if (reuseVerifiedSession) {
+            val reader = AndroidLmsReader()
+            try {
+                reader.verify(studentId)
+                return@reconnectLms true
+            } catch (_: LmsSessionExpired) {
+                // The caller still needs a new session.
+            } finally {
+                reader.close()
+            }
+        }
+        val request = AndroidPortalClient.Request(studentId, password, {}, "lms_reconnect", null, learningxCourseId = learningxCourseId)
+        try {
+            !runBackgroundBrowser(context, server, request)?.lmsCookie.isNullOrBlank()
+        } catch (_: SchoolCredentialsRejected) {
+            password?.let { AndroidSchoolCredentials(context).discardRejected(server, studentId, it) }
+            false
+        }
     }
 }
 
@@ -1494,6 +1709,10 @@ private suspend fun runBackgroundBrowser(
 ): AndroidPortalClient.Result? =
     try {
         withTimeoutOrNull(75_000) { runSchoolBrowser(context, server, request) }
+            ?: request.boardsReadSoFar?.let { partial ->
+                if (BuildConfig.DEBUG) android.util.Log.d("KnuPortalSync", "eclass_partial courses=${partial.courses.size}")
+                AndroidPortalClient.Result(boards = partial)
+            }
     } catch (e: CancellationException) { throw e }
     catch (e: SchoolCredentialsRejected) { throw e }
     catch (e: SchoolPortalSessionExpired) { throw e }

@@ -71,6 +71,7 @@ internal fun LazyListScope.lmsPortalBoards(
     onCompose: ((PortalBoardAction) -> Unit)?,
     onPostAction: ((PortalBoardPost, PortalPostOperation) -> Unit)?,
     jobs: Map<PortalBoardRequest, PortalBoardJob>,
+    loading: Boolean,
 ) {
     val action = category.writeAction
     val writing = action?.let { jobs[PortalBoardRequest(courseId, it)] }
@@ -107,7 +108,7 @@ internal fun LazyListScope.lmsPortalBoards(
             PortalActionStatus(pending.result, report = false)
         }
     }
-    if (posts.isEmpty() && draft == null) item(key = "empty_portal_board") {
+    if (!loading && posts.isEmpty() && draft == null) item(key = "empty_portal_board") {
         Box(Modifier.fillMaxWidth().background(Color.White).padding(horizontal = 10.dp, vertical = 12.dp)) {
             Caption("등록된 ${category.label} 글이 없습니다.")
         }
@@ -293,7 +294,7 @@ private fun PortalPostDeleteProgress() {
             PickIcon(29, Modifier.size(15.dp))
         }
         Text("삭제 중", color = Muted, fontSize = 12.sp, softWrap = false)
-        CircularProgressIndicator(Modifier.size(14.dp), color = tint, trackColor = Soft, strokeWidth = 1.5.dp)
+        LoadingSpinner(size = 14.dp, color = tint, description = "삭제 중")
     }
 }
 
@@ -551,10 +552,7 @@ internal fun PortalBoardArticleDialog(
                 Text("답변", color = Ink, fontSize = 15.sp, fontWeight = FontWeight.Bold)
                 val loadedReplies = replies
                 when {
-                    loading -> Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
-                        Caption("답변을 불러오는 중…")
-                    }
+                    loading -> LoadingStatus("답변 가져오는 중..", fontSize = 12.sp)
                     loadedReplies == null -> {
                         Caption("답변을 불러오지 못했습니다.")
                         TextButton(onClick = { attempt++ }) { Text("다시 시도") }

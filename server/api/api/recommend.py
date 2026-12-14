@@ -1,5 +1,7 @@
 """Provide eligible notice candidates and deadlines for client-side ranking."""
-from datetime import date
+from datetime import date, datetime
+
+from db.schema import _months_ago
 from notice_deadlines import notice_today
 
 
@@ -14,10 +16,10 @@ def _strlist(x) -> list[str]:
 
 
 def _to_date(x):
+    if isinstance(x, datetime):
+        return x.date()
     if x is None or isinstance(x, date):
         return x
-    if hasattr(x, "date"):  # datetime
-        return x.date()
     try:
         return date.fromisoformat(str(x)[:10])
     except ValueError:
@@ -30,6 +32,7 @@ def _row_fields(row) -> dict:
         "url": row[0],
         "title": row[1] or "",
         "content": row[2] or "",
+        "posted_at": _to_date(row[3]),
         "end_date": _to_date(row[5]),
         "category": row[6],
         "target": _strlist(row[7]),
@@ -54,8 +57,11 @@ def _trim(text: str, n: int = 120) -> str:
 
 def build_home(rows, today: date | None = None) -> dict:
     today = today or notice_today()
+    cutoff = _months_ago(today, 3)
     fields = [_row_fields(r) for r in rows]
     alive = [f for f in fields if not (f["end_date"] and f["end_date"] < today)]
+    recent = [f for f in alive if f["posted_at"] and cutoff <= f["posted_at"] <= today]
+    recent.sort(key=lambda f: f["posted_at"], reverse=True)
 
     candidates = [
         {
@@ -66,10 +72,12 @@ def build_home(rows, today: date | None = None) -> dict:
             "category": f["category"],
             "department": f["department"],
             "target": f["target"],
+            "posted_at": f["posted_at"].isoformat(),
+            "end_date": f["end_date"].isoformat() if f["end_date"] else None,
             "d_label": _d_label(f["end_date"], today),
             "days_left": (f["end_date"] - today).days if f["end_date"] else None,
         }
-        for f in alive
+        for f in recent
     ]
 
     upcoming = [

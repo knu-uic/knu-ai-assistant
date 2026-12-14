@@ -66,10 +66,8 @@ internal class PortalWriteService : Service() {
                     next = queue.nextPending()
                 }
             } finally {
-                result?.let { (_, notification) ->
-                    stopForeground(STOP_FOREGROUND_DETACH)
-                    notifications.show(notification)
-                }
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                result?.let { (jobId, notification) -> notifications.show(notification, jobId) }
                 stopSelfResult(lastStartId)
             }
         }
@@ -80,6 +78,7 @@ internal class PortalWriteService : Service() {
         fun stage(value: PortalWriteStage) {
             if (queue.showStage(job, value)) notifications.show(notifications.progress(job, value))
         }
+        if (job.counselingCancellation != null) return processCounselingCancellation(job, ::stage)
         if (job.counseling != null) return processCounseling(job, ::stage)
         val report = job.draft == null
         if (job.phase == PortalWritePhase.Queued) {
@@ -146,6 +145,38 @@ internal class PortalWriteService : Service() {
         return finish(job, if (confirmed) PortalWritePhase.Sent else PortalWritePhase.Unconfirmed)
     }
 
+    private suspend fun processCounselingCancellation(job: PortalWriteJob, stage: (PortalWriteStage) -> Unit): Notification? {
+        if (job.phase == PortalWritePhase.Queued) {
+            val confirmed = try {
+                withTimeoutOrNull(120_000L) {
+                    portal.runQueuedCounselingCancellation(job, stage) { queue.beginDispatch(job) }
+                } == true
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                if (!queue.wasDispatched(job)) {
+                    val message = error.message ?: "학교 포털에서 취소할 상담을 확인하지 못했습니다."
+                    return finish(job, PortalWritePhase.Rejected, message)
+                }
+                false
+            }
+            if (confirmed) return finish(job, PortalWritePhase.Sent)
+            if (!queue.wasDispatched(job)) {
+                return finish(job, PortalWritePhase.Rejected, "학교 포털에서 취소할 상담을 확인하지 못했습니다.")
+            }
+        }
+
+        stage(PortalWriteStage.Confirming)
+        val confirmed = try {
+            withTimeoutOrNull(85_000L) { portal.runQueuedCounselingCancellation(job, stage) } == true
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            false
+        }
+        return finish(job, if (confirmed) PortalWritePhase.Sent else PortalWritePhase.Unconfirmed)
+    }
+
     private fun finish(job: PortalWriteJob, phase: PortalWritePhase, error: String = "", beforeWrite: Boolean = false): Notification? =
         if (queue.finish(job, phase, error, beforeWrite)) notifications.result(job, phase, error) else null
 
@@ -171,6 +202,8 @@ internal class PortalWriteService : Service() {
         fun resume(context: Context) {
             if (PortalWriteQueue.get(context).nextPending() != null) {
                 context.startForegroundService(Intent(context, PortalWriteService::class.java))
+            } else {
+                PortalWriteNotifications(context).clearProgress()
             }
         }
     }

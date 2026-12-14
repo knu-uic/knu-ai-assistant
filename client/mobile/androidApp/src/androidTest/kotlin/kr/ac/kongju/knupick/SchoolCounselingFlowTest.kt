@@ -9,6 +9,7 @@ import kr.ac.kongju.knupick.data.CounselingApplication
 import kr.ac.kongju.knupick.data.PortalCounselingDetail
 import kr.ac.kongju.knupick.data.PortalCounselingHistory
 import kr.ac.kongju.knupick.data.PortalCounselingRecord
+import kr.ac.kongju.knupick.data.PortalCounselingSelection
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
@@ -21,33 +22,63 @@ class SchoolCounselingFlowTest {
     private fun SchoolCounselingFlow.reply(expected: String, value: String) {
         val command = command()
         assertEquals(expected, command.getString("op"))
+        if (isWriteCommand(command)) assertTrue(issueWrite(command))
         assertTrue(runBlocking { accept(command, JSONObject(value)) })
     }
 
     @Test fun submitPersistsTheReceiptBaselineBeforeSaving() {
-        val prior = mutableListOf<Int>()
+        val prior = mutableListOf<CounselingReceiptBaseline>()
         val flow = SchoolCounselingFlow(SchoolCounselingRequest.Submit(application) {
             prior.add(it)
         })
-        flow.reply("open_menu", """{"menu_opened":true}""")
-        flow.reply("InquirySearch", """{"searched":true}""")
-        flow.reply("InquiryRead", """{"matches":1}""")
-        flow.reply("open_menu", """{"menu_opened":true}""")
-        flow.reply("OpenAdvisors", """{"opened":true}""")
-        flow.reply("ReadAdvisors", """{"selected":true}""")
-        flow.reply("SetMode", """{"set":true}""")
-        assertTrue(prior.isEmpty())
-        flow.reply("Prepare", """{"ready":true}""")
-        assertEquals(listOf(1), prior)
+        flow.prepareSubmission()
+        assertEquals(listOf(CounselingReceiptBaseline("777", setOf("existing"))), prior)
         assertTrue(flow.dispatched)
         flow.reply("Save", """{"saving":true}""")
+        flow.reply("ConfirmReady", """{"ready":true}""")
         flow.reply("Confirm", """{"confirmed":true}""")
         assertEquals("1000000249", flow.command().getString("menu"))
         flow.reply("open_menu", """{"menu_opened":true}""")
         flow.reply("InquirySearch", """{"searched":true}""")
-        flow.reply("InquiryRead", """{"matches":2}""")
-        assertTrue(flow.result?.submitted == true)
-        assertEquals(listOf(1), prior)
+        flow.reply("InquiryRead", """{"receipt_keys":["existing","new"]}""")
+        assertEquals("new", flow.result?.receiptKey)
+        assertEquals(1, prior.size)
+    }
+
+    private fun SchoolCounselingFlow.prepareSubmission() {
+        assertTrue(usesSharedInquiryTab)
+        reply("open_menu", """{"menu_opened":true}""")
+        reply("InquirySearch", """{"searched":true}""")
+        reply("InquiryRead", """{"receipt_keys":["existing"]}""")
+        assertFalse(usesSharedInquiryTab)
+        reply("open_menu", """{"menu_opened":true}""")
+        reply("OpenAdvisors", """{"opened":true}""")
+        reply("ReadAdvisors", """{"selected":true}""")
+        reply("SetMode", """{"set":true,"advisor_id":"777"}""")
+        reply("Prepare", """{"ready":true}""")
+    }
+
+    @Test fun aLostWriteResponseOnlyOpensTheReceiptInquiry() {
+        for (lost in listOf("Save", "Confirm")) {
+            val flow = SchoolCounselingFlow(SchoolCounselingRequest.Submit(application) { true })
+            flow.prepareSubmission()
+            if (lost == "Confirm") {
+                flow.reply("Save", """{"saving":true}""")
+                flow.reply("ConfirmReady", """{"ready":true}""")
+            }
+            val write = flow.command()
+            assertEquals(lost, write.getString("op"))
+            assertTrue(flow.issueWrite(write))
+            assertFalse(flow.issueWrite(write))
+            assertFalse(runBlocking { flow.accept(write, JSONObject()) })
+            assertEquals("1000000249", flow.command().getString("menu"))
+            assertFalse(flow.acceptNativeConfirmation())
+            assertTrue(flow.usesSharedInquiryTab)
+            flow.reply("open_menu", """{"menu_opened":true}""")
+            flow.reply("InquirySearch", """{"searched":true}""")
+            flow.reply("InquiryRead", """{"receipt_keys":["existing","new"]}""")
+            assertEquals("new", flow.result?.receiptKey)
+        }
     }
 
     @Test fun generalSearchOnlyReadsAdvisorsFromThePicker() {
@@ -74,6 +105,67 @@ class SchoolCounselingFlowTest {
         """.trimIndent())
         assertEquals("포털 교수", flow.result?.history?.items?.single()?.advisor)
         assertFalse(flow.dispatched)
+    }
+
+    @Test fun cancellationSetupVerifiesTheExactRecordBeforeTheWriteIsAllowed() {
+        val selection = PortalCounselingSelection(
+            PortalCounselingRecord("교수", status = "신청", portal_key = """["P","101","7",""]"""),
+            "2026-01-01", "2026-12-10",
+        )
+        val flow = SchoolCounselingFlow(SchoolCounselingRequest.Cancellation(selection) {
+            error("Read preparation cannot dispatch a cancellation")
+        })
+        flow.reply("open_menu", """{"menu_opened":true}""")
+        assertEquals(selection.from, flow.command().getString("from"))
+        assertEquals(selection.to, flow.command().getString("to"))
+        flow.reply("HistorySearch", """{"searched":true}""")
+        assertEquals(selection.record.portal_key, flow.command().getString("portal_key"))
+        flow.reply("CheckCancellation", """{"cancellation_status":"applied"}""")
+        flow.reply("OpenHistoryDetail", """{"opened":true}""")
+        flow.reply("PrepareCancellation", """{"ready":true}""")
+        assertEquals(CounselingCancellationObservation.Ready, flow.result?.cancellation)
+        assertFalse(flow.dispatched)
+    }
+
+    @Test fun aDispatchedCancellationOnlyChecksTheExactRecordsFreshHistory() {
+        val selection = PortalCounselingSelection(
+            PortalCounselingRecord("교수", status = "신청", portal_key = """["P","101","7",""]"""),
+            "2026-01-01", "2026-12-10",
+        )
+        for ((status, expected) in listOf(
+            "missing" to CounselingCancellationObservation.Removed,
+            "canceled" to CounselingCancellationObservation.Canceled,
+            "applied" to CounselingCancellationObservation.Unchanged,
+        )) {
+            val flow = SchoolCounselingFlow(SchoolCounselingRequest.Cancellation(selection))
+            flow.reply("open_menu", """{"menu_opened":true}""")
+            flow.reply("HistorySearch", """{"searched":true}""")
+            assertEquals(selection.record.portal_key, flow.command().getString("portal_key"))
+            flow.reply("CheckCancellation", """{"cancellation_status":"$status"}""")
+            assertEquals(expected, flow.result?.cancellation)
+            assertFalse(flow.dispatched)
+        }
+    }
+
+    @Test fun confirmedCancellationUpdatesOnlyTheMatchingCachedRecord() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val server = "cancellation-${UUID.randomUUID()}"
+        val cache = AndroidCounselingHistoryCache(context, server, "student")
+        val selected = PortalCounselingRecord("같은 교수", status = "신청", portal_key = "first")
+        val other = selected.copy(portal_key = "other")
+        val saved = PortalCounselingHistory(true, from = "2026-01-01", to = "2026-12-10", items = listOf(selected, other))
+        cache.saveHistory(saved)
+        val detail = PortalCounselingDetail(true, title = "제목")
+        cache.saveDetail(selected, detail)
+        cache.saveDetail(other, detail)
+        cache.confirmCancellation("first", removed = false)
+        assertEquals(listOf(selected.copy(status = "취소"), other), cache.history()?.items)
+        assertNull(cache.detail(selected))
+        assertEquals(detail, cache.detail(other))
+        cache.confirmCancellation("first", removed = true)
+        assertEquals(listOf(other), cache.history()?.items)
+        assertEquals(saved.from, cache.history()?.from)
+        assertEquals(saved.to, cache.history()?.to)
     }
 
     @Test fun historyFilesKeepTheLastQueryAndOlderRecordsAndIsolateAccounts() {
@@ -146,6 +238,11 @@ class SchoolCounselingFlowTest {
         assertNull(flow.result)
         assertEquals("preferred", flow.command().getString("portal_key"))
         flow.reply("OpenHistoryDetail", """{"opened":true}""")
+        runBlocking { flow.inquiryOpened(JSONObject("""{"menu_opened":true}""")) }
+        flow.reply("HistorySearch", """{"searched":true}""")
+        assertEquals("preferred", flow.command().getString("portal_key"))
+        assertEquals(1, flow.historyProgress)
+        flow.reply("OpenHistoryDetail", """{"opened":true}""")
         flow.reply("ReadHistoryDetail", """{"error":"history_detail_failed"}""")
         assertEquals("next", flow.command().getString("portal_key"))
         flow.reply("OpenHistoryDetail", """{"opened":true}""")
@@ -171,14 +268,17 @@ class SchoolCounselingFlowTest {
     }
 
     @Test fun receiptRetryUsesTheInquiryMenuFromItsFirstStep() {
-        val flow = SchoolCounselingFlow(SchoolCounselingRequest.Verify(application, 1))
+        val flow = SchoolCounselingFlow(SchoolCounselingRequest.Verify(application, CounselingReceiptBaseline("777", setOf("existing"))))
         assertEquals("1000000249", flow.command().getString("menu"))
         flow.reply("open_menu", """{"menu_opened":true}""")
         flow.reply("InquirySearch", """{"searched":true}""")
-        assertFalse(runBlocking { flow.accept(flow.command(), JSONObject("""{"matches":1}""")) })
+        assertEquals("777", flow.command().getString("advisor_id"))
+        assertFalse(runBlocking { flow.accept(flow.command(), JSONObject("""{"receipt_keys":["existing"]}""")) })
+        assertFalse(runBlocking { flow.accept(flow.command(), JSONObject("""{"receipt_keys":["new-a","new-b"]}""")) })
         assertNull(flow.result)
-        flow.reply("InquiryRead", """{"matches":2}""")
-        assertTrue(flow.result?.submitted == true)
+        // The new exact key still proves the receipt if an older row has been removed.
+        flow.reply("InquiryRead", """{"receipt_keys":["new"]}""")
+        assertEquals("new", flow.result?.receiptKey)
         assertFalse(flow.dispatched)
     }
 
@@ -186,21 +286,47 @@ class SchoolCounselingFlowTest {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val server = "test-${UUID.randomUUID()}"
         val initial = AndroidCounselingJournal(context, server, "first")
-        val original = application.copy(topics = listOf("학업", "진로"))
+        val original = application.copy(topics = listOf("학업", "진로"), advisor_portal_id = "777")
         val reversed = original.copy(topics = listOf("진로", "학업"), time = "9:00~9:30")
         val canonical = AndroidCounselingJournal.normalize(original)
         val id = AndroidCounselingJournal.id(canonical)
         assertEquals(id, AndroidCounselingJournal.id(AndroidCounselingJournal.normalize(reversed)))
-        assertEquals(id, AndroidCounselingJournal.id(canonical.copy(
-            advisor_source = CounselingAdvisorSource.General, advisor_portal_id = "777",
-        )))
-        val entry = AndroidCounselingJournal.Entry(id, canonical, 1)
+        assertEquals(id, AndroidCounselingJournal.id(canonical.copy(advisor_source = CounselingAdvisorSource.General)))
+        val otherAdvisor = canonical.copy(advisor_portal_id = "778")
+        assertNotEquals(id, AndroidCounselingJournal.id(otherAdvisor))
+        val entry = AndroidCounselingJournal.Entry(id, canonical, baseline = CounselingReceiptBaseline("777", setOf("earlier")))
         assertTrue(initial.dispatch(entry))
         val reopened = AndroidCounselingJournal(context, server, "first")
         assertFalse(reopened.dispatch(entry))
         assertEquals("verification_required", reopened.entries().single().status())
         assertTrue(AndroidCounselingJournal(context, server, "second").entries().isEmpty())
-        reopened.markSubmitted(id)
-        assertEquals("submitted", initial.entries().single().status())
+        assertTrue(reopened.hasPendingReceiptFor(canonical.copy(topics = listOf("다른 주제")), "777"))
+        assertFalse(reopened.hasPendingReceiptFor(otherAdvisor, "778"))
+        val otherEntry = AndroidCounselingJournal.Entry(AndroidCounselingJournal.id(otherAdvisor), otherAdvisor)
+        assertNull(reopened.entryFor(otherAdvisor))
+        assertTrue(reopened.dispatch(otherEntry))
+        assertTrue(reopened.markSubmitted(id, "receipt-a"))
+        assertFalse(reopened.markSubmitted(otherEntry.id, "receipt-a"))
+        assertEquals("receipt-a", initial.entryFor(canonical)?.receiptKey)
+        assertEquals("submitted", initial.entryFor(canonical)?.status())
+    }
+
+    @Test fun aLegacyCountOnlyEntryKeepsItsDispatchRecordAndOriginalAdvisor() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val journal = AndroidCounselingJournal(context, "legacy-${UUID.randomUUID()}", "student")
+        val original = application.copy(advisor_portal_id = "777")
+        val oldId = AndroidCounselingJournal.id(original.copy(advisor_portal_id = null))
+        val previous = AndroidCounselingJournal.Entry(oldId, original, priorMatches = 1)
+        assertTrue(journal.dispatch(previous))
+        assertEquals(previous, journal.entryFor(original))
+        assertNull(journal.entryFor(original.copy(advisor_portal_id = "778")))
+        assertNull(journal.entryFor(original)?.baseline)
+
+        val unassigned = application.copy(title = "이전 신청")
+        assertTrue(journal.dispatch(AndroidCounselingJournal.Entry(AndroidCounselingJournal.id(unassigned), unassigned,
+            priorMatches = 0, submitted = true)))
+        val assigned = unassigned.copy(advisor_portal_id = "778")
+        assertNull(journal.entryFor(assigned))
+        assertTrue(journal.hasUnidentifiedDispatchFor(assigned))
     }
 }

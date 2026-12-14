@@ -5,16 +5,24 @@ import io.ktor.client.engine.mock.*
 import io.ktor.client.request.HttpResponseData
 import io.ktor.http.*
 import io.ktor.http.content.TextContent
+import io.ktor.utils.io.ByteChannel
+import io.ktor.utils.io.writeStringUtf8
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.*
 import kotlinx.serialization.json.*
 import kr.ac.kongju.knupick.data.*
 import kr.ac.kongju.knupick.ui.LmsCourseSection
+import kr.ac.kongju.knupick.ui.defaultExpandedWeeklyModuleId
 import kr.ac.kongju.knupick.ui.findCourseItem
+import kr.ac.kongju.knupick.ui.weeklyModulesForDisplay
 import kotlin.test.*
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.days
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Instant
+import kotlin.time.TestTimeSource
+import kotlin.time.TimeSource
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class DevicePortalTest {
@@ -126,6 +134,17 @@ class DevicePortalTest {
                 assertEquals("exact-record", selection.record.portal_key)
                 return PortalCounselingDetail(true, reply = "상담 내용")
             }
+            override fun portalCounselingCancellations(server: String, student: String) =
+                kotlinx.coroutines.flow.flowOf(mapOf("exact-record" to CounselingCancellation(CounselingCancellationStatus.Unconfirmed)))
+                    .also { track(server, student, "cancellation-status") }
+            override suspend fun cancelPortalCounseling(server: String, student: String, selection: PortalCounselingSelection) {
+                track(server, student, "cancel")
+                assertEquals("exact-record", selection.record.portal_key)
+            }
+            override suspend fun checkPortalCounselingCancellation(server: String, student: String, portalKey: String) {
+                track(server, student, "check-cancel")
+                assertEquals("exact-record", portalKey)
+            }
             override suspend fun submitCounseling(server: String, student: String, application: CounselingApplication): CounselingReceipt {
                 track(server, student, "submit")
                 return CounselingReceipt("verification_required")
@@ -153,12 +172,18 @@ class DevicePortalTest {
             assertEquals("상담 내용", controller.portalCounselingDetail(PortalCounselingSelection(
                 PortalCounselingRecord("포털 교수", portal_key = "exact-record"), "2022-01-01", "2026-11-27",
             )).reply)
+            controller.cancelPortalCounseling(PortalCounselingSelection(
+                PortalCounselingRecord("포털 교수", status = "신청", portal_key = "exact-record"), "2022-01-01", "2026-11-27",
+            ))
+            assertEquals(CounselingCancellationStatus.Unconfirmed,
+                controller.portalCounselingCancellations().first()["exact-record"]?.status)
+            controller.checkPortalCounselingCancellation("exact-record")
             assertEquals("verification_required", controller.submitCounseling(
                 CounselingApplication("교수", "online", "제목", "내용", listOf("진로")),
             ).status)
             assertEquals("submitted", controller.confirmCounseling("receipt").status)
             assertEquals(listOf("directory", "refresh", "search", "options", "history", "cached-portal-history",
-                "portal-history", "portal-detail", "submit", "verify"), calls)
+                "portal-history", "portal-detail", "cancel", "cancellation-status", "check-cancel", "submit", "verify"), calls)
         } finally {
             controller.close()
             client.close()
@@ -180,6 +205,22 @@ class DevicePortalTest {
         assertNull(state(second).findCourseItem(8, LmsCourseSection.Weekly, 42))
         assertNull(state(second.copy(locked = true)).findCourseItem(7, LmsCourseSection.Weekly, 42))
         assertNull(state(second.copy(items = listOf(resource.copy(locked = true)))).findCourseItem(7, LmsCourseSection.Weekly, 42))
+        assertEquals(0, opened.listIndex)
+        assertEquals(1, state(second).findCourseItem(7, LmsCourseSection.Weekly, 41)?.listIndex)
+    }
+
+    @Test fun weeklyModulesOrderLatestFirstAndExpandNewestAvailableModule() {
+        val item = LmsLearningItem("41", "강의", "https://knulms.kongju.ac.kr/courses/7/modules/items/41", "file")
+        val week1 = LmsLearningModule("1", "1주차", listOf(item))
+        val week2 = LmsLearningModule("2", "2주차", listOf(item.copy(id = "42")))
+        val futureEmpty = LmsLearningModule("3", "3주차", emptyList())
+        val futureLocked = LmsLearningModule("4", "4주차", listOf(item.copy(id = "44")), locked = true)
+
+        assertEquals(listOf("4", "3", "2", "1"), weeklyModulesForDisplay(listOf(week1, week2, futureEmpty, futureLocked)).map { it.id })
+        assertEquals("2", defaultExpandedWeeklyModuleId(listOf(week1, week2, futureEmpty, futureLocked)))
+        assertEquals("3", defaultExpandedWeeklyModuleId(listOf(futureEmpty, futureLocked)))
+        assertEquals("4", defaultExpandedWeeklyModuleId(listOf(futureLocked)))
+        assertNull(defaultExpandedWeeklyModuleId(emptyList()))
     }
 
     @Test fun scopedTodoRefreshKeepsOtherCoursesAndOnlyRemovesConfirmedLectures() {
@@ -210,13 +251,16 @@ class DevicePortalTest {
         val board = PortalBoardCategory.Board
         val reports = PortalBoardCategory.Reports
         val notes = PortalBoardCategory.LectureNotes
+        val cachedReport = PortalBoardPost("5", "기존 리포트")
         val before = PortalBoardsSnapshot(2026, 2, mapOf(
             7 to mapOf(board to emptyList(), notes to emptyList()),
-            8 to mapOf(board to emptyList())))
+            8 to mapOf(board to emptyList(), reports to listOf(cachedReport))),
+            reportsCheckedAt = mapOf(8 to 300L))
         val scope = PortalBoardsSnapshot(2026, 2, mapOf(7 to mapOf(reports to emptyList())), incomplete = true)
         val after = before.withRefreshedCategory(scope, reports)
         assertEquals(setOf(board, reports, notes), after.courses[7]?.keys)
-        assertEquals(setOf(board), after.courses[8]?.keys)
+        assertEquals(listOf(cachedReport), after.courses[8]?.get(reports))
+        assertEquals(300L, after.reportsCheckedAt[8])
         val nextTerm = after.withRefreshedCategory(scope.copy(year = 2027, semester = 1), reports)
         assertEquals(setOf(reports), nextTerm.courses[7]?.keys)
         assertNull(nextTerm.courses[8])
@@ -242,21 +286,68 @@ class DevicePortalTest {
     private fun snapshot(sid: String = "20260001", time: Long = 1000) = DevicePortalData(
         sid, "시험 학생", "컴퓨터공학과", 1,
         timetable = Json.parseToJsonElement("""[{"rows":[["교시","월요일"],["1교시","자료구조"]]}]"""),
+        grade_distribution = buildJsonObject { put("summary", "성적분포") },
         cumulative_grades = buildJsonObject { put("grids", buildJsonObject { put("test", "원문 값") }) },
         graduation_credits = buildJsonObject { put("총학점", "18") }, synced_at = time,
         lms = DeviceLmsData(listOf(LmsCourse(7, "수업")), listOf(LmsTask(-1, "assignment", "과제", external_id = "assignment:7"))),
     )
     private class Native(var value: DevicePortalData? = null) : DevicePortalClient {
+        override var supportsCanvasTokens = false
+        override var supportsTimetableTermLookup = false
+        val timetableLookups = mutableMapOf<TimetableTerm, CompletableDeferred<JsonElement>>()
+        val timetableReads = mutableListOf<TimetableTerm>()
+        val savedTimetables = mutableMapOf<Pair<String, TimetableTerm>, JsonElement>()
+        override suspend fun lookupTimetable(studentId: String, term: TimetableTerm): JsonElement {
+            timetableReads += term
+            return timetableLookups.getValue(term).await()
+        }
+        override suspend fun cachedTimetable(serverUrl: String, studentId: String, term: TimetableTerm) =
+            savedTimetables[studentId to term]
+        override suspend fun saveTimetable(serverUrl: String, studentId: String, term: TimetableTerm, data: JsonElement) {
+            savedTimetables[studentId to term] = data
+        }
+        var canvas: CanvasAccessToken? = null
+        var canvasIssued = 0
+        var canvasGate: CompletableDeferred<Unit>? = null
+        override fun canvasAccessToken(studentId: String) = canvas
+        override suspend fun replaceCanvasToken(studentId: String, expected: CanvasAccessToken?, value: CanvasAccessToken?) {
+            if (canvas == expected) canvas = value
+        }
+        override suspend fun ensureCanvasToken(studentId: String, onStep: (String) -> Unit) {
+            canvasGate?.await()
+            if (supportsCanvasTokens && canvas == null) {
+                canvasIssued++
+                canvas = CanvasAccessToken("device-token", 10)
+            }
+        }
+        var inboxResponse = CompletableDeferred<LmsInboxPage>()
+        val conversationResponse = CompletableDeferred<LmsInboxConversation>()
+        var inboxReads = 0
+        var inboxSaves = 0
+        var conversationSaves = 0
+        var courseRefreshes = 0
+        override suspend fun lmsInbox(studentId: String, nextPage: String?, previous: List<LmsInboxEntry>): LmsInboxPage {
+            inboxReads++
+            return inboxResponse.await().also { inboxSaves++ }
+        }
+
+        override suspend fun lmsConversation(studentId: String, conversationId: Long): LmsInboxConversation =
+            conversationResponse.await().also { conversationSaves++ }
+
+        override suspend fun refreshLmsCourses(serverUrl: String, studentId: String) {
+            courseRefreshes++
+        }
         var pending = CompletableDeferred<DevicePortalData>()
         var publishPartial: ((DevicePortalData) -> Unit)? = null
         var calls = 0; var clears = 0; var saves = 0; var authentications = 0
         var profileReads = 0
-        var profileGate: CompletableDeferred<DevicePortalData>? = null
+        var profileResult: DevicePortalData? = null
         var syncFailure: Exception? = null
         var authenticationFailure: Exception? = null
         val academicGates = mutableMapOf<PortalAcademicSection, CompletableDeferred<DevicePortalData>>()
         val academicReads = mutableListOf<PortalAcademicSection>()
         var academicBatches = 0
+        val recoveries = mutableListOf<Pair<Set<AcademicField>, Boolean>>()
         var cookie: String? = "fixture-session"
         var schoolPassword: String? = null
         val schoolPasswordReads = mutableListOf<Pair<String, String>>()
@@ -278,9 +369,8 @@ class DevicePortalTest {
             return pending.await()
         }
         override suspend fun synchronizeProfile(studentId: String, password: String?, onStep: (String) -> Unit): DevicePortalData? {
-            val result = profileGate ?: return null
             profileReads++
-            return result.await()
+            return profileResult
         }
         override suspend fun synchronizeAll(
             studentId: String, password: String?, onStep: (String) -> Unit, onPartial: (DevicePortalData) -> Unit,
@@ -291,6 +381,14 @@ class DevicePortalTest {
             } finally {
                 publishPartial = null
             }
+        }
+        override suspend fun recoverSchoolData(
+            previous: DevicePortalData, fields: Set<AcademicField>, includeLms: Boolean, password: String?,
+            onStep: (String) -> Unit, onPartial: (DevicePortalData) -> Unit,
+            prepareLms: (suspend (suspend () -> Unit) -> Unit)?,
+        ): DevicePortalData {
+            recoveries += fields to includeLms
+            return super.recoverSchoolData(previous, fields, includeLms, password, onStep, onPartial, prepareLms)
         }
         override suspend fun synchronizeAcademic(
             studentId: String, section: PortalAcademicSection, onStep: (String) -> Unit,
@@ -319,7 +417,14 @@ class DevicePortalTest {
             synchronize(previous.student_id, password, onStep).copy(synced_at = previous.synced_at + 1)
         override suspend fun courseContent(studentId: String, courseId: Int) = LmsCourseContent(courseId, emptyList())
         override suspend fun courseAssignments(studentId: String, courseId: Int) = emptyList<LmsAssignmentGroup>()
-        override suspend fun courseAnnouncements(studentId: String, courseId: Int) = emptyList<LmsCourseAnnouncement>()
+        var cachedNotices: CourseListSnapshot<List<LmsCourseAnnouncement>>? = null
+        var announcementReads = 0
+        var announcementResponse: CompletableDeferred<List<LmsCourseAnnouncement>>? = null
+        override suspend fun cachedCourseAnnouncements(server: String, student: String, course: LmsCourse) = cachedNotices
+        override suspend fun courseAnnouncements(studentId: String, courseId: Int): List<LmsCourseAnnouncement> {
+            announcementReads++
+            return announcementResponse?.await().orEmpty()
+        }
         override suspend fun courseInvitations(studentId: String) = invitations
         override suspend fun courseFavoriteIds(studentId: String) = schoolFavorites
         override suspend fun setCourseFavorite(studentId: String, courseId: Int, selected: Boolean): Set<Int> {
@@ -341,8 +446,14 @@ class DevicePortalTest {
         val uploadsStore: DevicePortalUploadStore = MemoryDevicePortalUploadStore(),
         schoolClock: Clock = Clock.System,
         savedPassword: String? = null,
+        enableCanvasTokens: Boolean = false,
+        serverUrl: String = "https://knu.example.test",
+        inboxTimeSource: TimeSource = TimeSource.Monotonic,
     ) {
-        val native = Native(cached).apply { schoolPassword = savedPassword }
+        val native = Native(cached).apply {
+            schoolPassword = savedPassword
+            supportsCanvasTokens = enableCanvasTokens
+        }
         var uploadStatus = HttpStatusCode.OK
         var rejectOldToken = false
         var remoteInterests = RemoteInterestSettings(0, emptyList())
@@ -350,9 +461,12 @@ class DevicePortalTest {
         val lmsObservations = mutableListOf<String?>()
         var chatStream: (suspend MockRequestHandleScope.(JsonObject) -> HttpResponseData)? = null
         var schoolCredentialsLinked = false
-        val profile = Profile(student_id = "20260001", name = "서버 프로필", major = "학과", portal_linked = false)
+        var profile = Profile(student_id = "20260001", name = "서버 프로필", major = "학과", portal_linked = false)
+        var remoteAcademic: AcademicSnapshot? = null
+        val academicStreams = mutableListOf<ByteChannel>()
         val json = Json { encodeDefaults = true }
-        val store = MemorySessionStore("https://knu.example.test").apply { if (loggedIn) token = "existing-token" }
+        val store = MemorySessionStore(serverUrl).apply { if (loggedIn) token = "existing-token" }
+        var remoteCanvas: CanvasAccessToken? = null
         val client = HttpClient(MockEngine(MockEngineConfig().apply {
             dispatcher = Dispatchers.Main
             addHandler { r ->
@@ -365,14 +479,31 @@ class DevicePortalTest {
                     return@addHandler respond("{}", HttpStatusCode.Unauthorized)
                 }
                 if (path == "/api/chat/stream") chatStream?.let { return@addHandler it(requireNotNull(body)) }
+                if (path == "/api/me/academic/events") {
+                    val stream = ByteChannel(autoFlush = true)
+                    stream.writeStringUtf8("data: changed\n\n")
+                    academicStreams += stream
+                    return@addHandler respond(stream, headers = headersOf(HttpHeaders.ContentType, "text/event-stream"))
+                }
                 val text = when (path) {
                     "/api/auth/portal-login" -> json.encodeToString(TokenResponse("new-token"))
                     "/api/auth/device-login" -> json.encodeToString(TokenResponse("new-token"))
+                    "/api/auth/canvas-login" -> json.encodeToString(TokenResponse("new-token"))
+                    "/api/auth/canvas-token" -> {
+                        val offered = body?.get("credential")?.let {
+                            json.decodeFromJsonElement(CanvasAccessToken.serializer(), it)
+                        }
+                        if (offered != null && offered.issuedAt > (remoteCanvas?.issuedAt ?: -1)) remoteCanvas = offered
+                        buildJsonObject {
+                            remoteCanvas?.let { put("credential", json.encodeToJsonElement(CanvasAccessToken.serializer(), it)) }
+                        }.toString()
+                    }
                     "/api/auth/school-credentials" -> {
                         if (r.method == HttpMethod.Put) schoolCredentialsLinked = true
                         json.encodeToString(SchoolCredentialsStatus(schoolCredentialsLinked))
                     }
                     "/api/me/interest-settings" -> json.encodeToString(remoteInterests)
+                    "/api/me/academic" -> json.encodeToString(requireNotNull(remoteAcademic))
                     "/api/me", "/api/me/portal/device-data" -> {
                         if (path.endsWith("device-data") && uploadStatus != HttpStatusCode.OK) return@addHandler respond("{}", uploadStatus)
                         json.encodeToString(profile)
@@ -392,9 +523,46 @@ class DevicePortalTest {
             }
         }))
         val controller = AppController(KnuApi(client, store, uploadsStore, Dispatchers.Main),
-            true, native, interestStore = interestStore, schoolClock = schoolClock)
+            true, native, interestStore = interestStore, schoolClock = schoolClock, inboxTimeSource = inboxTimeSource)
         fun login() { controller.login("20260001", "not-persisted") }
         fun uploads() = requests.filter { it.first.endsWith("portal/device-data") }
+    }
+
+    @Test fun canvasTokenIsRestoredBeforeThePhoneIssuesAnotherOne() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val f = Fixture(enableCanvasTokens = true)
+        val token = CanvasAccessToken("server-token", 20)
+        f.remoteCanvas = token
+        try {
+            f.login()
+            runCurrent()
+            assertTrue(f.controller.state.value.authenticated)
+            assertEquals(token, f.native.canvas)
+            assertEquals(0, f.native.canvasIssued)
+        } finally { f.controller.close(); f.client.close(); Dispatchers.resetMain() }
+    }
+
+    @Test fun schoolOnlyLoginKeepsTheLmsWhenTheServerIsAddedAndUsesTheNewerToken() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val f = Fixture(enableCanvasTokens = true, serverUrl = "")
+        try {
+            f.login()
+            runCurrent()
+            f.native.pending.complete(snapshot())
+            runCurrent()
+            assertTrue(f.controller.state.value.authenticated)
+            assertTrue(f.requests.isEmpty())
+            assertEquals(1, f.native.canvasIssued)
+            f.native.cookie = null
+            f.remoteCanvas = CanvasAccessToken("newer-server-token", 20)
+            f.controller.configureServer("https://knu.example.test")
+            runCurrent()
+            assertTrue(f.controller.state.value.authenticated)
+            assertEquals(snapshot().lms?.tasks, f.controller.state.value.tasks)
+            assertTrue(f.requests.any { it.first == "/api/auth/canvas-login" })
+            assertEquals(f.remoteCanvas, f.native.canvas)
+            assertEquals(1, f.native.authentications)
+        } finally { f.controller.close(); f.client.close(); Dispatchers.resetMain() }
     }
 
     @Test fun deviceRegistersTheSharedCredentialBeforeChatWithoutUserInput() = runTest {
@@ -452,11 +620,11 @@ class DevicePortalTest {
         } finally { f.controller.close(); Dispatchers.resetMain() }
     }
 
-    @Test fun schoolProfileRefreshWindowUsesKoreanDatesAroundBothStartDates() {
+    @Test fun schoolProfileRefreshWindowUsesKoreanDatesAroundBothSemesterStarts() {
         val saved = snapshot()
         fun eligible(iso: String) = saved.needsSchoolProfileRefresh(Instant.parse(iso))
         assertFalse(eligible("2028-02-22T14:59:59Z"))
-        assertTrue(eligible("2028-02-22T15:00:00Z")) // February 23 in a leap year.
+        assertTrue(eligible("2028-02-22T15:00:00Z"))
         assertTrue(eligible("2028-03-08T14:59:59Z"))
         assertFalse(eligible("2028-03-08T15:00:00Z"))
         assertFalse(eligible("2028-08-24T14:59:59Z"))
@@ -465,73 +633,139 @@ class DevicePortalTest {
         assertFalse(eligible("2028-09-08T15:00:00Z"))
     }
 
-    @Test fun openingTheAppDuringTheProfileRefreshWindowKeepsTheSavedAcademicData() = runTest {
+    @Test fun reopeningDuringSemesterStartRefreshesOnlyTheProfileAfterTwentyFourHours() = runTest {
         Dispatchers.setMain(StandardTestDispatcher(testScheduler))
-        val last = Instant.parse("2027-02-28T00:00:00Z")
-        var now = Instant.parse("2027-02-28T23:59:59Z")
+        val checkedAt = Instant.parse("2027-02-28T00:00:00Z")
+        var now = checkedAt + 1.days - 1.milliseconds
         val clock = object : Clock { override fun now() = now }
-        val saved = snapshot().copy(profile_checked_at = last.toEpochMilliseconds())
-        val f = Fixture(saved, loggedIn = true, offline = true, schoolClock = clock)
-        f.native.profileGate = CompletableDeferred()
+        val saved = snapshot().copy(profile_checked_at = checkedAt.toEpochMilliseconds())
+        val f = Fixture(saved, serverUrl = "", schoolClock = clock)
         try {
-            f.controller.setForeground(true); runCurrent()
+            f.controller.setForeground(true)
+            runCurrent()
             assertEquals(0, f.native.profileReads)
+
             f.controller.setForeground(false)
-            now = Instant.parse("2027-03-01T00:00:00Z")
-            f.controller.setForeground(true); runCurrent()
-            assertEquals(0, f.native.profileReads)
-            assertEquals(saved.name, f.controller.state.value.profile?.name)
+            now += 1.milliseconds
+            f.native.profileResult = DevicePortalData(saved.student_id, saved.name, "새 학과", 2,
+                synced_at = now.toEpochMilliseconds(), profile_checked_at = now.toEpochMilliseconds())
+            f.controller.setForeground(true)
+            runCurrent()
+            assertEquals(1, f.native.profileReads)
+            assertEquals("새 학과", f.controller.state.value.profile?.major)
+            assertEquals(2, f.controller.state.value.profile?.year)
             assertEquals(saved.timetable, f.controller.state.value.timetable)
-            assertEquals(saved.lms?.tasks, f.controller.state.value.tasks)
-            assertEquals(0, f.native.calls)
+            assertEquals(saved.portal(), f.controller.state.value.portal)
+            assertEquals(saved.lms?.courses, f.controller.state.value.courses)
+
+            f.controller.setForeground(false)
+            f.controller.setForeground(true)
+            runCurrent()
+            assertEquals(1, f.native.profileReads)
+
+            f.controller.setForeground(false)
+            now += 30.days
+            f.controller.setForeground(true)
+            runCurrent()
+            assertEquals(1, f.native.profileReads)
             assertTrue(f.native.academicReads.isEmpty())
+            assertTrue(f.native.recoveries.isEmpty())
+            assertEquals(0, f.native.calls)
         } finally { f.controller.close(); Dispatchers.resetMain() }
     }
 
-    @Test fun changedAcademicProfileRefreshesGradesAndCreditsInTheSameBatch() = runTest {
+    @Test fun openingGradesRefreshesOnlyTheFieldThatHasReachedTwentyFourHours() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val observedAt = Instant.parse("2027-02-28T00:00:00Z")
+        var now = observedAt + 1.days - 1.milliseconds
+        val clock = object : Clock { override fun now() = now }
+        val saved = snapshot().copy(academic_observations = mapOf(
+            AcademicField.GradeDistribution to AcademicObservation((observedAt + 1.days / 2).toEpochMilliseconds()),
+            AcademicField.CumulativeGrades to AcademicObservation(observedAt.toEpochMilliseconds()),
+            AcademicField.GraduationCredits to AcademicObservation((observedAt - 2.days).toEpochMilliseconds(), from_server = true),
+        ))
+        val f = Fixture(saved, serverUrl = "", schoolClock = clock)
+        try {
+            f.controller.setForeground(true)
+            f.controller.setAcademicScreenVisible(PortalAcademicSection.Grades, true)
+            runCurrent()
+            assertTrue(f.native.recoveries.isEmpty())
+
+            f.controller.setAcademicScreenVisible(PortalAcademicSection.Grades, false)
+            now += 1.milliseconds
+            f.controller.setAcademicScreenVisible(PortalAcademicSection.Grades, true)
+            runCurrent()
+            assertEquals(listOf(setOf(AcademicField.CumulativeGrades) to false), f.native.recoveries)
+
+            val refreshed = buildJsonObject { put("grids", "새 누적성적") }
+            f.native.pending.complete(saved.copy(cumulative_grades = refreshed, academic_observations =
+                mapOf(AcademicField.CumulativeGrades to AcademicObservation(now.toEpochMilliseconds(), pending = true))))
+            runCurrent()
+            assertEquals(refreshed, f.controller.state.value.portal.cumulative_grades)
+            assertEquals(saved.grade_distribution, f.controller.state.value.portal.grade_distribution)
+            assertEquals(saved.graduation_credits, f.controller.state.value.portal.graduation_credits)
+            f.controller.setForeground(false)
+            f.controller.setForeground(true)
+            runCurrent()
+            assertEquals(1, f.native.recoveries.size)
+        } finally { f.controller.close(); Dispatchers.resetMain() }
+    }
+
+    @Test fun manualTimetableRefreshStillRunsDuringTheSemesterWithoutProfileOrOtherSections() = runTest {
         Dispatchers.setMain(StandardTestDispatcher(testScheduler))
         val now = Instant.parse("2027-03-01T00:00:00Z")
         val clock = object : Clock { override fun now() = now }
-        val saved = snapshot().copy(profile_checked_at = Instant.parse("2027-02-28T00:00:00Z").toEpochMilliseconds())
-        val f = Fixture(saved, loggedIn = true, offline = true, schoolClock = clock)
-        val profileGate = CompletableDeferred<DevicePortalData>()
-        val gradesGate = CompletableDeferred<DevicePortalData>()
-        val creditsGate = CompletableDeferred<DevicePortalData>()
-        val grades = PortalAcademicSection.Grades
-        val credits = PortalAcademicSection.Credits
-        f.native.profileGate = profileGate
-        f.native.academicGates[grades] = gradesGate
-        f.native.academicGates[credits] = creditsGate
-        val controller = f.controller
+        val saved = snapshot().copy(profile_checked_at = now.toEpochMilliseconds(), academic_observations =
+            mapOf(AcademicField.Timetable to AcademicObservation(now.toEpochMilliseconds())))
+        val f = Fixture(saved, serverUrl = "", schoolClock = clock)
+        val timetableGate = CompletableDeferred<DevicePortalData>()
+        f.native.academicGates[PortalAcademicSection.Timetable] = timetableGate
         try {
-            controller.setForeground(true); runCurrent()
+            f.controller.setForeground(true)
+            f.controller.setAcademicScreenVisible(PortalAcademicSection.Timetable, true)
+            runCurrent()
+            assertTrue(f.native.recoveries.isEmpty())
+
+            f.controller.refreshAcademic(PortalAcademicSection.Timetable)
+            runCurrent()
+            assertEquals(listOf(PortalAcademicSection.Timetable), f.native.academicReads)
+            timetableGate.complete(saved.copy(year = 2, grade_distribution = null, cumulative_grades = null, graduation_credits = null))
+            runCurrent()
             assertEquals(0, f.native.profileReads)
-            controller.refreshAcademic(grades); runCurrent()
-            assertEquals(1, f.native.profileReads)
-            val profile = DevicePortalData(saved.student_id, saved.name, saved.major, 2,
-                synced_at = now.toEpochMilliseconds(), profile_checked_at = now.toEpochMilliseconds())
-            profileGate.complete(profile); runCurrent()
-            assertEquals(2, controller.state.value.profile?.year)
-            assertEquals(listOf(grades), f.native.academicReads)
-            assertEquals(setOf(credits.name), controller.state.value.queuedSchoolSyncKinds)
-            controller.refreshAcademic(grades)
-            controller.refreshAcademic(credits)
+            assertEquals(listOf(PortalAcademicSection.Timetable), f.native.academicReads)
+            assertEquals(saved.portal(), f.controller.state.value.portal)
+        } finally { f.controller.close(); Dispatchers.resetMain() }
+    }
 
-            val updatedGrades = buildJsonObject { put("fixture", "새 성적") }
-            gradesGate.complete(profile.copy(cumulative_grades = updatedGrades)); runCurrent()
-            assertEquals(updatedGrades, controller.state.value.portal.cumulative_grades)
-            assertEquals(saved.graduation_credits, controller.state.value.portal.graduation_credits)
-
-            val updatedCredits = buildJsonObject { put("fixture", "새 취득학점") }
-            creditsGate.complete(profile.copy(graduation_credits = updatedCredits)); runCurrent()
-            assertEquals(updatedCredits, controller.state.value.portal.graduation_credits)
-            assertEquals(updatedGrades, controller.state.value.portal.cumulative_grades)
-            assertEquals(saved.timetable, controller.state.value.timetable)
-            assertEquals(saved.lms?.tasks, controller.state.value.tasks)
-            assertEquals(listOf(grades, credits), f.native.academicReads)
-            assertEquals(1, f.native.academicBatches)
-            assertTrue(controller.state.value.queuedSchoolSyncKinds.isEmpty())
-        } finally { controller.close(); Dispatchers.resetMain() }
+    @Test fun openingTheTimetableChecksThePortalDefaultWhenTheStoredSemesterIsOlderEvenIfRecentlySaved() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val now = Instant.parse("2026-12-10T08:00:00Z")
+        val clock = object : Clock { override fun now() = now }
+        val older = TimetableTerm(2026, 1)
+        val current = TimetableTerm(2026, 2)
+        val saved = snapshot().copy(timetable = timetable(older), academic_observations = mapOf(
+            AcademicField.Timetable to AcademicObservation((now - 1.milliseconds).toEpochMilliseconds()),
+        ))
+        val f = Fixture(saved, serverUrl = "", schoolClock = clock)
+        try {
+            f.native.supportsTimetableTermLookup = true
+            f.controller.setForeground(true)
+            f.controller.setAcademicScreenVisible(PortalAcademicSection.Timetable, true)
+            runCurrent()
+            assertEquals(listOf(setOf(AcademicField.Timetable) to false), f.native.recoveries)
+            assertEquals(older, f.controller.state.value.timetable.timetableTerm())
+            f.native.pending.complete(saved.copy(timetable = timetable(current), academic_observations = mapOf(
+                AcademicField.Timetable to AcademicObservation(now.toEpochMilliseconds(), pending = true),
+            )))
+            runCurrent()
+            assertEquals(current, f.controller.state.value.timetable.timetableTerm())
+            assertEquals(current, f.native.value?.timetable.timetableTerm())
+            assertTrue(f.native.timetableReads.isEmpty())
+            f.controller.setAcademicScreenVisible(PortalAcademicSection.Timetable, false)
+            f.controller.setAcademicScreenVisible(PortalAcademicSection.Timetable, true)
+            runCurrent()
+            assertEquals(1, f.native.recoveries.size)
+        } finally { f.controller.close(); Dispatchers.resetMain() }
     }
 
     @Test fun portalReconnectPromptsOnlyForLoginAndResumesTheFailedSection() = runTest {
@@ -753,6 +987,10 @@ class DevicePortalTest {
             assertEquals(saved.timetable, f.controller.state.value.timetable)
             assertNull(f.controller.state.value.portal.cumulative_grades)
 
+            publish(profile.copy(grade_distribution = saved.grade_distribution))
+            assertEquals(saved.grade_distribution, f.controller.state.value.portal.grade_distribution)
+            assertNull(f.controller.state.value.portal.cumulative_grades)
+
             publish(profile.copy(cumulative_grades = saved.cumulative_grades))
             assertEquals(saved.cumulative_grades, f.controller.state.value.portal.cumulative_grades)
             assertNull(f.controller.state.value.portal.graduation_credits)
@@ -772,6 +1010,30 @@ class DevicePortalTest {
             assertEquals(boards, f.controller.state.value.portalBoards)
             assertEquals(saved.portal(), f.controller.state.value.portal)
             assertNull(f.controller.state.value.manualAcademicSyncStage)
+        } finally { f.controller.close(); Dispatchers.resetMain() }
+    }
+
+    @Test fun firstLoginSavesAcademicDataWhileCanvasTokenVerificationIsPending() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val f = Fixture(serverUrl = "", enableCanvasTokens = true)
+        try {
+            val canvas = CompletableDeferred<Unit>()
+            f.native.canvasGate = canvas
+            f.login()
+            runCurrent()
+            val academic = snapshot().copy(lms = null)
+            assertTrue(f.controller.state.value.authenticated)
+            assertNull(f.native.canvas)
+            assertNotNull(f.native.publishPartial).invoke(academic)
+            assertEquals(academic.timetable, f.native.value?.timetable)
+            assertEquals(academic.portal(), f.controller.state.value.portal)
+            assertTrue(f.controller.state.value.courses.isEmpty())
+
+            canvas.complete(Unit)
+            f.native.pending.complete(snapshot())
+            runCurrent()
+            assertNotNull(f.native.canvas)
+            assertEquals(snapshot().lms?.courses, f.controller.state.value.courses)
         } finally { f.controller.close(); Dispatchers.resetMain() }
     }
 
@@ -812,6 +1074,138 @@ class DevicePortalTest {
         } finally { f.controller.close(); Dispatchers.resetMain() }
     }
 
+    @Test fun switchingTabsKeepsInboxReadsAndRefreshesCoursesWithoutWaiting() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val f = Fixture(cached = snapshot(), offline = true)
+        try {
+            f.controller.selectLmsTab("inbox")
+            val pageView = async { f.controller.loadLmsInbox(null) }
+            val conversationView = async { f.controller.loadLmsConversation(21) }
+            runCurrent()
+            assertEquals(1, f.native.inboxReads)
+            pageView.cancel()
+            conversationView.cancel()
+
+            f.controller.selectLmsTab("courses")
+            f.controller.refreshLmsCourses()
+            runCurrent()
+            assertEquals(1, f.native.courseRefreshes)
+            assertEquals(0, f.native.inboxSaves)
+            assertEquals(0, f.native.conversationSaves)
+            assertTrue(f.controller.state.value.lmsInboxRefreshing)
+
+            val reopenedInbox = async { f.controller.loadLmsInbox(null) }
+            runCurrent()
+            assertEquals(1, f.native.inboxReads)
+            val page = LmsInboxPage(emptyList())
+            f.native.inboxResponse.complete(page)
+            f.native.conversationResponse.complete(LmsInboxConversation("대화", emptyList()))
+            runCurrent()
+            assertEquals(page, reopenedInbox.await())
+            assertEquals(1, f.native.inboxSaves)
+            assertEquals(1, f.native.conversationSaves)
+            assertFalse(f.controller.state.value.lmsInboxRefreshing)
+        } finally {
+            f.controller.close()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test fun returningFromInboxDetailWaitsOneMinuteAndSharesAnInProgressListRead() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val time = TestTimeSource()
+        val f = Fixture(cached = snapshot(), offline = true, inboxTimeSource = time)
+        try {
+            val page = LmsInboxPage(emptyList())
+            f.native.inboxResponse.complete(page)
+            assertEquals(page, f.controller.loadLmsInbox(null))
+            time += 59_999.milliseconds
+            assertNull(f.controller.loadLmsInboxAfterDetail())
+            assertEquals(1, f.native.inboxReads)
+
+            f.native.inboxResponse = CompletableDeferred()
+            val fresh = async { f.controller.loadLmsInbox(null) }
+            runCurrent()
+            val returning = async { f.controller.loadLmsInboxAfterDetail() }
+            runCurrent()
+            assertEquals(2, f.native.inboxReads)
+            assertFalse(returning.isCompleted)
+            f.native.inboxResponse.complete(page)
+            assertEquals(page, fresh.await())
+            assertEquals(page, returning.await())
+            assertNull(f.controller.loadLmsInboxAfterDetail())
+
+            time += 60_000.milliseconds
+            assertEquals(page, f.controller.loadLmsInboxAfterDetail())
+            assertEquals(3, f.native.inboxReads)
+        } finally { f.controller.close(); Dispatchers.resetMain() }
+    }
+
+    @Test fun pullsDuringTheSameRefreshRunOnceAndDoNotBlockOtherCourses() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val f = Fixture(cached = snapshot(), offline = true)
+        val first: LmsRefreshTarget = LmsRefreshTarget.Announcements(7)
+        val other: LmsRefreshTarget = LmsRefreshTarget.Announcements(8)
+        try {
+            val state = f.controller.state.value
+            val student = requireNotNull(state.profile?.student_id)
+            val server = f.controller.serverUrl
+            val requests = mutableListOf<LmsRefreshTarget>()
+            fun pull(target: LmsRefreshTarget) = f.controller.requestPullRefresh(
+                target,
+                refreshing = { target in it.lmsBackgroundReadTargets },
+            ) { requests += target }
+
+            f.controller.setLmsBackgroundReadTargets(server, student, setOf(first))
+            assertTrue(pull(first))
+            assertTrue(pull(first))
+            assertFalse(pull(other))
+            runCurrent()
+            assertEquals(listOf(other), requests)
+
+            f.controller.setLmsBackgroundReadTargets(server, student, emptySet())
+            assertTrue(pull(first))
+            runCurrent()
+            assertEquals(listOf(other, first), requests)
+            assertFalse(pull(first))
+            assertEquals(listOf(other, first, first), requests)
+        } finally {
+            f.controller.close()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test fun aCourseTabShowsSavedAnnouncementsAndOnlyRefreshesFreshResultsOnDemand() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val f = Fixture(cached = snapshot(), offline = true)
+        try {
+            val notices = listOf(LmsCourseAnnouncement(1, "저장한 공지", null, "https://knulms.kongju.ac.kr"))
+            val recent = CourseListObservation(Clock.System.now().toEpochMilliseconds())
+            f.native.cachedNotices = CourseListSnapshot(notices, recent)
+            f.controller.loadLmsAnnouncements(7)
+            runCurrent()
+            assertEquals(notices, f.controller.state.value.lmsCourseAnnouncements[7])
+            assertEquals(0, f.native.announcementReads)
+
+            val failure = CompletableDeferred<List<LmsCourseAnnouncement>>()
+            f.native.announcementResponse = failure
+            f.controller.loadLmsAnnouncements(7, refresh = true)
+            runCurrent()
+            assertEquals(1, f.native.announcementReads)
+            assertEquals(notices, f.controller.state.value.lmsCourseAnnouncements[7])
+            failure.completeExceptionally(IllegalStateException("학교 연결 실패"))
+            runCurrent()
+            assertEquals(notices, f.controller.state.value.lmsCourseAnnouncements[7])
+
+            f.native.cachedNotices = CourseListSnapshot(notices, recent.copy(checkedAt = recent.checkedAt - 900_000))
+            f.native.announcementResponse = CompletableDeferred(emptyList())
+            f.controller.loadLmsAnnouncements(7)
+            runCurrent()
+            assertEquals(2, f.native.announcementReads)
+            assertEquals(emptyList(), f.controller.state.value.lmsCourseAnnouncements[7])
+        } finally { f.controller.close(); Dispatchers.resetMain() }
+    }
+
     @Test fun appRestartRestoresSchoolLoginWithoutKnuTokenAndRenewsRejectedServerToken() = runTest {
         Dispatchers.setMain(StandardTestDispatcher(testScheduler))
         val saved = snapshot()
@@ -832,6 +1226,250 @@ class DevicePortalTest {
             assertEquals(saved.portal(), expired.controller.state.value.portal)
             assertEquals(0, expired.native.authentications)
         } finally { restored.controller.close(); expired.controller.close(); Dispatchers.resetMain() }
+    }
+
+    private fun timetable(term: TimetableTerm, rows: String = """[["교시","월요일"]]""") = Json.parseToJsonElement(
+        """[{"rows":$rows,"term":{"year":${term.year},"semester":${term.semester}}}]""",
+    )
+
+    @Test fun selectingAnotherTimetableKeepsTheCanonicalCacheAndIgnoresTheCancelledLookup() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val default = TimetableTerm(2026, 2)
+        val older = TimetableTerm(2025, 2)
+        val selected = TimetableTerm(2026, 3)
+        val saved = snapshot().copy(timetable = timetable(default))
+        val f = Fixture(cached = saved, serverUrl = "")
+        try {
+            f.native.supportsTimetableTermLookup = true
+            val olderResult = CompletableDeferred<JsonElement>()
+            val selectedResult = CompletableDeferred<JsonElement>()
+            f.native.timetableLookups.putAll(mapOf(older to olderResult, selected to selectedResult))
+            f.controller.setForeground(true)
+            runCurrent()
+
+            f.controller.lookupTimetable(older)
+            runCurrent()
+            f.controller.lookupTimetable(selected)
+            runCurrent()
+            olderResult.complete(timetable(older))
+            selectedResult.complete(timetable(selected))
+            runCurrent()
+            assertEquals(timetable(selected), f.controller.state.value.timetableLookup?.data)
+            assertEquals(mapOf((saved.student_id to selected) to timetable(selected)), f.native.savedTimetables)
+            assertEquals(saved.timetable, f.controller.state.value.timetable)
+            assertEquals(saved, f.native.value)
+            assertTrue(f.uploads().isEmpty())
+
+            f.controller.showDefaultTimetable()
+            assertNull(f.controller.state.value.timetableLookup)
+            assertEquals(default, f.controller.state.value.timetable.timetableTerm())
+        } finally { f.controller.close(); Dispatchers.resetMain() }
+    }
+
+    @Test fun previouslyViewedSemestersOpenOfflineAfterRestartAndFailedRefreshKeepsTheCache() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val default = TimetableTerm(2026, 2)
+        val older = TimetableTerm(2025, 2)
+        val summer = TimetableTerm(2026, 3)
+        val priorClasses = timetable(older, """[["교시","월요일"],["1교시","저장된 수업"]]""")
+        val emptySummer = timetable(summer)
+        val saved = snapshot().copy(timetable = timetable(default))
+        val original = Fixture(cached = saved, serverUrl = "")
+        val restarted = Fixture(cached = saved, offline = true, serverUrl = "")
+        try {
+            original.native.supportsTimetableTermLookup = true
+            original.native.timetableLookups[older] = CompletableDeferred(priorClasses)
+            original.native.timetableLookups[summer] = CompletableDeferred(emptySummer)
+            original.controller.setForeground(true)
+            runCurrent()
+            assertTrue(original.native.timetableReads.isEmpty())
+
+            original.controller.lookupTimetable(older)
+            runCurrent()
+            original.controller.lookupTimetable(summer)
+            runCurrent()
+            assertEquals(listOf(older, summer), original.native.timetableReads)
+
+            restarted.native.supportsTimetableTermLookup = true
+            restarted.native.savedTimetables.putAll(original.native.savedTimetables)
+            restarted.controller.setForeground(true)
+            runCurrent()
+            assertEquals(timetable(default), restarted.controller.state.value.timetable)
+            assertNull(restarted.controller.state.value.timetableLookup)
+
+            restarted.controller.lookupTimetable(older)
+            runCurrent()
+            assertEquals(priorClasses, restarted.controller.state.value.timetableLookup?.data)
+            restarted.controller.lookupTimetable(summer)
+            runCurrent()
+            assertEquals(emptySummer, restarted.controller.state.value.timetableLookup?.data)
+            assertFalse(assertNotNull(restarted.controller.state.value.timetableLookup).loading)
+            assertTrue(restarted.native.timetableReads.isEmpty())
+
+            restarted.native.timetableLookups[older] = CompletableDeferred<JsonElement>().apply {
+                completeExceptionally(IllegalArgumentException("학교 네트워크에 연결하지 못했습니다."))
+            }
+            restarted.controller.lookupTimetable(older, refresh = true)
+            runCurrent()
+            assertEquals(listOf(older), restarted.native.timetableReads)
+            val failedRefresh = assertNotNull(restarted.controller.state.value.timetableLookup)
+            assertEquals(priorClasses, failedRefresh.data)
+            assertNotNull(failedRefresh.error)
+            assertEquals(priorClasses, restarted.native.savedTimetables[saved.student_id to older])
+            assertEquals(saved, restarted.native.value)
+            assertTrue(restarted.uploads().isEmpty())
+        } finally {
+            original.controller.close()
+            restarted.controller.close()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test fun reopeningWithOnlyLmsDataResumesAcademicSyncWithoutKnuServer() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val school = snapshot()
+        val lmsOnly = DevicePortalData(school.student_id, "", "", 0, synced_at = school.synced_at, lms = school.lms)
+        val f = Fixture(cached = lmsOnly, enableCanvasTokens = true, serverUrl = "")
+        try {
+            f.controller.setForeground(true)
+            runCurrent()
+            assertEquals(1, f.native.calls)
+
+            f.controller.setForeground(false)
+            f.controller.setForeground(true)
+            runCurrent()
+            assertEquals(1, f.native.calls)
+
+            f.native.pending.complete(school.copy(lms = null))
+            runCurrent()
+            val restored = f.controller.state.value
+            assertEquals(school.name, restored.profile?.name)
+            assertEquals(school.timetable, restored.timetable)
+            assertEquals(school.portal(), restored.portal)
+            assertEquals(school.lms?.tasks, restored.tasks)
+            assertTrue(f.requests.isEmpty())
+
+            f.controller.setForeground(false)
+            f.controller.setForeground(true)
+            runCurrent()
+            assertEquals(1, f.native.calls)
+        } finally { f.controller.close(); Dispatchers.resetMain() }
+    }
+
+    @Test fun reopeningStartsMissingLmsImmediatelyWithoutRereadingAcademics() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val saved = snapshot().copy(lms = null)
+        val f = Fixture(cached = saved, serverUrl = "")
+        try {
+            f.controller.setForeground(true)
+            runCurrent()
+            assertEquals(listOf(emptySet<AcademicField>() to true), f.native.recoveries)
+            assertEquals(saved.portal(), f.controller.state.value.portal)
+            f.native.pending.complete(snapshot().copy(timetable = null, graduation_credits = null))
+            runCurrent()
+            assertEquals(saved.timetable, f.native.value?.timetable)
+            assertEquals(saved.graduation_credits, f.native.value?.graduation_credits)
+            assertEquals(snapshot().lms?.courses, f.controller.state.value.courses)
+        } finally { f.controller.close(); Dispatchers.resetMain() }
+    }
+
+    @Test fun restoredNetworkRetriesOnlyMissingGradeEvenWhenTheOldRequestIsStillRunning() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val saved = snapshot().copy(cumulative_grades = null)
+        val f = Fixture(cached = saved, serverUrl = "")
+        try {
+            val interrupted = f.native.pending
+            f.controller.setForeground(true)
+            runCurrent()
+            val missing = setOf(AcademicField.CumulativeGrades) to false
+            assertEquals(listOf(missing), f.native.recoveries)
+
+            f.controller.schoolNetworkRestored()
+            f.native.pending = CompletableDeferred()
+            interrupted.completeExceptionally(IllegalArgumentException("네트워크 연결이 중단됐습니다."))
+            runCurrent()
+            assertEquals(listOf(missing, missing), f.native.recoveries)
+            assertEquals(saved.timetable, f.controller.state.value.timetable)
+            assertEquals(saved.grade_distribution, f.controller.state.value.portal.grade_distribution)
+            assertEquals(saved.lms?.courses, f.controller.state.value.courses)
+
+            f.native.pending.complete(snapshot().copy(grade_distribution = null))
+            runCurrent()
+            assertEquals(snapshot().cumulative_grades, f.controller.state.value.portal.cumulative_grades)
+            f.controller.schoolNetworkRestored()
+            runCurrent()
+            assertEquals(listOf(missing, missing), f.native.recoveries)
+        } finally { f.controller.close(); Dispatchers.resetMain() }
+    }
+
+    @Test fun recoveryUsesFreshServerFieldsAndReadsOnlyStaleServerFieldsFromSchool() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val saved = snapshot().copy(grade_distribution = null, cumulative_grades = null)
+        val f = Fixture(cached = saved, loggedIn = true)
+        val now = Clock.System.now()
+        val fresh = buildJsonObject { put("summary", "최근 서버 자료") }
+        val stale = buildJsonObject { put("grids", "이전 서버 자료") }
+        f.profile = f.profile.copy(academic_sync = true)
+        f.remoteAcademic = AcademicSnapshot(AcademicValues(grade_distribution = fresh, cumulative_grades = stale),
+            mapOf(AcademicField.GradeDistribution to (now - 1.days / 2).toEpochMilliseconds(),
+                AcademicField.CumulativeGrades to (now - 2.days).toEpochMilliseconds()))
+        try {
+            f.controller.setForeground(true)
+            runCurrent()
+            assertEquals(listOf(setOf(AcademicField.CumulativeGrades) to false), f.native.recoveries)
+            assertEquals(fresh, f.controller.state.value.portal.grade_distribution)
+            assertEquals(stale, f.controller.state.value.portal.cumulative_grades)
+
+            val latest = buildJsonObject { put("grids", "학교에서 다시 조회한 자료") }
+            f.native.pending.complete(snapshot().copy(grade_distribution = null, cumulative_grades = latest,
+                academic_observations = mapOf(AcademicField.CumulativeGrades to
+                    AcademicObservation(now.toEpochMilliseconds(), pending = true))))
+            runCurrent()
+            assertEquals(fresh, f.controller.state.value.portal.grade_distribution)
+            assertEquals(latest, f.controller.state.value.portal.cumulative_grades)
+            val uploaded = f.requests.first { (path, body) -> path == "/api/me/academic" && body != null }.second!!
+            assertEquals(setOf("cumulative_grades"), uploaded.getValue("values").jsonObject.keys)
+        } finally { f.controller.close(); Dispatchers.resetMain() }
+    }
+
+    @Test fun reconnectUploadsOfflineChangesAndPullsLiveAndMissedServerChanges() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val original = snapshot().copy(academic_observations =
+            mapOf(AcademicField.GraduationCredits to AcademicObservation(100, pending = true)))
+        val accepted = AcademicSnapshot(AcademicValues(graduation_credits = original.graduation_credits),
+            mapOf(AcademicField.GraduationCredits to 100), setOf(AcademicField.GraduationCredits))
+        val f = Fixture(cached = original, loggedIn = true, offline = true)
+        f.profile = f.profile.copy(academic_sync = true)
+        f.remoteAcademic = accepted
+        try {
+            f.controller.setForeground(true)
+            runCurrent()
+            assertNotNull(f.native.value?.pendingAcademicUpload())
+
+            f.offline = false
+            advanceTimeBy(5000)
+            runCurrent()
+            assertNull(f.native.value?.pendingAcademicUpload())
+            assertEquals(1, f.requests.count { (path, body) -> path == "/api/me/academic" && body != null })
+            assertEquals(1, f.academicStreams.size, f.requests.map { it.first }.toString())
+
+            val live = buildJsonObject { put("총학점", "21") }
+            f.remoteAcademic = AcademicSnapshot(AcademicValues(graduation_credits = live),
+                mapOf(AcademicField.GraduationCredits to 200))
+            f.academicStreams.single().writeStringUtf8("data: changed\n\n")
+            runCurrent()
+            assertEquals(live, f.controller.state.value.portal.graduation_credits)
+
+            f.controller.setForeground(false)
+            runCurrent()
+            val missed = buildJsonObject { put("총학점", "24") }
+            f.remoteAcademic = AcademicSnapshot(AcademicValues(graduation_credits = missed),
+                mapOf(AcademicField.GraduationCredits to 300))
+            f.controller.setForeground(true)
+            runCurrent()
+            assertEquals(missed, f.controller.state.value.portal.graduation_credits)
+            assertEquals(1, f.requests.count { (path, body) -> path == "/api/me/academic" && body != null })
+        } finally { f.controller.close(); Dispatchers.resetMain() }
     }
 
     @Test fun failedServerUploadKeepsLocalSnapshotAndRetriesOnRefresh() = runTest {

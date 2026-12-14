@@ -24,6 +24,7 @@ import kotlinx.coroutines.sync.withLock
 internal class SchoolLmsPlayerView(
     private val activity: ComponentActivity,
     private val request: LmsPageRequest,
+    private val filePicker: LmsFilePicker,
     private val inlineMode: Boolean,
     private val onClosed: () -> Unit,
     private val onFullscreenChanged: (Boolean) -> Unit = {},
@@ -42,6 +43,7 @@ internal class SchoolLmsPlayerView(
     private lateinit var origin: TextView
     private lateinit var error: TextView
     private lateinit var loading: LinearLayout
+    private lateinit var loadingLabel: TextView
     private val pages = mutableListOf<WebView>()
     private val requests = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var launchJob: Job? = null
@@ -53,6 +55,9 @@ internal class SchoolLmsPlayerView(
     private val courseId = request.courseId
     private var moduleItemId: String? = null
     private val sourceUrl = request.url
+    private var openingCanvasPage = false
+    private var canvasReconnectAttempted = false
+    private val loadingMessage = if (request.isVideo) "학교 플레이어 연결 중…" else "학교 자료 불러오는 중…"
     private var fullscreen: View? = null
     private var fullscreenCallback: WebChromeClient.CustomViewCallback? = null
     private var pageFullscreen = false
@@ -74,8 +79,7 @@ internal class SchoolLmsPlayerView(
         val id = courseId
         val uri = Uri.parse(sourceUrl)
         val student = AndroidAcademicStore(activity).read(AndroidSessionStore(activity).serverUrl)?.student_id
-        val valid = id > 0 && https(sourceUrl) && uri.host == "knulms.kongju.ac.kr" &&
-            (uri.path == "/courses/$id" || uri.path?.startsWith("/courses/$id/") == true) && student != null
+        val valid = SchoolPlayerUi.isCanvasCoursePage(uri, id) && student != null
         moduleItemId = Regex("^/courses/$id/modules/items/([1-9][0-9]*)/?$")
             .matchEntire(uri.path.orEmpty())?.groupValues?.get(1)
         root = FrameLayout(activity).apply { setBackgroundColor(Color.WHITE) }
@@ -118,20 +122,18 @@ internal class SchoolLmsPlayerView(
             setBackgroundColor(Color.WHITE); isClickable = true
             visibility = if (showLoadingOverlay) View.VISIBLE else View.GONE
             addView(ProgressBar(activity), LinearLayout.LayoutParams(dp(32), dp(32)))
-            addView(TextView(activity).apply {
-                text = if (request.isVideo) "학교 플레이어 연결 중…" else "학교 자료 불러오는 중…"
+            loadingLabel = TextView(activity).apply {
+                text = loadingMessage
                 textSize = 14f; gravity = android.view.Gravity.CENTER
                 setTextColor(Color.rgb(101, 116, 139)); setPadding(0, dp(14), 0, 0)
-            })
+            }
+            addView(loadingLabel)
         }
         pageHost.addView(loading, FrameLayout.LayoutParams(-1, -1))
         speedHoldBadge = TextView(activity).apply {
-            text = "⏩ 2배속"; textSize = 14f; setTextColor(Color.WHITE)
+            text = "2배속"; textSize = 14f; setTextColor(Color.WHITE)
             gravity = android.view.Gravity.CENTER
-            setPadding(dp(16), dp(8), dp(16), dp(8))
-            background = android.graphics.drawable.GradientDrawable().apply {
-                setColor(Color.argb(205, 20, 25, 32)); cornerRadius = dp(20).toFloat()
-            }
+            setShadowLayer(dp(2).toFloat(), 0f, dp(1).toFloat(), Color.BLACK)
             visibility = View.GONE; importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
         root.addView(speedHoldBadge, FrameLayout.LayoutParams(-2, -2, android.view.Gravity.TOP or android.view.Gravity.CENTER_HORIZONTAL).apply {
@@ -164,8 +166,11 @@ internal class SchoolLmsPlayerView(
             }
             insets
         }
-        if (!valid) showLaunchError("강의 실행 정보를 확인하지 못했습니다.")
-        else if (directPlayer) launchPlayer() else createPage().loadUrl(sourceUrl)
+        when {
+            !valid -> showLaunchError("강의 실행 정보를 확인하지 못했습니다.")
+            directPlayer -> launchPlayer()
+            else -> openCanvasPage()
+        }
     }
 
     private fun launchPlayer() {
@@ -192,7 +197,7 @@ internal class SchoolLmsPlayerView(
                 val launchUrl = withTimeout(60000) {
                     SchoolSyncCoordinator.mutex.withLock {
                         withContext(Dispatchers.IO) {
-                            val reader = AndroidLmsReader()
+                            val reader = schoolCanvasReader(activity, student)
                             try { reader.playerLaunch(student, courseId, itemId) }
                             finally { reader.close() }
                         }
@@ -217,8 +222,75 @@ internal class SchoolLmsPlayerView(
         }
     }
 
+    private fun openCanvasPage() {
+        if (launchJob?.isActive == true) return
+        if (!SchoolPlayerUi.isCanvasCoursePage(Uri.parse(sourceUrl), courseId)) {
+            showLaunchError("강의 실행 정보를 확인하지 못했습니다.")
+            return
+        }
+        openingCanvasPage = true
+        canvasReconnectAttempted = false
+        error.visibility = View.GONE
+        loadingLabel.text = loadingMessage
+        destroyPages()
+        if (CookieManager.getInstance().getCookie(sourceUrl).isNullOrBlank()) reconnectCanvasPage()
+        else createPage().loadUrl(sourceUrl)
+    }
+
+    private fun interceptCanvasLogin(view: WebView, url: Uri): Boolean {
+        if (view !== current || !openingCanvasPage || !SchoolPlayerUi.isCanvasLogin(url)) return false
+        reconnectCanvasPage()
+        return true
+    }
+
+    private fun reconnectCanvasPage() {
+        if (launchJob?.isActive == true) return
+        current?.apply { visibility = View.GONE; stopLoading() }
+        val session = AndroidSessionStore(activity)
+        val server = session.serverUrl
+        val store = AndroidAcademicStore(activity)
+        val student = store.read(server)?.student_id
+        val retryMessage = "학교 LMS에 자동으로 다시 연결하지 못했습니다."
+        if (student == null || canvasReconnectAttempted) {
+            showLaunchError(retryMessage)
+            return
+        }
+
+        canvasReconnectAttempted = true
+        error.visibility = View.GONE
+        loadingLabel.text = "학교 LMS 다시 연결 중…"
+        loading.visibility = View.VISIBLE
+        loading.bringToFront()
+        launchJob = requests.launch {
+            try {
+                val restored = withTimeoutOrNull(120_000) {
+                    val context = activity.applicationContext
+                    val password = AndroidSchoolCredentials(context).read(server, student)
+                    reconnectSchoolLms(context, server, student, password, reuseVerifiedSession = true)
+                }
+                if (activity.isFinishing || activity.isDestroyed || destroyed) return@launch
+                if (session.serverUrl != server || store.read(server)?.student_id != student) { onClosed(); return@launch }
+                if (restored != true) {
+                    showLaunchError(retryMessage)
+                    return@launch
+                }
+                loadingLabel.text = loadingMessage
+                destroyPages()
+                createPage().loadUrl(sourceUrl)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                showLaunchError(retryMessage)
+            }
+        }
+    }
+
     private fun retryPage() {
-        if (directPlayer) launchPlayer() else current?.reload()
+        when {
+            directPlayer -> launchPlayer()
+            openingCanvasPage || current == null -> openCanvasPage()
+            else -> current?.reload()
+        }
     }
 
     private fun showLaunchError(message: String) {
@@ -239,7 +311,7 @@ internal class SchoolLmsPlayerView(
         error.visibility = View.VISIBLE
     }
 
-    private fun createPage(): WebView {
+    private fun createPage(openerUrl: String? = null): WebView {
         speedHoldBadge.visibility = View.GONE
         val web = if (inlineMode) {
             object : WebView(activity) {
@@ -298,13 +370,13 @@ internal class SchoolLmsPlayerView(
         CookieManager.getInstance().apply { setAcceptCookie(true); setAcceptThirdPartyCookies(web, true) }
         val userAgent = web.settings.userAgentString
         val gestures = playerGestures
-        // Cosmetic feedback only. No credentials, URLs, playback controls or
-        // other native capabilities are exposed to web content.
+        // Show the hold badge and keep an active player gesture out of the inline page's scroll.
         web.addJavascriptInterface(object {
             @JavascriptInterface
             fun setSpeedHold(active: Boolean) {
                 web.post {
                     if (web === current && !activity.isFinishing && !activity.isDestroyed && !destroyed) {
+                        if (inlineMode && !isFullscreen) web.parent?.requestDisallowInterceptTouchEvent(active)
                         speedHoldBadge.visibility = if (active) View.VISIBLE else View.GONE
                         if (active) { speedHoldBadge.bringToFront(); exitFullscreen.bringToFront() }
                     }
@@ -316,6 +388,7 @@ internal class SchoolLmsPlayerView(
                 SchoolPlayerUi.resourceResponse(request, userAgent, gestures) ?: super.shouldInterceptRequest(view, request)
 
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                if (request.isForMainFrame && !request.hasGesture() && interceptCanvasLogin(view, request.url)) return true
                 if (https(request.url.toString())) return false
                 if (request.url.toString() == "about:blank") return false
                 if (request.isForMainFrame && request.hasGesture() && request.url.scheme in listOf("mailto", "tel"))
@@ -323,6 +396,8 @@ internal class SchoolLmsPlayerView(
                 return true
             }
             override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
+                filePicker.cancel(view)
+                if (interceptCanvasLogin(view, Uri.parse(url.orEmpty()))) return
                 if (view === current) {
                     error.visibility = View.GONE; progress.isIndeterminate = false; progress.visibility = View.VISIBLE
                     origin.text = Uri.parse(url.orEmpty()).host.orEmpty()
@@ -330,18 +405,37 @@ internal class SchoolLmsPlayerView(
                 }
             }
             override fun onPageFinished(view: WebView, url: String?) {
+                if (openingCanvasPage && view === current) {
+                    val finishedUrl = Uri.parse(url.orEmpty())
+                    if (view.visibility != View.VISIBLE || interceptCanvasLogin(view, finishedUrl)) return
+                    if (SchoolPlayerUi.isCanvasCoursePage(finishedUrl, courseId)) openingCanvasPage = false
+                }
                 CookieManager.getInstance().flush()
                 view.evaluateJavascript(SchoolPlayerUi.pageUi(directPlayer, fitInlineWidth), null)
                 if (view === current) loading.visibility = View.GONE
             }
             override fun onReceivedError(view: WebView, request: WebResourceRequest, detail: WebResourceError) {
-                if (request.isForMainFrame && view === current)
+                if (request.isForMainFrame && view === current && view.visibility == View.VISIBLE)
                     showLaunchError("학교 페이지를 불러오지 못했습니다. 연결 상태를 확인하고 다시 연결해주세요.")
             }
             override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, response: WebResourceResponse) {
-                if (request.isForMainFrame && view === current)
+                if (!request.isForMainFrame || view !== current || view.visibility != View.VISIBLE) return
+                if (openingCanvasPage && response.statusCode == 401) reconnectCanvasPage()
+                else
                     showLaunchError("학교 페이지를 불러오지 못했습니다 (${response.statusCode}). 다시 연결해주세요.")
             }
+        }
+        web.setDownloadListener { url, agent, disposition, mimeType, _ ->
+            if (destroyed || web !== current || activity.isFinishing || activity.isDestroyed) return@setDownloadListener
+            val pageUrl = web.url?.takeUnless { it == "about:blank" } ?: openerUrl
+            val queued = runCatching {
+                LmsAttachmentDownload.enqueue(activity, pageUrl, url, agent, disposition, mimeType)
+            }.getOrDefault(false)
+            if (pages.size > 1 && (web.url.isNullOrBlank() || web.url == "about:blank")) removePage(web)
+            loading.visibility = View.GONE
+            progress.visibility = View.INVISIBLE
+            val message = if (queued) "첨부파일 다운로드를 시작했습니다." else "첨부파일 다운로드를 시작하지 못했습니다."
+            Toast.makeText(activity, message, Toast.LENGTH_SHORT).show()
         }
         web.webChromeClient = object : WebChromeClient() {
             override fun onConsoleMessage(message: ConsoleMessage): Boolean {
@@ -359,12 +453,20 @@ internal class SchoolLmsPlayerView(
             }
             override fun onCreateWindow(view: WebView, dialog: Boolean, gesture: Boolean, message: Message): Boolean {
                 if (pages.size >= 5 || !https(view.url)) return false
-                val child = createPage()
+                val child = createPage(view.url)
                 (message.obj as WebView.WebViewTransport).webView = child
                 message.sendToTarget()
                 return true
             }
             override fun onCloseWindow(window: WebView) { if (pages.size > 1) removePage(window) }
+            override fun onShowFileChooser(view: WebView, callback: ValueCallback<Array<Uri>>, params: FileChooserParams): Boolean {
+                val url = view.url
+                if (!destroyed && view === current && view.isShown && https(url) &&
+                    Uri.parse(url).host == "knulms.kongju.ac.kr"
+                ) filePicker.open(view, params, callback)
+                else callback.onReceiveValue(null)
+                return true
+            }
             override fun onShowCustomView(view: View, callback: CustomViewCallback) = showFullscreen(view, callback)
             override fun onHideCustomView() = hideFullscreen()
         }
@@ -375,6 +477,7 @@ internal class SchoolLmsPlayerView(
         return web
     }
     private fun removePage(web: WebView) {
+        filePicker.cancel(web)
         speedHoldBadge.visibility = View.GONE
         leaveFullscreen()
         pageHost.removeView(web); pages.remove(web); web.stopLoading(); web.destroy()
@@ -492,7 +595,12 @@ internal class SchoolLmsPlayerView(
     }
     private fun destroyPages() {
         if (::speedHoldBadge.isInitialized) speedHoldBadge.visibility = View.GONE
-        pages.toList().forEach { pageHost.removeView(it); it.stopLoading(); it.destroy() }
+        pages.toList().forEach {
+            filePicker.cancel(it)
+            pageHost.removeView(it)
+            it.stopLoading()
+            it.destroy()
+        }
         pages.clear()
     }
 }

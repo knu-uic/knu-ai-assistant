@@ -1,3 +1,5 @@
+from datetime import date
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -75,14 +77,20 @@ def test_home_uses_etag_before_loading_candidates(monkeypatch):
     _patch(monkeypatch, account={"student_id": "202200123"}, user={"major": "컴퓨터공학과"})
     me_mod._cached_home_revision.cache_clear()
     monkeypatch.setattr(me_mod, "home_notice_revision", lambda major, hidden: "4:2026-11-24T17:17:58+09:00:65")
+    today = date(2026, 12, 9)
+    monkeypatch.setattr(me_mod, "notice_today", lambda: today)
     calls = []
-    monkeypatch.setattr(me_mod, "get_documents", lambda **kwargs: calls.append(kwargs) or [])
+    row = ("https://example.test/notice", "공지", "본문", today, None, today, "장학",
+           [], [], "code", "source", "notice", "컴퓨터공학과", "요약")
+    monkeypatch.setattr(me_mod, "get_documents", lambda **kwargs: calls.append(kwargs) or [row])
     headers = {"Authorization": f"Bearer {create_portal_access_token('202200123')}"}
 
     with TestClient(app) as client:
         first = client.get("/api/me/home", headers=headers)
         assert first.status_code == 200
         assert first.headers["etag"]
+        candidate, = first.json()["candidates"]
+        assert candidate["posted_at"] == candidate["end_date"] == today.isoformat()
         second = client.get("/api/me/home", headers={**headers, "If-None-Match": first.headers["etag"]})
 
     assert second.status_code == 304

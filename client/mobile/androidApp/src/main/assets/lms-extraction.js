@@ -62,35 +62,7 @@
         const url = new URL(value, base);
         return url.origin === base && !url.username && !url.password ? url.href : null;
     }
-    async function readCanvasTasks(courses, add) {
-        job.step = 'LMS 과제·일정 수집 중…';
-        const todos = await pages('/api/v1/users/self/todo?per_page=100');
-        for (const item of todos) {
-            const a = item.assignment || {};
-            const url = a.html_url || item.html_url;
-            add(a.id ? 'assignment:' + a.id : 'todo:' + (url || item.type || item.title), 'assignment', a.name || item.title,
-                item.course?.id || a.course_id, a.due_at, url, false, item.course?.name, a.unlock_at || a.created_at,
-                item.type === 'submitting' ? false : null);
-        }
-        const start = new Date(Date.now() - 7 * 86400000).toISOString();
-        const end = new Date(Date.now() + 45 * 86400000).toISOString();
-        const planner = await pages('/api/v1/planner/items?per_page=100&start_date=' + encodeURIComponent(start) + '&end_date=' + encodeURIComponent(end));
-        for (const item of planner) {
-            const type = String(item.plannable_type || '').toLowerCase();
-            const taskType = type === 'quiz' ? 'quiz' :
-                ['assignment', 'sub_assignment'].includes(type) ? 'assignment' :
-                type.includes('discussion') ? 'notice' : null;
-            if (!taskType) continue;
-            const p = item.plannable || {}, url = item.html_url || p.html_url;
-            const key = type === 'assignment' && item.plannable_id ? 'assignment:' + item.plannable_id : 'planner:' + (item.plannable_id || item.id || url || item.title);
-            const submissions = item.submissions;
-            const submitted = typeof submissions?.submitted === 'boolean' ? submissions.submitted :
-                submissions?.missing === true ? false : null;
-            add(key, taskType, item.title || p.title || p.name,
-                item.course_id || p.course_id, p.due_at || item.plannable_date || item.todo_date, url,
-                item.planner_override?.marked_complete || submitted || submissions?.excused,
-                item.context_name, p.posted_at || p.unlock_at || p.created_at, submitted);
-        }
+    async function readCanvasAnnouncements(courses, add) {
         const announcementStart = new Date(Date.now() - 14 * 86400000).toISOString().slice(0, 10);
         job.step = 'LMS 공지 수집 중…';
         async function readAnnouncements(courseIds) {
@@ -146,7 +118,7 @@
                 due_at: Number.isFinite(deadline) ? deadline : previous?.due_at ?? null,
                 is_submitted: submitted ?? previous?.is_submitted ?? null });
         }
-        if (!lecturesOnly) await readCanvasTasks(courses, add);
+        if (!lecturesOnly) await readCanvasAnnouncements(courses, add);
         const lectureDetailCourseIds = [];
         for (let index = 0; index < courses.length; index++) {
             const course = courses[index], id = course.course_id;

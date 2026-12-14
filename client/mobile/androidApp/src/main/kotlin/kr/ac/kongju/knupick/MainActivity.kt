@@ -3,7 +3,11 @@ package kr.ac.kongju.knupick
 import android.app.Application
 import android.Manifest
 import android.content.ActivityNotFoundException
+import android.app.Activity
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Bundle
 import android.os.Build
@@ -63,6 +67,7 @@ class PickViewModel(application: Application) : AndroidViewModel(application) {
     private val updates = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     val localNetwork = AndroidLocalNetworkAccess(application)
     val portal = AndroidPortalClient(application)
+    internal val personalCalendarStore = AndroidPersonalCalendarStore(application)
     internal val noticeAlerts = AndroidNoticeAlerts(application)
     private val client = HttpClient(OkHttp) {
         followRedirects = false // Never forward student credentials to a redirected server.
@@ -77,6 +82,29 @@ class PickViewModel(application: Application) : AndroidViewModel(application) {
     val controller = AppController(KnuApi(client, AndroidSessionStore(application)), allowLocalHttp = BuildConfig.DEBUG,
         devicePortal = portal, interestStore = AndroidInterestSettings(application), noticeAlertStore = noticeAlerts,
         contentCacheStore = AndroidContentCache(application), chatCacheStore = AndroidChatCache(application))
+    private val connectivity = application.getSystemService(ConnectivityManager::class.java)
+    private val schoolNetwork = object : ConnectivityManager.NetworkCallback() {
+        private var ready = connectivity.activeNetwork?.takeIf { network ->
+            connectivity.getNetworkCapabilities(network)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+        }
+
+        override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+            if (!capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+                if (ready == network) ready = null
+                return
+            }
+            if (ready != network) {
+                ready = network
+                updates.launch { controller.schoolNetworkRestored() }
+            }
+        }
+
+        override fun onLost(network: Network) {
+            if (ready == network) ready = null
+        }
+    }
+    private val schoolNetworkRegistered = runCatching { connectivity.registerDefaultNetworkCallback(schoolNetwork) }.isSuccess
+
     private var portalWarmup: Job? = null
     private var warmupAccount: Pair<String, String>? = null
 
@@ -129,6 +157,7 @@ class PickViewModel(application: Application) : AndroidViewModel(application) {
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(), emptyList())
 
         override fun markRead(key: String) = editNotificationHistory { notificationHistory.markRead(it, key) }
+        override fun markAllSeen() = editNotificationHistory(notificationHistory::markAllSeen)
         override fun dismiss(key: String) = editNotificationHistory { notificationHistory.dismiss(it, key) }
         override fun clear() = editNotificationHistory(notificationHistory::clear)
     }
@@ -210,6 +239,25 @@ class PickViewModel(application: Application) : AndroidViewModel(application) {
             AndroidAcademicStore.changes.collect { refreshLocal() }
         }
         updates.launch {
+            AndroidLmsInboxStore.backgroundChanges.collect { (server, student, listChanged, heads) ->
+                controller.lmsInboxCacheChanged(server, student, listChanged, heads)
+            }
+        }
+        updates.launch {
+            combine(controller.state, AndroidLmsBackground.inboxReads) { state, reads ->
+                state.authenticated && (controller.serverUrl to state.profile?.student_id) in reads
+            }.distinctUntilChanged().collect(controller::setLmsInboxBackgroundRefreshing)
+        }
+        updates.launch {
+            combine(controller.state, AndroidLmsBackground.lmsReads) { state, reads ->
+                val server = controller.serverUrl
+                val student = state.profile?.student_id?.takeIf { state.authenticated }
+                Triple(server, student, reads[server to student]?.keys.orEmpty())
+            }.distinctUntilChanged().collect { (server, student, targets) ->
+                controller.setLmsBackgroundReadTargets(server, student, targets)
+            }
+        }
+        updates.launch {
             var student = controller.state.value.profile?.student_id
             var server = controller.serverUrl
             var connected = false
@@ -230,7 +278,11 @@ class PickViewModel(application: Application) : AndroidViewModel(application) {
         val status = AndroidLmsBackground.status(getApplication())
         controller.refreshDeviceData(status.issue, status.syncFailed)
     }
-    override fun onCleared() { updates.cancel(); controller.close() }
+    override fun onCleared() {
+        if (schoolNetworkRegistered) connectivity.unregisterNetworkCallback(schoolNetwork)
+        updates.cancel()
+        controller.close()
+    }
 }
 
 class MainActivity : ComponentActivity() {
@@ -239,9 +291,48 @@ class MainActivity : ComponentActivity() {
     private var lmsNotificationsAllowed by mutableStateOf(false)
     private var started by mutableStateOf(false)
     private var chosenReport: CompletableDeferred<Uri?>? = null
+    private val lmsFilePicker = LmsFilePicker(this)
+    private var lmsDownloadDestination: CompletableDeferred<Uri?>? = null
+    private val lmsDownloadPicker = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        lmsDownloadDestination?.complete(result.data?.data?.takeIf { result.resultCode == Activity.RESULT_OK })
+    }
+
+    internal suspend fun chooseLmsDownloadDestination(name: String, mimeType: String): Uri? {
+        check(lmsDownloadDestination == null)
+        val result = CompletableDeferred<Uri?>()
+        lmsDownloadDestination = result
+        return try {
+            lmsDownloadPicker.launch(Intent(Intent.ACTION_CREATE_DOCUMENT)
+                .addCategory(Intent.CATEGORY_OPENABLE)
+                .setType(mimeType)
+                .putExtra(Intent.EXTRA_TITLE, name))
+            result.await()
+        } finally {
+            lmsDownloadDestination = null
+        }
+    }
+
     private val reportPicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         chosenReport?.complete(uri)
     }
+
+    private suspend fun pickDocument(): Uri? {
+        if (chosenReport != null) return null
+        val choice = CompletableDeferred<Uri?>()
+        chosenReport = choice
+        return try {
+            reportPicker.launch(arrayOf("*/*"))
+            choice.await()
+        } finally {
+            chosenReport = null
+        }
+    }
+
+    private suspend fun chooseAssignmentFile(): PortalReportFile? {
+        val uri = pickDocument() ?: return null
+        return withContext(Dispatchers.IO) { contentResolver.selectedDocument(uri) }
+    }
+
     private val boardActions by lazy { object : PortalBoardActions {
         override val status = pickViewModel.boardStatus
         override fun send(draft: PortalBoardDraft) = pickViewModel.sendBoard(draft)
@@ -250,14 +341,8 @@ class MainActivity : ComponentActivity() {
         override suspend fun refreshPosts(request: PortalBoardRequest) = pickViewModel.refreshPosts(request)
         override suspend fun loadQuestionReplies(target: PortalBoardTarget) = pickViewModel.loadQuestionReplies(target)
         override suspend fun chooseFile(): PortalReportFile? {
-            if (chosenReport != null) return null
-            val choice = CompletableDeferred<Uri?>()
-            chosenReport = choice
-            return try {
-                reportPicker.launch(arrayOf("*/*"))
-                val uri = choice.await() ?: return null
-                withContext(Dispatchers.IO) { contentResolver.reportFile(uri) }
-            } finally { chosenReport = null }
+            val uri = pickDocument() ?: return null
+            return withContext(Dispatchers.IO) { contentResolver.reportFile(uri) }
         }
     } }
     private val player = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -285,8 +370,9 @@ class MainActivity : ComponentActivity() {
             val appState by viewModel.controller.state.collectAsState()
             val portalAccount = appState.profile?.student_id?.takeIf { appState.authenticated }
                 ?.let { viewModel.controller.serverUrl to it }
-            LaunchedEffect(started, portalAccount) {
-                if (portalAccount == null) {
+            val recoveringSchool = appState.manualAcademicSyncKind == "all" || "all" in appState.queuedSchoolSyncKinds
+            LaunchedEffect(started, portalAccount, recoveringSchool) {
+                if (portalAccount == null || recoveringSchool) {
                     viewModel.prepareSchoolPortal(null)
                 } else if (started) {
                     // Let the first composed screen draw before creating the hidden WebView.
@@ -382,8 +468,10 @@ class MainActivity : ComponentActivity() {
             KnuApp(viewModel.controller, ::openUrl, schoolPortalConnection = portalConnection, notificationSettings = {
                 startActivity(notificationSettingsIntent())
             }, lmsPage = ::openLmsPage, lmsPlayer = { request, modifier, close ->
-                InlineLmsPlayer(this@MainActivity, request, modifier, close)
+                InlineLmsPlayer(this@MainActivity, request, lmsFilePicker, modifier, close)
             }, portalBoardActions = boardActions, recentNotificationHistory = viewModel.recentNotifications,
+                chooseLmsAssignmentFile = ::chooseAssignmentFile,
+                personalCalendarStore = viewModel.personalCalendarStore,
                 lmsAlertSettings = viewModel.lmsAlertSettings,
                 lmsBackgroundSettings = LmsBackgroundSettings(
                     unrestricted = lmsBatteryUnrestricted,

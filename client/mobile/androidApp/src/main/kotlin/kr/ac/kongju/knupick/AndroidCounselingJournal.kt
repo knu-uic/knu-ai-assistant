@@ -20,8 +20,10 @@ internal class AndroidCounselingJournal(context: Context, server: String, studen
     data class Entry(
         val id: String,
         val application: CounselingApplication,
-        val priorMatches: Int,
+        val priorMatches: Int? = null, // Old entries have a count without record identities.
         val submitted: Boolean = false,
+        val baseline: CounselingReceiptBaseline? = null,
+        val receiptKey: String? = null,
     ) {
         fun status() = if (submitted) "submitted" else "verification_required"
 
@@ -38,6 +40,33 @@ internal class AndroidCounselingJournal(context: Context, server: String, studen
         emptyList()
     }
 
+    fun entryFor(application: CounselingApplication): Entry? {
+        val requestedId = id(application)
+        val fingerprint = legacyId(application)
+        return entries().firstOrNull { entry ->
+            entry.id == requestedId ||
+                (legacyId(entry.application) == fingerprint && entry.knownAdvisorId == application.advisor_portal_id)
+        }
+    }
+
+    fun hasUnidentifiedDispatchFor(application: CounselingApplication): Boolean = application.advisor_portal_id != null &&
+        entries().any { it.knownAdvisorId == null && legacyId(it.application) == legacyId(application) }
+
+    fun hasPendingReceiptFor(application: CounselingApplication, advisorId: String): Boolean = entries().any { entry ->
+        val previous = entry.application
+        val knownAdvisor = entry.knownAdvisorId
+        val sameAdvisor = if (knownAdvisor != null) knownAdvisor == advisorId
+            else previous.advisor == application.advisor &&
+                (previous.advisor_department == null || application.advisor_department == null ||
+                    previous.advisor_department == application.advisor_department)
+        !entry.submitted && sameAdvisor && previous.mode == application.mode &&
+            previous.title == application.title && previous.content == application.content &&
+            (application.mode != "visit" ||
+                (previous.date == application.date && slotStart(previous.time) == slotStart(application.time)))
+    }
+
+    private val Entry.knownAdvisorId get() = baseline?.advisorId ?: application.advisor_portal_id
+
     fun dispatch(entry: Entry): Boolean {
         val previous = entries()
         if (previous.any { it.id == entry.id }) return false
@@ -45,8 +74,13 @@ internal class AndroidCounselingJournal(context: Context, server: String, studen
         return true
     }
 
-    fun markSubmitted(id: String) {
-        save(entries().map { if (it.id == id) it.copy(submitted = true) else it })
+    fun markSubmitted(id: String, receiptKey: String): Boolean {
+        val previous = entries()
+        val entry = previous.firstOrNull { it.id == id } ?: return false
+        if (previous.any { it.id != id && it.receiptKey == receiptKey }) return false
+        if (entry.submitted) return entry.receiptKey == receiptKey
+        save(previous.map { if (it.id == id) it.copy(submitted = true, receiptKey = receiptKey) else it })
+        return true
     }
 
     private fun save(entries: List<Entry>) {
@@ -63,12 +97,18 @@ internal class AndroidCounselingJournal(context: Context, server: String, studen
             date = value.date?.takeIf { value.mode == "visit" },
             time = value.time?.trim()?.replace(Regex("\\s*~\\s*"), " ~ ")?.takeIf { value.mode == "visit" },
             advisor_department = value.advisor_department?.trim()?.takeIf(String::isNotEmpty),
+            advisor_portal_id = value.advisor_portal_id?.trim()?.takeIf(String::isNotEmpty),
         )
 
-        // Picker metadata can change across app versions and between the portal's tabs.
-        fun id(value: CounselingApplication): String = digest(Json.encodeToString(
-            value.copy(advisor_source = null, advisor_portal_id = null),
-        ))
+        fun id(value: CounselingApplication): String {
+            if (value.advisor_portal_id == null) return legacyId(value)
+            return digest(Json.encodeToString(value.copy(advisor = "", advisor_department = null, advisor_source = null)))
+        }
+
+        private fun legacyId(value: CounselingApplication) =
+            digest(Json.encodeToString(value.copy(advisor_source = null, advisor_portal_id = null)))
+
+        private fun slotStart(time: String?) = time?.substringBefore('~')?.trim()?.trimStart('0')
 
         private fun digest(value: String): String = MessageDigest.getInstance("SHA-256")
             .digest(value.encodeToByteArray()).joinToString("") { "%02x".format(it) }

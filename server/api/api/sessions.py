@@ -13,6 +13,7 @@ from config import LMS_SESSION_TTL_DAYS, REDIS_URL
 
 _KEY_PREFIX = "lms-session:"
 _PORTAL_KEY_PREFIX = "portal-session:"
+_CANVAS_KEY_PREFIX = "canvas-token:"
 
 
 def _client() -> redis_sync.Redis:
@@ -47,6 +48,72 @@ def save_session(username: str, storage_state: str, canvas_token: str | None) ->
         )
     finally:
         r.close()
+
+
+def load_canvas_token(student_id: str) -> dict | None:
+    with _client() as client:
+        return _decode_canvas_token(client.get(_CANVAS_KEY_PREFIX + student_id))
+
+
+def _decode_canvas_token(raw: bytes | None) -> dict | None:
+    return json.loads(decrypt_secret(raw.decode())) if raw else None
+
+
+def sync_canvas_token(student_id: str, offered: dict | None) -> dict | None:
+    """Store the newest valid token using a per-student compare-and-set."""
+    from time import time_ns
+
+    from redis.exceptions import WatchError
+    from sync.device_identity import SchoolSessionRejected, verify_canvas_token
+
+    def checked(record: dict | None) -> dict | None:
+        if record is not None:
+            try:
+                verify_canvas_token(student_id, record["token"])
+            except SchoolSessionRejected:
+                return None
+        return record
+
+    if offered is not None:
+        issued_at = min(offered["issued_at"], time_ns() // 1_000_000)
+        offered = checked({**offered, "issued_at": issued_at})
+    key = _CANVAS_KEY_PREFIX + student_id
+    with _client() as client:
+        for _ in range(5):
+            raw = client.get(key)
+            previous = _decode_canvas_token(raw)
+            if previous is None:
+                legacy = load_session(f"portal:{student_id}")
+                if legacy and legacy.get("canvas_token"):
+                    previous = {"token": legacy["canvas_token"], "issued_at": 0}
+            if offered is not None and previous is not None and offered["token"] == previous["token"]:
+                # Re-uploading a token does not turn it into a newly issued one.
+                selected = previous
+            else:
+                stored = checked(previous)
+                selected = max(
+                    (record for record in (stored, offered) if record is not None),
+                    key=lambda record: record["issued_at"],
+                    default=None,
+                )
+
+            with client.pipeline() as pipe:
+                try:
+                    pipe.watch(key)
+                    if pipe.get(key) != raw:
+                        continue
+                    if selected == previous and raw is not None and selected is not None:
+                        return selected
+                    pipe.multi()
+                    if selected is None:
+                        pipe.delete(key)
+                    else:
+                        pipe.set(key, encrypt_secret(json.dumps(selected)))
+                    pipe.execute()
+                    return selected
+                except WatchError:
+                    continue
+    raise RuntimeError("다른 기기에서 Canvas 토큰을 갱신하고 있습니다.")
 
 
 def _portal_key(student_id: str) -> str:
@@ -95,6 +162,6 @@ def portal_session_student_ids() -> list[str]:
 def delete_school_sessions(student_id: str) -> None:
     r = _client()
     try:
-        r.delete(_portal_key(student_id), _key(f"portal:{student_id}"))
+        r.delete(_portal_key(student_id), _key(f"portal:{student_id}"), _CANVAS_KEY_PREFIX + student_id)
     finally:
         r.close()
