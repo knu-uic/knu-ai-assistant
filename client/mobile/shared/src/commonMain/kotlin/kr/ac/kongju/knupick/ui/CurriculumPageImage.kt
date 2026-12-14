@@ -71,8 +71,10 @@ import org.jetbrains.compose.resources.decodeToImageBitmap
         bitmap?.let { ZoomableCurriculumImage(it, Modifier.fillMaxSize()) }
         if (!connected && bitmap == null) Box(Modifier.align(Alignment.Center).padding(16.dp)) {
             Caption("오프라인에서 열 수 있는 저장 이미지가 없습니다.")
+        } else if (connected && busy && bitmap == null) {
+            LoadingStatus("교과과정 가져오는 중..", Modifier.align(Alignment.Center).padding(horizontal = 24.dp))
         } else if (connected && busy) Surface(Modifier.align(Alignment.TopEnd).padding(12.dp), color = Color.White.copy(alpha = .92f)) {
-            CircularProgressIndicator(Modifier.padding(8.dp).size(22.dp), strokeWidth = 2.dp)
+            LoadingSpinner(Modifier.padding(8.dp), size = 22.dp)
         } else if (connected && error != null) Surface(Modifier.align(Alignment.BottomCenter).fillMaxWidth(), color = Color.White.copy(alpha = .95f)) {
             Column(Modifier.padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                 Caption(error)

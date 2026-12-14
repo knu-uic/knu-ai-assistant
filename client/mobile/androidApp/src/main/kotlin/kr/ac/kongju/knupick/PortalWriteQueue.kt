@@ -9,6 +9,8 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.Transient
 import kotlinx.serialization.json.Json
 import kr.ac.kongju.knupick.data.CounselingApplication
+import kr.ac.kongju.knupick.data.CounselingCancellation
+import kr.ac.kongju.knupick.data.CounselingCancellationStatus
 import kr.ac.kongju.knupick.data.DevicePortalData
 import kr.ac.kongju.knupick.data.PortalBoardAction
 import kr.ac.kongju.knupick.data.PortalBoardCategory
@@ -18,6 +20,7 @@ import kr.ac.kongju.knupick.data.PortalBoardPost
 import kr.ac.kongju.knupick.data.PortalBoardRequest
 import kr.ac.kongju.knupick.data.PortalBoardSendResult
 import kr.ac.kongju.knupick.data.PortalBoardsSnapshot
+import kr.ac.kongju.knupick.data.PortalCounselingSelection
 import kr.ac.kongju.knupick.data.PortalReportDraft
 import kr.ac.kongju.knupick.data.PortalReportFile
 import kr.ac.kongju.knupick.data.PortalPostOperation
@@ -54,16 +57,18 @@ internal data class PortalWriteJob(
     val previousAttachmentRevision: String = "",
     val confirmedPostId: String? = null,
     val counseling: CounselingApplication? = null,
+    val counselingCancellation: PortalCounselingSelection? = null,
     @Transient val stage: PortalWriteStage? = null,
 ) {
     val request get() = draft?.request ?: PortalBoardRequest(courseId, PortalBoardAction.Report, reportId)
+    val isCounseling get() = counseling != null || counselingCancellation != null
 
     fun matches(server: String, student: String?, boards: PortalBoardsSnapshot?): Boolean =
-        counseling == null && this.server == server && this.student == student &&
+        !isCounseling && this.server == server && this.student == student &&
             boards?.year == year && boards.semester == semester
 
     fun canRun(server: String, account: DevicePortalData?): Boolean =
-        if (counseling == null) matches(server, account?.student_id, account?.portal_boards)
+        if (!isCounseling) matches(server, account?.student_id, account?.portal_boards)
         else this.server == server && student == account?.student_id
 
     val progressStage: PortalWriteStage?
@@ -108,6 +113,16 @@ internal data class PortalWriteJob(
         draft = draft,
         existingPostIds = existingPostIds,
         stage = progressStage,
+    )
+
+    fun cancellationStatus() = CounselingCancellation(
+        status = when (phase) {
+            PortalWritePhase.Queued, PortalWritePhase.Dispatched -> CounselingCancellationStatus.Pending
+            PortalWritePhase.Sent -> CounselingCancellationStatus.Confirmed
+            PortalWritePhase.Unconfirmed -> CounselingCancellationStatus.Unconfirmed
+            PortalWritePhase.Rejected -> CounselingCancellationStatus.Rejected
+        },
+        message = error,
     )
 }
 
@@ -181,6 +196,31 @@ internal class PortalWriteQueue private constructor(private val context: Context
         if (!pending) save(jobs.value + job)
     }
 
+    fun enqueueCancellation(server: String, student: String, target: PortalCounselingSelection) =
+        synchronized(AndroidLmsBackground.accountGuard) {
+            require(target.record.canCancel) { "신청 상태인 상담만 취소할 수 있습니다." }
+            val activeServer = AndroidSessionStore(context).serverUrl
+            val job = PortalWriteJob(UUID.randomUUID().toString(), server, student, counselingCancellation = target)
+            require(job.canRun(activeServer, AndroidAcademicStore(context).read(activeServer))) {
+                "연결된 학교 계정을 확인하지 못했습니다."
+            }
+            val previous = cancellation(server, student, requireNotNull(target.record.portal_key))
+            if (previous == null || previous.phase == PortalWritePhase.Rejected) {
+                save(jobs.value.filterNot { it.id == previous?.id } + job)
+            }
+        }
+
+    fun checkCancellation(server: String, student: String, portalKey: String) = synchronized(AndroidLmsBackground.accountGuard) {
+        val previous = cancellation(server, student, portalKey)
+        if (previous?.phase == PortalWritePhase.Unconfirmed) {
+            save(jobs.value.map { if (it.id == previous.id) it.copy(phase = PortalWritePhase.Dispatched, error = "") else it })
+        }
+    }
+
+    private fun cancellation(server: String, student: String, portalKey: String) = jobs.value.firstOrNull {
+        it.server == server && it.student == student && it.counselingCancellation?.record?.portal_key == portalKey
+    }
+
     private fun enqueueJob(job: PortalWriteJob, previous: PortalWriteJob?, boards: PortalBoardsSnapshot) {
         val uri = job.file?.let { Uri.parse(it.uri) }
         val held = resolver.persistedUriPermissions.any { it.uri == uri && it.isReadPermission }
@@ -190,7 +230,7 @@ internal class PortalWriteQueue private constructor(private val context: Context
         }
         try {
             val keep = jobs.value.filterNot {
-                it === previous || (it.counseling == null && it.server == job.server && it.student == job.student &&
+                it === previous || (!it.isCounseling && it.server == job.server && it.student == job.student &&
                     !it.matches(job.server, job.student, boards))
             }
             save(keep + job)
@@ -264,6 +304,9 @@ internal class PortalWriteQueue private constructor(private val context: Context
         val kept = current.mapNotNull { job ->
             if (job.server != server) job
             else if (job.counseling != null) null
+            else if (job.counselingCancellation != null) job.takeIf {
+                it.phase == PortalWritePhase.Dispatched || it.phase == PortalWritePhase.Unconfirmed
+            }?.copy(phase = PortalWritePhase.Unconfirmed, stage = null)
             else if (job.phase == PortalWritePhase.Dispatched || job.phase == PortalWritePhase.Unconfirmed)
                 job.copy(phase = PortalWritePhase.Unconfirmed, file = null)
             else null

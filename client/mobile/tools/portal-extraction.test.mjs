@@ -57,6 +57,38 @@ test('the integrated portal opens the requested menu once its navigation frame i
   assert.deepEqual(menuCalls, [request.menu]);
 });
 
+test('switching to a direct E-Class request detaches an unfinished reader before reloading', () => {
+  const origin = 'https://knuis-s.kongju.ac.kr';
+  const document = () => ({ querySelectorAll: () => [], getElementById: () => null });
+  const oldRead = { key: 'automatic', document: document(), done: false };
+  let reloaded = false;
+  const eclass = {
+    document: oldRead.document,
+    location: {
+      href: origin + '/View/HAKSA/HE/HECV/WHHECV0170.html',
+      reload() {
+        assert.equal(oldRead.detaching, true);
+        reloaded = true;
+      },
+    },
+  };
+  const left = {
+    document: document(), location: { href: origin + '/View/leftMenuS.html' },
+    Page00: { funcLeft: { fn_runFileMDI() {} } },
+  };
+  const window = {
+    location: { href: origin + '/index.jsp' },
+    document: { querySelectorAll: () => [
+      { id: 'LeftFrame', contentWindow: left }, { id: 'Eclass', contentWindow: eclass },
+    ] },
+    __knuPickEclassRead: oldRead,
+  };
+  const request = { op: 'open_menu', menu: '1000000086', frame: 'WHHECV0170',
+    reuse_key: 'direct:0', tab_read_key: 'direct', await_tab: true, activate_tab: true };
+  vm.runInNewContext(`(${source})(request)`, { window, request, URL });
+  assert.equal(reloaded, true);
+});
+
 test('refreshes a reused Webcrea tab without reopening another tab or reading its old document', () => {
   const host = 'https://knuis-s.kongju.ac.kr';
   const opened = [];
@@ -93,6 +125,169 @@ test('refreshes a reused Webcrea tab without reopening another tab or reading it
   assert.deepEqual(opened, []);
   assert.deepEqual(run({ ...historyRequest, reuse_key: 'history:next' }), {});
   assert.deepEqual(refreshed, ['WHHSKV0580', 'WEESDV0050', 'WEESDV0050']);
+});
+
+for (const [menu, frameId, path] of [
+  ['1000000062', 'WHHSKV0580', '/View/HAKSA/HH/HHSK/WHHSKV0580.html'],
+  ['1000000086', 'WHHECV0170', '/View/HAKSA/HE/HECV/WHHECV0170.html'],
+]) {
+  test(`portal menu ${frameId} waits for the actual frame after an early dispatch failure`, () => {
+    const origin = 'https://knuis-s.kongju.ac.kr';
+    let now = 0;
+    let calls = 0;
+    let tab = null;
+    const left = {
+      location: { href: origin + '/View/leftMenuS.html' },
+      document: { querySelectorAll: () => [] },
+      Page00: { funcLeft: { fn_runFileMDI(requestedMenu) {
+        assert.equal(requestedMenu, menu);
+        if (++calls === 1) throw new Error('Menu runtime has not initialized');
+        tab = {
+          id: frameId,
+          contentWindow: { location: { href: 'about:blank' }, document: { querySelectorAll: () => [] } },
+        };
+      } } },
+    };
+    const window = {
+      location: { href: origin + '/index.jsp' },
+      document: {
+        querySelectorAll: () => [{ id: 'LeftFrame', contentWindow: left }, ...(tab ? [tab] : [])],
+        getElementById: id => id === frameId ? tab : null,
+      },
+    };
+    const request = { op: 'open_menu', await_tab: true, menu, frame: frameId, reuse_key: 'portal-tab:1' };
+    const run = () => JSON.parse(vm.runInNewContext(`(${source})(request)`, { window, request, URL, Date: { now: () => now } }));
+
+    assert.deepEqual(run(), {});
+    assert.deepEqual(run(), {});
+    assert.equal(calls, 1);
+    now = 2000;
+    assert.deepEqual(run(), {});
+    assert.equal(calls, 2);
+    now = 4000;
+    assert.deepEqual(run(), {});
+    assert.equal(calls, 2);
+    tab.contentWindow.location.href = origin + path;
+    assert.equal(run().menu_opened, true);
+    assert.equal(calls, 2);
+  });
+}
+
+test('a stalled credits iframe with a network error reloads only its original school URL', () => {
+  const origin = 'https://knuis-s.kongju.ac.kr';
+  let reloads = 0;
+  const url = origin + '/View/HAKSA/HH/HHJU/WHHJUV0910.html';
+  const credits = {
+    contentWindow: {location: {href: 'chrome-error://chromewebdata/'}, document: {querySelectorAll: () => []}},
+    get src() { return url; },
+    set src(value) { assert.equal(value, url); reloads++; },
+  };
+  const other = {
+    contentWindow: {location: {href: 'about:blank'}, document: {querySelectorAll: () => []}},
+    get src() { return origin + '/View/HAKSA/HH/HHSJ/WHHSJV0270.html'; },
+    set src(_) { assert.fail('The grades tab must stay open'); },
+  };
+  const left = {
+    location: {href: origin + '/View/MDI_S/leftMenuS.html'},
+    document: {querySelectorAll: () => []},
+    Page00: {funcLeft: {fn_runFileMDI() { assert.fail('The existing MDI tab already has a school URL'); }}},
+  };
+  const window = {
+    location: {href: origin + '/index.jsp'},
+    document: {querySelectorAll: () => [{id: 'LeftFrame', contentWindow: left}, credits, other]},
+  };
+  const request = {op: 'open_menu', menu: '1000000111', frame: 'WHHJUV0910',
+    await_tab: true, reload_tab: true, reuse_key: 'credits:retry'};
+  const run = () => JSON.parse(vm.runInNewContext(`(${source})(request)`, {window, request, URL}));
+  assert.deepEqual(run(), {});
+  assert.deepEqual(run(), {});
+  assert.equal(reloads, 1);
+  credits.contentWindow.location.href = url;
+  assert.equal(run().menu_opened, true);
+});
+
+test('a selected semester can load from a blank default and captures only its own Webcrea response', () => {
+  let year = 2026;
+  let semester = '2';
+  let searches = 0;
+  const form = {
+    GetValue: field => ({YYYY: year, SHTM: semester, STD_NO: 'student'})[field],
+    SetValue: (field, value) => { assert.equal(field, 'YYYY'); year = Number(value); },
+  };
+  const grid = {
+    arrData: { LTTM_CD: ['1교시'], MON: ['기본 수업'] },
+    RecordCount() { return this.arrData?.LTTM_CD?.length || 0; },
+  };
+  const options = {
+    querySelectorAll: () => [
+      { getAttribute: () => '2', click: () => { semester = '2'; } },
+      { getAttribute: () => '3', click: () => { semester = '3'; } },
+    ],
+  };
+  const window = {
+    location: { href: 'https://knuis-s.kongju.ac.kr/View/HAKSA/HH/HHSK/WHHSKV0580.html' },
+    document: {
+      readyState: 'complete',
+      querySelectorAll: () => [],
+      getElementById: id => id === 'F_TOPMENU.BTN_SRCH' ? { disabled: false } : options,
+    },
+    L_YYYY: 2026,
+    L_SHTM: '2',
+    FuncPage00_G1_OnQUERY() { window.selectedResponse = window.FuncPage00_G1_OnPOSTQUERY; },
+    FuncPage00_G1_OnPOSTQUERY(response) { grid.arrData = response.dataset; },
+    Webcrea: { GetObjectById: id => id === 'F_SRCH' ? form : grid },
+    Page00: { F_TOPMENU: { BTN_SRCH: { OnCLICK: () => {
+      searches++;
+      window.L_YYYY = year;
+      window.L_SHTM = semester;
+      window.FuncPage00_G1_OnQUERY();
+    } } } },
+  };
+  const defaultResponse = window.FuncPage00_G1_OnPOSTQUERY;
+  const base = { kind: 1, frame: 'WHHSKV0580', student_id: 'student', specs: { TIMETABLE_DAYS: [['MON', '월요일']] } };
+  const run = request => JSON.parse(vm.runInNewContext(`(${source})(request)`, { window, request, URL }));
+
+  const current = run({ ...base, op: 'snapshot' });
+  assert.deepEqual(current.data[0].term, { year: 2026, semester: 2 });
+  assert.deepEqual(current.data[0].rows[1], ['1교시', '기본 수업']);
+  const currentRegular = { ...base, op: 'snapshot', current_regular_term: {year: 2026, semester: 2}, reuse_key: 'default' };
+  assert.equal(run(currentRegular).success, true);
+  semester = '4';
+  window.L_SHTM = semester;
+  assert.deepEqual(run(currentRegular).data[0].term, {year: 2026, semester: 4});
+  assert.equal(searches, 0);
+  semester = '1';
+  window.L_SHTM = semester;
+  assert.deepEqual(run(currentRegular), {progress: 1});
+  assert.equal(semester, '2');
+  window.selectedResponse({status: 200, dataset: {LTTM_CD: ['1교시'], MON: ['2학기 수업']}});
+  assert.deepEqual(run(currentRegular).data[0].rows[1], ['1교시', '2학기 수업']);
+  assert.equal(searches, 1);
+  year = 0;
+  semester = '';
+  window.L_YYYY = year;
+  window.L_SHTM = semester;
+  assert.deepEqual(run({ ...base, op: 'snapshot' }), {});
+  const selected = { ...base, op: 'timetable_term', reuse_key: 'lookup', term: { year: 2025, semester: 3 } };
+  assert.deepEqual(run({ ...selected, term: { year: 2025, semester: 5 } }), { invalid_timetable_term: true });
+  assert.deepEqual(run({ ...selected, student_id: 'another-student' }), {});
+  assert.deepEqual(run(selected), {progress: 1});
+  defaultResponse({status: 200, dataset: {LTTM_CD: ['1교시'], MON: ['기본 수업']}});
+  assert.deepEqual(run(selected), {progress: 1});
+  assert.equal(searches, 2);
+  assert.equal(year, 2025);
+  assert.equal(semester, '3');
+
+  window.selectedResponse({status: 200, dataset: {}});
+  const result = run(selected);
+  assert.equal(result.success, true);
+  assert.deepEqual(result.data[0].term, selected.term);
+  assert.deepEqual(result.data[0].rows, [['교시', '월요일']]);
+  assert.equal(window.FuncPage00_G1_OnPOSTQUERY, defaultResponse);
+  const retry = { ...selected, reuse_key: 'retry' };
+  assert.deepEqual(run(retry), {progress: 1});
+  window.selectedResponse({status: 500, dataset: {}});
+  assert.deepEqual(run(retry), {retry_tab: true});
 });
 
 test('reusing the E-Class tab discards a finished read before starting a fresh one', () => {
@@ -132,11 +327,16 @@ test('reusing the E-Class tab discards a finished read before starting a fresh o
 test('the all-semesters search waits for the loaded iframe, Webcrea grid and option', () => {
   let queries = 0;
   let grid = null;
+  let student = '';
   const select = { value: 'current', options: [], dispatchEvent() {} };
   const window = {
     location: { href: 'https://knuis-s.kongju.ac.kr/View/WHHSJV0270.html' },
     Page00: { F_TOPMENU: { BTN_SRCH: { OnCLICK() { assert.equal(select.value, 'all'); queries++; } } } },
-    Webcrea: { GetObjectById: () => grid },
+    Webcrea: { GetObjectById: id => id === 'G1' ? grid : null },
+    _my_Page00_F_SRCH1: { GetValue: () => student },
+    FuncPage00_G1_OnPOSTQUERY() { grid.arrData = {SUBJ_NM: ['전체 학기']}; },
+    FuncPage00_G2_OnPOSTQUERY() {},
+    FuncPage00_G3_OnPOSTQUERY() {},
     Event: class {},
     document: {
       readyState: 'loading',
@@ -144,15 +344,24 @@ test('the all-semesters search waits for the loaded iframe, Webcrea grid and opt
       getElementById: () => null,
     },
   };
-  const request = { op: 'search_all', frame: 'WHHSJV0270' };
+  const request = { op: 'search_all', kind: 3, frame: 'WHHSJV0270', student_id: 'student',
+    specs: {CUMULATIVE_G1_SPEC: [['과목명', 'SUBJ_NM', false]]} };
   const run = () => JSON.parse(vm.runInNewContext(`(${source})(request)`, { window, request, URL }));
   assert.deepEqual(run(), {});
   window.document.readyState = 'complete';
   assert.deepEqual(run(), {});
-  grid = {};
+  grid = {arrData: {SUBJ_NM: ['기존 학기']}};
+  student = 'student';
   assert.deepEqual(run(), {});
   select.options.push({ value: 'all', text: '전체' });
-  assert.equal(run().requested, true);
+  assert.deepEqual(run(), {progress: 1});
+  assert.deepEqual(run(), {progress: 1});
+  window.FuncPage00_G1_OnPOSTQUERY({status: 200}, grid, false);
+  assert.deepEqual(run(), {progress: 2});
+  window.FuncPage00_G2_OnPOSTQUERY({status: 200}, null, false);
+  assert.deepEqual(run(), {progress: 3});
+  window.FuncPage00_G3_OnPOSTQUERY({status: 200}, null, false);
+  assert.deepEqual(run().data.grids.G1.rows, [['전체 학기']]);
   assert.equal(queries, 1);
 });
 
@@ -168,6 +377,10 @@ test('the portal Webcrea semester control can select the empty code for all seme
     location: { href: 'https://knuis-s.kongju.ac.kr/View/WHHSJV0270.html' },
     Page00: { F_TOPMENU: { BTN_SRCH: { OnCLICK() { assert.equal(code, ''); searches++; } } } },
     Webcrea: { GetObjectById: id => id === 'G1' ? {} : null },
+    _my_Page00_F_SRCH1: { GetValue: () => 'student' },
+    FuncPage00_G1_OnPOSTQUERY() {},
+    FuncPage00_G2_OnPOSTQUERY() {},
+    FuncPage00_G3_OnPOSTQUERY() {},
     document: {
       readyState: 'complete',
       querySelectorAll: () => [],
@@ -175,9 +388,9 @@ test('the portal Webcrea semester control can select the empty code for all seme
         : id === 'F_SRCH1.S_SHTM' ? semester : null,
     },
   };
-  const request = { op: 'search_all', frame: 'WHHSJV0270' };
+  const request = { op: 'search_all', frame: 'WHHSJV0270', student_id: 'student' };
   const result = JSON.parse(vm.runInNewContext(`(${source})(request)`, { window, request, URL }));
-  assert.equal(result.requested, true);
+  assert.equal(result.progress, 1);
   assert.equal(searches, 1);
 });
 
@@ -260,7 +473,7 @@ test('an expired session without a supplied password never submits an empty logi
   assert.equal(page.password.value, '');
 });
 
-function eclassFixture({ boardOnly = false, ownedPosts = false } = {}) {
+function eclassFixture({ boardOnly = false, ownedPosts = false, stalledReportRow = -1, legacyEntries = false } = {}) {
   const grids = new Map();
   const selection = [];
   const actions = [];
@@ -274,6 +487,7 @@ function eclassFixture({ boardOnly = false, ownedPosts = false } = {}) {
   };
   let selected = -1;
   let reportRow = -1;
+  const reloadedGrids = [];
   const rows = {
     SUBJ_CD: ['101', '101', '102', '103'],
     SUBJ_NM: ['테스트 교과목', '테스트 교과목', '다른 교과목', '과거 강의'],
@@ -311,10 +525,11 @@ function eclassFixture({ boardOnly = false, ownedPosts = false } = {}) {
   const window = {
     location: { href: 'https://knuis-s.kongju.ac.kr/View/HAKSA/HE/HECV/WHHECV0170.html?v=3' },
     document: {
+      readyState: 'complete',
       getElementById: id => controls.get(id),
       querySelectorAll: selector => selector === 'td[orgid="SUBMIT"]' ? [submissionCell] : [],
     },
-    setTimeout, clearTimeout,
+    setTimeout: (callback, ms) => setTimeout(callback, stalledReportRow >= 0 && ms === 8000 ? 1 : ms), clearTimeout,
     L_USER_ID: '20990001', L_YYYY: 2026, L_SHTM: '2',
     Webcrea: { GetObjectById: name => grids.get(name), CreateObject: () => new UploadInput(), GetEventNode() {} },
     Master00: { commFunc: { fn_MsgBox() {} } },
@@ -360,8 +575,14 @@ function eclassFixture({ boardOnly = false, ownedPosts = false } = {}) {
       for (const name of ['G2', 'G4', 'G5']) grids.get(name).MSVDataParser({ SUBJ_CD: [] });
       // A late response from the other section cannot satisfy this query.
       if (selected === 1) grids.get('G3').MSVDataParser({ ...report, DECS_NO: ['01'], RPDC_TTL: ['다른 분반 글'] });
-      queueMicrotask(() => grids.get('G3').MSVDataParser(report));
+      if (selected !== stalledReportRow) queueMicrotask(() => grids.get('G3').MSVDataParser(report));
     } } } },
+  };
+  window.location.reload = () => {
+    const old = grids.get('G3');
+    reloadedGrids.push(old);
+    grids.set('G3', { ...old, arrData: undefined });
+    window.document = { ...window.document };
   };
   function run(student = '20990001', override = {}) {
     const request = { op: 'eclass_boards', student_id: student, courses: [
@@ -371,7 +592,8 @@ function eclassFixture({ boardOnly = false, ownedPosts = false } = {}) {
       { course_id: 11, course_name: '[취업지원실] 특강', term: '2026년 2학기' },
       { course_id: 12, course_name: '과거 강의 01분반', term: '2026년 1학기' },
     ], ...override };
-    return JSON.parse(vm.runInNewContext('(' + source + ')(request)', { window, request, URL }));
+    const polyfill = legacyEntries ? 'Array.prototype.entries = Array.prototype.values;\n' : '';
+    return JSON.parse(vm.runInNewContext(polyfill + '(' + source + ')(request)', { window, request, URL }));
   }
   const action = (action, report_id, course_name = '테스트 교과목 02분반', override = {}) =>
     run(undefined, { op: 'eclass_action', action, report_id, course: { course_name, term: '2026년 2학기' },
@@ -382,7 +604,7 @@ function eclassFixture({ boardOnly = false, ownedPosts = false } = {}) {
     const grid = grids.get('G3');
     grid.MSVDataParser({ ...grid.arrData, DECS_NO: [section], SUBMT_YN: ['Y'], SUBMT_DTTM: [submittedAt] });
   }
-  return { run, action, selection, actions, reportResponse, window };
+  return { run, action, selection, actions, reportResponse, window, reloadedGrids, reload: window.location.reload };
 }
 
 test('e-class selects only matching term, name, and section and waits for all four boards', async () => {
@@ -404,6 +626,55 @@ test('e-class does not query a course for a different signed-in school account',
   const page = eclassFixture();
   assert.deepEqual(page.run('20990002'), { error: 'account_mismatch' });
   assert.deepEqual(page.selection, []);
+});
+
+test('E-Class waits until the frame is fully loaded before selecting a course', async () => {
+  const page = eclassFixture();
+  const options = { tab_read_key: 'frame-wait' };
+  page.window.document.readyState = 'loading';
+  assert.deepEqual(page.run(undefined, options), { waiting_for: 'eclass_frame' });
+  assert.deepEqual(page.selection, []);
+  page.window.document.readyState = 'complete';
+  assert.equal(page.run(undefined, options).working, true);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(page.run(undefined, options).success, true);
+});
+
+test('E-Class preserves loaded courses and requests a tab reopen for a stalled course', async () => {
+  const page = eclassFixture({ stalledReportRow: 0, legacyEntries: true });
+  const options = { category: 'Reports', tab_read_key: 'refresh-1', courses: [
+    { course_id: 8, course_name: '테스트 교과목 02분반', term: '2026년 2학기' },
+    { course_id: 13, course_name: '테스트 교과목 01분반', term: '2026년 2학기' },
+    { course_id: 10, course_name: '다른 교과목 01분반', term: '2026년 2학기' },
+  ] };
+  assert.deepEqual(page.run(undefined, options), { working: true, progress: 0 });
+  await new Promise(resolve => setTimeout(resolve, 15));
+  assert.deepEqual(page.selection, [1, 0]);
+  const partial = page.run(undefined, options);
+  assert.equal(partial.progress, 1);
+  assert.equal(partial.retry_tab, true);
+  assert.deepEqual(Object.keys(partial.data.courses), ['8']);
+  assert.equal(page.reloadedGrids.length, 0);
+  page.reload();
+  assert.equal(page.run(undefined, options).working, true);
+
+  await new Promise(resolve => setTimeout(resolve, 15));
+  assert.deepEqual(page.selection, [1, 0, 0]);
+  const skipped = page.run(undefined, options);
+  assert.equal(skipped.progress, 2);
+  assert.equal(skipped.retry_tab, true);
+  page.reload();
+  assert.equal(page.run(undefined, options).working, true);
+  for (const old of page.reloadedGrids) old.MSVDataParser({ SUBJ_CD: [] });
+  await new Promise(resolve => setImmediate(resolve));
+  const result = page.run(undefined, options);
+  assert.equal(result.success, true);
+  assert.equal(result.data.incomplete, true);
+  assert.equal(result.skipped, 1);
+  assert.deepEqual(page.selection, [1, 0, 0, 2]);
+  assert.deepEqual(Object.keys(result.data.courses), ['8', '10']);
+  assert.equal(result.data.courses[8].Reports.length, 1);
+  assert.equal(result.data.courses[10].Reports.length, 1);
 });
 
 test('the portal answer count is captured only for the signed-in student’s own questions', async () => {

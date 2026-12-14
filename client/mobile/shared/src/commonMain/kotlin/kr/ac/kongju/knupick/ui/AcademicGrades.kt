@@ -34,7 +34,7 @@ internal data class GradeView(val id: String, val label: String, val source: Str
 internal data class GradeDetail(val title: String, val subtitle: String, val fields: List<Pair<String, String>>,
     val courses: GradeGrid? = null)
 
-@Composable internal fun AcademicGradeScreen(state: AppState, onRefresh: () -> Unit) {
+@Composable internal fun AcademicGradeScreen(state: AppState, onRefresh: () -> Boolean) {
     val distribution = remember(state.portal.grade_distribution) { parseGrades(state.portal.grade_distribution) }
     val cumulative = remember(state.portal.cumulative_grades) { parseGrades(state.portal.cumulative_grades) }
     // Course records back both drilldowns even though they have no standalone menu.
@@ -70,7 +70,8 @@ internal data class GradeDetail(val title: String, val subtitle: String, val fie
         GradeDetailsSheet(selected) { detail = null }
     }
 
-    PortalAcademicScreen("성적", state, PortalAcademicSection.Grades, onRefresh) {
+    val loadingEmpty = summary.isEmpty() && rows.isEmpty() && state.academicContentLoading(PortalAcademicSection.Grades)
+    PortalAcademicScreen("성적", state, PortalAcademicSection.Grades, onRefresh, loadingEmpty, "성적 가져오는 중..") {
         if (summary.isNotEmpty()) item {
             GradeSummaryCard(summary) { detail = GradeDetail("전체 성적 요약", "전체 누적 성적", summary) }
         }
@@ -93,11 +94,8 @@ internal data class GradeDetail(val title: String, val subtitle: String, val fie
                             ?: GradeGrid("과목별 성적", emptyList(), emptyList()))
                 }
             }
-            if (rows.isEmpty()) item { PickCard { Caption("표시할 성적이 없습니다.") } }
-        } else if (state.portal.grade_distribution == null && state.portal.cumulative_grades == null &&
-            state.waitingForInitialAcademicData()) {
-            item { InitialAcademicLoading("성적") }
-        } else if (!schoolSyncing(state)) item { PickCard { Caption("동기화된 성적 자료가 없습니다.") } }
+            if (rows.isEmpty() && !loadingEmpty) item { PickCard { Caption("표시할 성적이 없습니다.") } }
+        } else if (!loadingEmpty) item { PickCard { Caption("동기화된 성적 자료가 없습니다.") } }
     }
 }
 

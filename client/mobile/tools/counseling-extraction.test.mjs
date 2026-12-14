@@ -11,7 +11,7 @@ const application = {
 };
 const request = {advisor: application.advisor, department: application.advisor_department, mode: application.mode, application};
 
-function fixture(name) {
+function fixture(name, legacyArrayFrom = false) {
     const elements = new Map(), selectors = new Map(), events = [];
     const document = {
         body: {innerText: ''}, querySelectorAll: selector => selectors.get(selector) || [], getElementById: id => elements.get(id),
@@ -29,7 +29,8 @@ function fixture(name) {
         return item;
     };
     let now = 3000;
-    const run = (op, payload = request) => JSON.parse(vm.runInNewContext(`${source}(request)`, {
+    const prelude = legacyArrayFrom ? 'Array.from = value => Array.prototype.slice.call(value);\n' : '';
+    const run = (op, payload = request) => JSON.parse(vm.runInNewContext(`${prelude}${source}(request)`, {
         request: {op, ...payload}, window, URL, Date: {now: () => now},
     }));
     return {window, document, selectors, events, element, run, advance: () => { now += 3000; }};
@@ -46,10 +47,11 @@ function grid(page, name, rows, counter) {
         GetCellNode(field) { return page.document.getElementById(group + '.' + field + current); },
     };
     page.window['_my_' + name] = instance;
-    page.window[pageName] = {[group]: {Data: {
+    page.window[pageName] ||= {};
+    page.window[pageName][group] = {Data: {
         OnCLICK(form) { page.events.push(group + ':' + form.GetValue('STF_MNGT_NO')); },
         OnDBLCLK() { page.events.push(group + ':selected'); },
-    }}};
+    }};
     if (counter) page.window[counter] = '총 ' + instance.arrRows.length + '건';
     return instance;
 }
@@ -172,26 +174,43 @@ test('the school form prepares the exact visit and can save only once per dispat
     page.document.body.innerText = '데이터를 삭제하시겠습니까?';
     assert.deepEqual(page.run('Confirm'), {});
     page.document.body.innerText = '상담 신청을 하시겠습니까?';
+    assert.equal(page.run('ConfirmReady').ready, true);
+    assert.equal(page.events.includes('frmBtn5.btnOk'), false);
     assert.equal(page.run('Confirm').confirmed, true);
     assert.deepEqual(page.run('Confirm'), {});
 });
 
-test('receipt verification searches the inquiry grid and never activates a write control', () => {
+test('receipt verification can start on a fresh inquiry before the grid has results', () => {
     const page = fixture('WEESDV0050');
     page.element('F_TOPMENU.BTN_SRCH');
     page.element('F_TOPMENU.BTN_SAVE');
-    page.window._my_Page00_G1 = {arrData: {
-        CNSL_TTL: [application.title, application.title, application.title],
-        ASK_CTNT: [application.content, application.content, application.content],
-        KOR_NM: [application.advisor, application.advisor, '윤교수'],
-        CNSL_TYPE_CD: ['G4B001', 'G4B002', 'G4B001'],
-        CNSL_DTTM: ['20261204', '20261204', '20261204'],
-    }};
-    assert.deepEqual(page.run('InquiryRead'), {});
-    assert.equal(page.run('InquirySearch').searched, true);
-    assert.deepEqual(page.run('InquiryRead'), {});
-    page.advance();
-    assert.equal(page.run('InquiryRead').matches, 1);
+    page.window._my_Page00_F_SRCH = {GetValue: field => field === 'S_SYM' ? '20260101' : '20261231'};
+    page.window.FuncPage00_G1_OnPOSTQUERY = () => grid(page, 'Page00_G1', {
+        CNSL_TTL: Array(5).fill(application.title),
+        ASK_CTNT: Array(5).fill(application.content),
+        KOR_NM: Array(5).fill(application.advisor),
+        CNS_DIV: Array(5).fill('P'),
+        STF_MNGT_NO: ['101', '202', '202', '202', '202'],
+        CNSL_SEQ: ['7', '7', '8', '9', '10'],
+        CNSL_TYPE_CD: ['G4B001', 'G4B001', 'G4B001', 'G4B001', 'G4B002'],
+        CNSL_DTTM: ['20261204090000', '20261204090000', '20261204100000', '20261204090000', '20261204090000'],
+        CNSL_STT_CD: ['G4C001', 'G4C001', 'G4C001', 'G4C003', 'G4C001'],
+    }, 'rnoCnt');
+    const baseline = {...request, reuse_key: 'baseline', collect_existing_keys: true};
+    assert.deepEqual(page.run('InquiryRead', baseline), {});
+    assert.equal(page.run('InquirySearch', baseline).searched, true);
+    assert.equal(page.run('InquirySearch', baseline).searched, true);
+    assert.deepEqual(page.run('InquiryRead', baseline), {});
+    page.window.FuncPage00_G1_OnPOSTQUERY({status: 200}, null, false);
+    assert.deepEqual(page.run('InquiryRead', baseline).receipt_keys, [
+        '["P","101","7",""]', '["P","202","7",""]', '["P","202","8",""]', '["P","202","9",""]', '["P","202","10",""]',
+    ]);
+    // The other professor has the same displayed name, title, content, and time.
+    const receipt = {...baseline, collect_existing_keys: false, advisor_id: '202'};
+    assert.deepEqual(page.run('InquiryRead', receipt).receipt_keys, ['["P","202","7",""]']);
+    assert.deepEqual(page.run('InquiryRead', {...receipt, advisor_id: '101'}).receipt_keys, ['["P","101","7",""]']);
+    assert.deepEqual(page.run('InquiryRead', {...receipt, advisor_id: '303'}).receipt_keys, []);
+    assert.deepEqual(page.run('InquiryRead', {...baseline, reuse_key: 'verification'}), {});
     assert.deepEqual(page.events, ['F_TOPMENU.BTN_SRCH']);
 });
 
@@ -235,7 +254,7 @@ test('portal counseling history applies dates and reads the entire completed res
 });
 
 test('history detail resolves the full portal record identity and invokes only the read form', () => {
-    const page = fixture('WEESDV0050');
+    const page = fixture('WEESDV0050', true);
     const fields = new Map([['S_SYM', '20220101'], ['S_EYM', '20261127']]);
     page.window._my_Page00_F_SRCH = {GetValue: field => fields.get(field), SetValue: (field, value) => fields.set(field, value)};
     page.element('F_TOPMENU.BTN_SRCH');
@@ -269,4 +288,94 @@ test('history detail resolves the full portal record identity and invokes only t
     page.window.FuncPage00_F1_OnPOSTQUERY({status: 200});
     assert.equal(page.run('ReadHistoryDetail', {portal_key: items[0].portal_key}).detail.reply, '다른 답변');
     assert.deepEqual(page.events, ['F_TOPMENU.BTN_SRCH', 'F1', 'F1']);
+});
+
+const cancellationTarget = {from: '2022-01-01', to: '2026-11-27', portal_key: '["P","101","7",""]'};
+
+function cancellationPage(status) {
+    const page = fixture('WEESDV0050', true);
+    const fields = new Map([['S_SYM', '20220101'], ['S_EYM', '20261127']]);
+    page.window._my_Page00_F_SRCH = {GetValue: field => fields.get(field), SetValue: (field, value) => fields.set(field, value)};
+    page.element('F_TOPMENU.BTN_SRCH');
+    page.element('F_TOPMENU.BTN_DEL', '삭제');
+    page.window.FuncPage00_G1_OnPOSTQUERY = () => grid(page, 'Page00_G1', {
+        KOR_NM: status ? ['같은 교수', '같은 교수'] : ['같은 교수'],
+        CNS_DIV: status ? ['P', 'P'] : ['P'],
+        STF_MNGT_NO: status ? ['101', '101'] : ['101'],
+        CNSL_SEQ: status ? ['8', '7'] : ['8'],
+        CNSL_STT_CD: status ? ['G4C001', status] : ['G4C001'],
+    }, 'rnoCnt');
+    const detail = {STF_MNGT_NO: '101', CNSL_SEQ: '7', CNSL_STT_CD: status};
+    page.window.FuncPage00_F1_OnPOSTQUERY = () => {
+        page.window._my_Page00_F1 = {GetValue: field => detail[field], RecordCount: () => 1};
+    };
+    page.window.Webcrea.Refresh = name => page.events.push(name);
+    page.window.Master00 = {commFunc: {fn_MsgBox() { assert.fail('Cancellation prompt must be handled in the tab'); }}};
+    const confirmations = [];
+    page.window.Page00 = {funcMain: {fn_msgboxReturn(answer) { confirmations.push(answer); }}};
+    const prompt = {style: 'YESNO', index: 'BTN_DEL', text: '상담 신청 내역을 정말 삭제하시겠습니까?'};
+    page.window.Webcrea.OnCLICK = item => {
+        page.events.push(item.id);
+        if (item.id === 'F_TOPMENU.BTN_DEL') {
+            page.window.g_MSGBOX_INDEX = prompt.index;
+            page.window.Master00.commFunc.fn_MsgBox('확인', prompt.style, prompt.text);
+        }
+    };
+    return {page, detail, confirmations, prompt};
+}
+
+test('cancellation prepares the exact pending record and confirms the official prompt at most once', () => {
+    const {page, detail, confirmations} = cancellationPage('G4C001');
+    const run = (operation, payload = cancellationTarget) => page.run(operation, payload);
+    assert.equal(run('HistorySearch').searched, true);
+    assert.deepEqual(run('CheckCancellation'), {});
+    page.window.FuncPage00_G1_OnPOSTQUERY({status: 200});
+    assert.deepEqual(run('CheckCancellation'), {cancellation_status: 'applied'});
+    assert.deepEqual(run('OpenHistoryDetail'), {opened: true});
+    assert.deepEqual(run('PrepareCancellation'), {});
+    page.window.FuncPage00_F1_OnPOSTQUERY({status: 200});
+    assert.deepEqual(run('PrepareCancellation'), {ready: true});
+    assert.deepEqual(confirmations, []);
+    detail.CNSL_SEQ = '8';
+    assert.deepEqual(run('SendCancellation'), {error: 'cancellation_unavailable'});
+    detail.CNSL_SEQ = '7';
+    assert.deepEqual(run('SendCancellation'), {sent: true});
+    assert.deepEqual(run('SendCancellation'), {});
+    assert.deepEqual(confirmations, ['YES']);
+    assert.equal(page.events.filter(id => id === 'F_TOPMENU.BTN_DEL').length, 1);
+});
+
+test('checking a lost cancellation receipt only searches a fresh, complete history for the original key and period', () => {
+    for (const [status, expected] of [['G4C001', 'applied'], ['G4C003', 'canceled'], [null, 'missing']]) {
+        const {page, confirmations} = cancellationPage(status);
+        assert.equal(page.run('HistorySearch', cancellationTarget).searched, true);
+        assert.deepEqual(page.run('CheckCancellation', cancellationTarget), {});
+        page.window.FuncPage00_G1_OnPOSTQUERY({status: 200});
+        assert.deepEqual(page.run('CheckCancellation', {...cancellationTarget, to: '2026-11-26'}), {error: 'invalid_history_range'});
+        assert.deepEqual(page.run('CheckCancellation', cancellationTarget), {cancellation_status: expected});
+        assert.deepEqual(page.events, ['F_TOPMENU.BTN_SRCH']);
+        assert.deepEqual(confirmations, []);
+    }
+    for (const response of [{status: 500}, {status: 200, responseText: '<html>학교 로그인</html>'}]) {
+        const {page} = cancellationPage(null);
+        assert.equal(page.run('HistorySearch', cancellationTarget).searched, true);
+        page.window.FuncPage00_G1_OnPOSTQUERY(response);
+        assert.deepEqual(page.run('CheckCancellation', cancellationTarget), {error: 'history_search_failed'});
+    }
+    const {page} = cancellationPage(null);
+    assert.equal(page.run('HistorySearch', cancellationTarget).searched, true);
+    page.window.FuncPage00_G1_OnPOSTQUERY({status: 200});
+    page.window._my_Page00_G1.arrData.CNSL_SEQ[0] = '';
+    assert.deepEqual(page.run('CheckCancellation', cancellationTarget), {cancellation_status: 'unknown'});
+});
+
+test('an unexpected cancellation dialog does not call the write handler', () => {
+    const {page, confirmations, prompt} = cancellationPage('G4C001');
+    page.run('HistorySearch', cancellationTarget);
+    page.window.FuncPage00_G1_OnPOSTQUERY({status: 200});
+    page.run('OpenHistoryDetail', cancellationTarget);
+    page.window.FuncPage00_F1_OnPOSTQUERY({status: 200});
+    prompt.text = '상담 내용을 정말 수정하시겠습니까?';
+    assert.deepEqual(page.run('SendCancellation', cancellationTarget), {sent: false});
+    assert.deepEqual(confirmations, []);
 });

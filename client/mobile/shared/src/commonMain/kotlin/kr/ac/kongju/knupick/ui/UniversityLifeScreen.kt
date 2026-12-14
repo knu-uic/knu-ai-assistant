@@ -39,15 +39,31 @@ import kr.ac.kongju.knupick.data.*
     val default = remember(curriculum?.documents, state.profile) { curriculumForStudent(curriculum?.documents.orEmpty(), state.profile) }
     var id by remember(curriculum?.key) { mutableStateOf<Int?>(null) }
     val selected = curriculum?.documents?.firstOrNull { it.content_id == id } ?: default
+    val loadingEmpty = state.universityLoading &&
+        if (state.universityType == "curriculum") selected == null else state.universityLife.groups.isEmpty()
+    val catalogTarget = Triple(state.universityType, state.universityDepartment, state.universityGuidePage)
     RefreshablePage(
-        refreshing = state.universityRefreshing,
-        enabled = connected && !state.universityLoading,
-        onRefresh = { controller.universityLife(refresh = true) },
+        refreshKey = catalogTarget,
+        loadingEmptyContent = loadingEmpty,
+        loadingLabel = if (state.universityType == "curriculum") "교과과정 가져오는 중.." else "안내 가져오는 중..",
+        enabled = connected,
+        refreshing = state.universityLoading,
+        onRefresh = {
+            controller.requestPullRefresh(
+                catalogTarget, refreshing = { it.universityLoading },
+                relevant = {
+                    it.knuServerConnected &&
+                        catalogTarget == Triple(it.universityType, it.universityDepartment, it.universityGuidePage)
+                },
+            ) {
+                controller.universityLife(catalogTarget.first, catalogTarget.second, refresh = true, guidePage = catalogTarget.third)
+            }
+        },
         header = {
             PageTitle(
                 "대학생활", "학과별 교과과정과 학교 생활 안내", syncState = state,
                 refreshStage = "대학생활 목록 갱신 중…".takeIf { state.universityRefreshing },
-            ) { RecentNotificationsButton() }
+            )
         },
     ) {
         Column(Modifier.padding(horizontal = 20.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -101,7 +117,7 @@ import kr.ac.kongju.knupick.data.*
                 RequestUniversityDocument(selected.content_id, controller, connected)
                 UniversityBody(selected.content_id, state, controller, Modifier.weight(1f))
             }
-            else EmptyUniversity(state, "저장된 교과과정 자료가 없습니다.")
+            else if (!loadingEmpty) EmptyUniversity(state, "저장된 교과과정 자료가 없습니다.")
         } else {
             val currentPage = state.universityGuidePage
             val totalPages = state.universityGuideTotalPages
@@ -112,7 +128,7 @@ import kr.ac.kongju.knupick.data.*
             LaunchedEffect(currentPage) { guideList.scrollToItem(0) }
             LazyColumn(Modifier.weight(1f), state = guideList, contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                if (state.universityLife.groups.isEmpty()) item { EmptyUniversity(state, "저장된 안내 자료가 없습니다.") }
+                if (!loadingEmpty && state.universityLife.groups.isEmpty()) item { EmptyUniversity(state, "저장된 안내 자료가 없습니다.") }
                 items(state.universityLife.groups, key = { it.key }) { group ->
                     PickCard(Modifier.clickable { guide = group }) {
                         Caption(group.department ?: "공통")
@@ -132,11 +148,7 @@ import kr.ac.kongju.knupick.data.*
 
 @Composable private fun EmptyUniversity(state: AppState, empty: String) {
     Box(Modifier.fillMaxWidth().padding(16.dp)) {
-        PickCard {
-            if (state.universityLoading && !state.universityRefreshing) Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp); Caption("자료를 불러오는 중…")
-            } else Caption(state.universityListError ?: empty)
-        }
+        PickCard { Caption(state.universityListError ?: empty) }
     }
 }
 
@@ -158,8 +170,9 @@ import kr.ac.kongju.knupick.data.*
                 retry = { controller.universityDocument(id) }, modifier = Modifier.fillMaxSize(), connected = connected)
         } else {
             if (detail != null) DocumentBodyView(detail.html, detail.text, controller.serverUrl, Modifier.fillMaxSize())
-            if (loading && detail == null) CircularProgressIndicator(Modifier.align(Alignment.Center))
-            else if (!connected && detail == null) Box(Modifier.align(Alignment.Center).padding(16.dp)) {
+            if (loading && detail == null) {
+                LoadingStatus("내용 가져오는 중..", Modifier.align(Alignment.Center).padding(horizontal = 24.dp))
+            } else if (!connected && detail == null) Box(Modifier.align(Alignment.Center).padding(16.dp)) {
                 Caption("오프라인에서 열 수 있는 저장 자료가 없습니다.")
             }
             else if (failure != null && detail == null) Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally) {

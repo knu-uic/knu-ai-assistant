@@ -4,11 +4,17 @@ import kr.ac.kongju.knupick.data.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.JsonElement
 import kotlin.time.Clock
+import kotlin.time.Duration.Companion.minutes
+import kotlin.time.TimeMark
+import kotlin.time.TimeSource
 import kotlin.uuid.Uuid
 
 sealed interface LmsRefreshTarget {
@@ -20,13 +26,21 @@ sealed interface LmsRefreshTarget {
     data class Board(val courseId: Int, val category: PortalBoardCategory) : LmsRefreshTarget
 }
 
+data class TimetableLookup(
+    val term: TimetableTerm,
+    val data: JsonElement? = null,
+    val loading: Boolean = true,
+    val error: String? = null,
+)
+
 data class AppState(
     val authenticated: Boolean = false,
     val knuServerConnected: Boolean = false,
     val knuConnectionIssue: String? = null,
     val busy: Boolean = false, val error: String? = null, val message: String? = null,
-    val profile: Profile? = null, val home: HomeData = HomeData(),
+    val profile: Profile? = null, val home: HomeData = HomeData(), val homeLoading: Boolean = false,
     val interestKeywords: List<String> = emptyList(),
+    val hiddenRecommendedNoticeUrls: Set<String> = emptySet(),
     val noticeAlertCategories: List<String> = emptyList(),
     val noticeAlertFilter: NoticeAlertFilter = NoticeAlertFilter(),
     val interestSyncMessage: String? = null,
@@ -44,7 +58,8 @@ data class AppState(
     val universityGuidePage: Int = 1, val universityGuideTotalPages: Int = 0,
     val universityDocument: UniversityDocumentDetail? = null,
     val universityDocumentLoadingId: Int? = null, val universityDocumentError: String? = null,
-    val timetable: JsonElement? = null, val portal: PortalData = PortalData(),
+    val timetable: JsonElement? = null, val timetableLookup: TimetableLookup? = null,
+    val portal: PortalData = PortalData(),
     val tasks: List<LmsTask> = emptyList(), val courses: List<LmsCourse> = emptyList(),
     val accounts: List<LlmAccount> = emptyList(), val school: SchoolModel = SchoolModel(),
     val models: Map<String, List<String>> = emptyMap(), val chatSource: String = "school",
@@ -70,11 +85,19 @@ data class AppState(
     val devicePortalStoredAt: Long? = null,
     val backgroundLmsIssue: String? = null,
     val requestedScreen: String? = null,
+    val requestedLmsConversation: Long? = null,
+    val lmsInboxRefreshRevision: Int = 0,
+    val lmsInboxCacheRevision: Int = 0,
+    val lmsInboxReadPreview: Pair<Long, LmsInboxMessage>? = null,
+    val lmsInboxConversationHead: Pair<Long, LmsInboxHead>? = null,
+    val lmsInboxReadTargets: Set<Long?> = emptySet(),
+    val lmsInboxBackgroundRefreshing: Boolean = false,
     val requestedLmsItem: LmsCourseItemTarget? = null,
     val requestedPortalPost: PortalBoardTarget? = null,
     val lmsTab: String = "courses",
     val lmsCourseContents: Map<Int, LmsCourseContent> = emptyMap(),
     val lmsRefreshStages: Map<LmsRefreshTarget, String> = emptyMap(),
+    val lmsBackgroundReadTargets: Set<LmsRefreshTarget> = emptySet(),
     val lmsRefreshErrors: Map<LmsRefreshTarget, String> = emptyMap(),
     val lmsAssignmentGroups: Map<Int, List<LmsAssignmentGroup>> = emptyMap(),
     val lmsCourseAnnouncements: Map<Int, List<LmsCourseAnnouncement>> = emptyMap(),
@@ -93,6 +116,8 @@ data class AppState(
         }
     }
 
+    val lmsInboxRefreshing: Boolean get() = lmsInboxReadTargets.isNotEmpty()
+
     fun courseIdForTask(task: LmsTask): Int? = task.courseIdIn(courses)
 }
 
@@ -103,6 +128,7 @@ class AppController(
     private val contentCacheStore: ContentCacheStore? = null,
     private val chatCacheStore: ChatCacheStore? = null,
     private val schoolClock: Clock = Clock.System,
+    private val inboxTimeSource: TimeSource = TimeSource.Monotonic,
 ) {
     private companion object {
         const val HOME_REFRESH_INTERVAL_MILLIS = 20_000L
@@ -117,16 +143,21 @@ class AppController(
 
     private data class DeviceSyncRequest(
         val kind: String, val section: PortalAcademicSection?, val password: String?, val reconnect: Boolean,
+        val initialLogin: DevicePortalLogin? = null,
     ) {
         val key get() = section?.name ?: kind
     }
 
     private var scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private var timetableLookupJob: Job? = null
+    private var checkedDefaultTimetableFor: TimetableTerm? = null
     private var codexJob: Job? = null
     private var historyJob: Job? = null
     private var schoolModelJob: Job? = null
     private var schoolModelRequest = 0L
     private var academicSyncJob: Job? = null
+    private var deviceAcademicWatch: Job? = null
+    private val academicReconcileMutex = Mutex()
     private var devicePortalJob: Job? = null
     private val deviceSyncQueue = ArrayDeque<DeviceSyncRequest>()
     private var universityJob: Job? = null
@@ -156,6 +187,7 @@ class AppController(
     private var academicRefreshPending = false
     private var foreground = false
     private var homeVisible = false
+    private var visibleAcademicSection: PortalAcademicSection? = null
     private var homeETag: String? = null
     private var closed = false
     private var chatVisible = false
@@ -166,6 +198,7 @@ class AppController(
     private val mutableState = MutableStateFlow(initialState())
     val state = mutableState.asStateFlow()
     val serverUrl get() = api.store.serverUrl
+    val canLoginWithoutServer get() = devicePortal?.supportsCanvasTokens == true
     val devicePortalAvailable get() = devicePortal != null
     val noticeAlertsAvailable get() = noticeAlertStore?.available == true
 
@@ -376,6 +409,7 @@ class AppController(
     fun openLms(target: LmsCourseItemTarget? = null) {
         mutableState.update {
             if (!it.authenticated) it else it.copy(requestedScreen = "lms", requestedLmsItem = target, requestedPortalPost = null,
+                requestedLmsConversation = null, lmsInboxConversationHead = null,
                 lmsTab = if (target == null) "tasks" else it.lmsTab)
         }
     }
@@ -401,7 +435,195 @@ class AppController(
     fun consumePortalPostRequest(target: PortalBoardTarget) {
         mutableState.update { if (it.requestedPortalPost == target) it.copy(requestedPortalPost = null) else it }
     }
-    fun selectLmsTab(tab: String) { if (tab in listOf("courses", "tasks")) mutableState.update { it.copy(lmsTab = tab) } }
+    fun selectLmsTab(tab: String) {
+        if (tab in listOf("courses", "tasks", "inbox")) mutableState.update {
+            it.copy(lmsTab = tab, requestedLmsConversation = if (tab == "inbox") it.requestedLmsConversation else null,
+                lmsInboxConversationHead = it.lmsInboxConversationHead.takeIf { _ -> tab == "inbox" })
+        }
+    }
+
+    fun openLmsInbox(conversationId: Long? = null) {
+        val selected = conversationId?.takeIf { it > 0 }
+        mutableState.update {
+            if (!it.authenticated) it else it.copy(requestedScreen = "lms", lmsTab = "inbox",
+                requestedLmsConversation = selected,
+                lmsInboxConversationHead = it.lmsInboxConversationHead?.takeIf { head -> head.first == selected },
+                requestedLmsItem = null, requestedPortalPost = null)
+        }
+    }
+
+    suspend fun loadLmsCourseRecipients(
+        courseId: Int, role: LmsRecipientRole, search: String, nextPage: String?,
+    ): LmsCourseRecipientPage =
+        requireNotNull(devicePortal).lmsCourseRecipients(requireNotNull(state.value.profile?.student_id), courseId, role, search, nextPage)
+
+    suspend fun sendLmsMessage(draft: LmsInboxDraft): List<Long> {
+        val activeScope = scope
+        val student = requireNotNull(state.value.profile?.student_id)
+        val server = serverUrl
+        return requireNotNull(devicePortal).sendLmsMessage(student, draft).also {
+            if (scope === activeScope && serverUrl == server) lmsInboxCacheChanged(server, student, true, emptyMap())
+        }
+    }
+
+    suspend fun openLmsAttachment(attachment: LmsInboxAttachment) =
+        requireNotNull(devicePortal).openLmsAttachment(requireNotNull(state.value.profile?.student_id), attachment)
+
+    suspend fun downloadLmsAttachment(attachment: LmsInboxAttachment) =
+        requireNotNull(devicePortal).downloadLmsAttachment(requireNotNull(state.value.profile?.student_id), attachment)
+
+    private data class InboxReadKey<K>(val scope: CoroutineScope, val server: String, val student: String, val target: K)
+    private val inboxPageReads = mutableMapOf<InboxReadKey<String?>, Deferred<LmsInboxPage>>()
+    private val inboxConversationReads = mutableMapOf<InboxReadKey<Long>, Deferred<LmsInboxConversation>>()
+    private var lastInboxListRead: TimeMark? = null
+
+    suspend fun loadLmsInbox(nextPage: String?, previous: List<LmsInboxEntry> = emptyList()): LmsInboxPage =
+        completeInboxRead(inboxPageReads, nextPage, finished = {
+            if (nextPage == null) lastInboxListRead = inboxTimeSource.markNow()
+        }) { student -> lmsInbox(student, nextPage, previous) }
+
+    internal suspend fun loadLmsInboxAfterDetail(): LmsInboxPage? = withContext(Dispatchers.Main.immediate) {
+        val student = state.value.profile?.student_id ?: return@withContext null
+        val running = inboxPageReads[InboxReadKey(scope, serverUrl, student, null)]
+        if (running != null) return@withContext running.await()
+        if (lastInboxListRead?.elapsedNow()?.let { it < 1.minutes } == true) null else loadLmsInbox(null)
+    }
+
+    private suspend fun <K, T : Any> completeInboxRead(
+        pending: MutableMap<InboxReadKey<K>, Deferred<T>>, target: K,
+        finished: (T?) -> Unit = {},
+        read: suspend DevicePortalClient.(String) -> T,
+    ): T = withContext(Dispatchers.Main.immediate) {
+        val student = requireNotNull(state.value.profile?.student_id)
+        val portal = requireNotNull(devicePortal)
+        val activeScope = scope
+        val server = serverUrl
+        val key = InboxReadKey(activeScope, server, student, target)
+        fun current() = !closed && scope === activeScope && serverUrl == server &&
+            state.value.authenticated && state.value.profile?.student_id == student
+
+        if (!current()) throw CancellationException()
+        // Store the result in the account scope even if the screen stops awaiting it.
+        val request = pending[key] ?: activeScope.async(start = CoroutineStart.LAZY) {
+            var result: T? = null
+            try {
+                if (!current()) throw CancellationException()
+                updateInboxReadTargets(activeScope, server, student)
+                portal.read(student).also {
+                    if (!current()) throw CancellationException()
+                    result = it
+                }
+            } finally {
+                pending.remove(key)
+                if (current()) {
+                    finished(result)
+                    updateInboxReadTargets(activeScope, server, student)
+                }
+            }
+        }.also { pending[key] = it }
+        request.await()
+    }
+
+    private fun updateInboxReadTargets(activeScope: CoroutineScope, server: String, student: String) {
+        val loading = buildSet<Long?> {
+            if (inboxPageReads.keys.any { it.scope === activeScope && it.server == server && it.student == student }) add(null)
+            inboxConversationReads.keys.forEach {
+                if (it.scope === activeScope && it.server == server && it.student == student) add(it.target)
+            }
+        }
+        mutableState.update { it.copy(lmsInboxReadTargets = loading) }
+    }
+
+    private val pendingPullRefreshes = mutableSetOf<Pair<CoroutineScope, Any>>()
+
+    internal fun requestPullRefresh(
+        target: Any,
+        refreshing: (AppState) -> Boolean,
+        relevant: (AppState) -> Boolean = { true },
+        refresh: suspend () -> Unit,
+    ): Boolean {
+        val activeScope = scope
+        val server = serverUrl
+        val student = state.value.profile?.student_id
+        val key = activeScope to target
+        fun current(state: AppState) = !closed && scope === activeScope && serverUrl == server &&
+            state.profile?.student_id == student && relevant(state)
+
+        val active = state.value
+        if (!current(active)) return false
+        if (key in pendingPullRefreshes) return true
+        if (!refreshing(active)) {
+            activeScope.launch(start = CoroutineStart.UNDISPATCHED) { refresh() }
+            return false
+        }
+        pendingPullRefreshes += key
+        activeScope.launch {
+            val ready = try {
+                state.first { !current(it) || !refreshing(it) }
+            } finally {
+                pendingPullRefreshes.remove(key)
+            }
+            if (current(ready)) refresh()
+        }
+        return true
+    }
+
+    fun setLmsInboxBackgroundRefreshing(refreshing: Boolean) {
+        mutableState.update { it.copy(lmsInboxBackgroundRefreshing = refreshing && it.authenticated) }
+    }
+
+    fun setLmsBackgroundReadTargets(server: String, student: String?, targets: Set<LmsRefreshTarget>) {
+        if (serverUrl != server) return
+        mutableState.update {
+            if (it.profile?.student_id != student) it
+            else it.copy(lmsBackgroundReadTargets = if (it.authenticated) targets else emptySet())
+        }
+    }
+
+    fun lmsInboxCacheChanged(server: String, student: String, listChanged: Boolean, heads: Map<Long, LmsInboxHead>) {
+        if (serverUrl != server) return
+        mutableState.update {
+            if (!it.authenticated || it.profile?.student_id != student) it
+            else {
+                val selected = it.requestedLmsConversation
+                val head = selected?.let { id -> heads[id]?.let { value -> id to value } }
+                it.copy(
+                    lmsInboxCacheRevision = if (listChanged) it.lmsInboxCacheRevision + 1 else it.lmsInboxCacheRevision,
+                    lmsInboxConversationHead = head ?: it.lmsInboxConversationHead,
+                )
+            }
+        }
+    }
+
+    internal suspend fun cachedLmsInbox(): LmsInboxCache =
+        state.value.profile?.student_id?.let { devicePortal?.cachedLmsInbox(it) } ?: LmsInboxCache()
+
+    internal suspend fun cachedLmsInboxUnread(): LmsInboxUnreadSummary? =
+        state.value.profile?.student_id?.let { devicePortal?.cachedLmsInboxUnread(it) }
+
+    suspend fun loadLmsConversation(conversationId: Long): LmsInboxConversation =
+        completeInboxRead(inboxConversationReads, conversationId, finished = { conversation ->
+            val latest = conversation?.messages?.lastOrNull { !it.isSystemMessage }
+            if (latest != null) mutableState.update {
+                it.copy(lmsInboxReadPreview = conversationId to latest, lmsInboxCacheRevision = it.lmsInboxCacheRevision + 1)
+            }
+        }) { student -> lmsConversation(student, conversationId) }
+
+    suspend fun cachedLmsConversation(conversationId: Long): CourseListSnapshot<LmsInboxConversation>? =
+        state.value.profile?.student_id?.let { devicePortal?.cachedLmsConversation(it, conversationId) }
+
+    suspend fun deleteLmsConversation(conversationId: Long): Boolean {
+        val portal = requireNotNull(devicePortal)
+        val student = requireNotNull(state.value.profile?.student_id)
+        return scope.async { portal.deleteLmsConversation(student, conversationId) }.await()
+    }
+
+    suspend fun deleteLmsMessage(conversationId: Long, messageId: Long): LmsInboxMessageRemoval {
+        val portal = requireNotNull(devicePortal)
+        val student = requireNotNull(state.value.profile?.student_id)
+        return scope.async { portal.deleteLmsMessage(student, conversationId, messageId) }.await()
+    }
+
     fun loadLmsInvitations() {
         val portal = devicePortal ?: return
         val active = state.value
@@ -457,15 +679,23 @@ class AppController(
         }
     }
 
+    private val queuedLmsRefreshes = mutableSetOf<Pair<Long, LmsRefreshTarget>>()
+    private val courseListLocks = mutableMapOf<LmsRefreshTarget, Mutex>()
+    private val assignmentCommentSends = mutableSetOf<Triple<Long, Int, Long>>()
+
     private fun readLms(
-        target: LmsRefreshTarget, stage: String,
-        read: suspend (server: String, student: String, current: () -> Boolean, onStep: (String) -> Unit) -> Unit,
+        target: LmsRefreshTarget, stage: String, refresh: Boolean = false,
+        read: suspend (server: String, student: String, current: () -> Boolean, onStep: (String) -> Unit, refresh: Boolean) -> Unit,
     ) {
         val active = state.value
         val student = active.profile?.student_id?.takeIf { active.authenticated && !closed } ?: return
-        if (target in active.lmsRefreshStages) return
         val server = serverUrl
         val epoch = stateEpoch
+        val refreshKey = epoch to target
+        if (target in active.lmsRefreshStages) {
+            if (refresh) queuedLmsRefreshes += refreshKey
+            return
+        }
         fun current() = !closed && epoch == stateEpoch && serverUrl == server &&
             state.value.authenticated && state.value.profile?.student_id == student
         fun progress(value: String) {
@@ -475,19 +705,23 @@ class AppController(
             lmsRefreshErrors = it.lmsRefreshErrors - target) }
         scope.launch {
             try {
-                read(server, student, ::current, ::progress)
+                read(server, student, ::current, ::progress, refresh)
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
                 if (current()) mutableState.update { it.copy(lmsRefreshErrors = it.lmsRefreshErrors + (target to e.userMessage())) }
             } finally {
-                if (current()) mutableState.update { it.copy(lmsRefreshStages = it.lmsRefreshStages - target) }
+                val queued = queuedLmsRefreshes.remove(refreshKey)
+                if (current()) {
+                    mutableState.update { it.copy(lmsRefreshStages = it.lmsRefreshStages - target) }
+                    if (queued) readLms(target, stage, refresh = true, read = read)
+                }
             }
         }
     }
 
     fun refreshLmsCourses() {
         val portal = devicePortal ?: return sync("lms", null)
-        refreshLmsSnapshot(LmsRefreshTarget.Courses, "수강 과목 갱신 중…") { server, student, _ ->
+        refreshLmsSnapshot(LmsRefreshTarget.Courses, "수강 과목 갱신 중…", refresh = true) { server, student, _, _ ->
             portal.refreshLmsCourses(server, student)
         }
     }
@@ -496,25 +730,28 @@ class AppController(
         val portal = devicePortal ?: return sync("lms", null)
         val favorites = state.value.favoriteCourseIds
         val courseIds = selectedCourseIds.filter { it in favorites }.toSet().ifEmpty { favorites }
-        refreshLmsSnapshot(LmsRefreshTarget.Todo, "과제·퀴즈 확인 중…") { server, student, progress ->
+        refreshLmsSnapshot(LmsRefreshTarget.Todo, "과제·퀴즈 확인 중…", refresh = true) { server, student, progress, _ ->
             portal.refreshLmsTodo(server, student, courseIds, progress)
         }
     }
 
-    fun refreshLmsBoard(courseId: Int, category: PortalBoardCategory) {
+    fun refreshLmsBoard(courseId: Int, category: PortalBoardCategory, refresh: Boolean = true) {
         val portal = devicePortal ?: return
-        refreshLmsSnapshot(LmsRefreshTarget.Board(courseId, category), "${category.label} 갱신 중…") { server, student, _ ->
-            portal.refreshLmsBoard(server, student, courseId, category)
+        refreshLmsSnapshot(LmsRefreshTarget.Board(courseId, category), "${category.label} 갱신 중…", refresh) { server, student, _, forced ->
+            val cached = localData(student)?.portal_boards
+            if (forced || cached?.isFresh(courseId, category, Clock.System.now().toEpochMilliseconds()) != true) {
+                portal.refreshLmsBoard(server, student, courseId, category)
+            }
         }
     }
 
     private fun refreshLmsSnapshot(
-        target: LmsRefreshTarget, stage: String,
-        read: suspend (server: String, student: String, onStep: (String) -> Unit) -> Unit,
-    ) = readLms(target, stage) { server, student, current, progress ->
+        target: LmsRefreshTarget, stage: String, refresh: Boolean = false,
+        read: suspend (server: String, student: String, onStep: (String) -> Unit, refresh: Boolean) -> Unit,
+    ) = readLms(target, stage, refresh) { server, student, current, progress, forced ->
         val before = localData(student)
         try {
-            read(server, student, progress)
+            read(server, student, progress, forced)
         } finally {
             if (current()) {
                 val saved = localData(student)
@@ -533,28 +770,207 @@ class AppController(
     }
 
     fun loadLmsCourse(courseId: Int, refresh: Boolean = false) {
-        if (courseId <= 0 || (!refresh && courseId in state.value.lmsCourseContents)) return
-        readLms(LmsRefreshTarget.Weekly(courseId), "주차별 학습 갱신 중…") { _, student, current, _ ->
-            val content = devicePortal?.courseContent(student, courseId)
-                ?: throw UnsupportedOperationException("학교 LMS 원문에서 강의 목록을 확인해주세요.")
-            if (current()) mutableState.update { it.copy(lmsCourseContents = it.lmsCourseContents + (courseId to content)) }
+        val portal = devicePortal ?: return
+        readCachedLms(courseId, LmsRefreshTarget.Weekly(courseId), "주차별 학습 갱신 중…", refresh,
+            cache = portal::cachedCourseContent, load = portal::courseContent) { value ->
+            val updated = value.withKnownLearningDetails(lmsCourseContents[courseId])
+            copy(lmsCourseContents = lmsCourseContents + (courseId to updated))
         }
     }
-    fun loadLmsAssignments(courseId: Int) {
+
+    fun loadLmsAssignments(courseId: Int, refresh: Boolean = false) {
+        val portal = devicePortal ?: return
+        readCachedLms(courseId, LmsRefreshTarget.Assignments(courseId), "과제 및 평가 갱신 중…", refresh,
+            cache = portal::cachedCourseAssignments, load = portal::courseAssignments) { groups ->
+            copy(lmsAssignmentGroups = lmsAssignmentGroups + (courseId to groups))
+        }
+    }
+
+    internal suspend fun loadLmsAssignmentDetail(courseId: Int, assignmentId: Long): LmsAssignmentDetail =
+        updateLmsAssignmentDetail(courseId, assignmentId) { server, student, course ->
+            courseAssignmentDetail(server, student, course, assignmentId)
+        }
+
+    internal suspend fun loadLmsAssignmentComments(courseId: Int, assignmentId: Long): List<LmsAssignmentComment> =
+        withAssignmentCommentAccess(courseId) { server, student -> courseAssignmentComments(server, student, courseId, assignmentId) }
+
+    internal val classicQuizAvailable get() = devicePortal?.supportsClassicQuiz == true
+
+    internal suspend fun classicQuiz(
+        courseId: Int, assignmentId: Long, quizId: Long, request: LmsQuizRequest,
+    ): LmsClassicQuiz = withContext(Dispatchers.Main.immediate) {
+        val operation: suspend () -> LmsClassicQuiz = {
+            val course = requireNotNull(state.value.courses.firstOrNull { it.course_id == courseId })
+            withAssignmentCommentAccess(courseId) { server, student ->
+                courseClassicQuiz(server, student, course, assignmentId, quizId, request)
+            }.also { quiz ->
+                if (quiz.submitted) mutableState.update { latest ->
+                    val groups = latest.lmsAssignmentGroups[courseId] ?: return@update latest
+                    val alreadyGraded = groups.any { group ->
+                        group.assignments.any { it.id == assignmentId && it.submissionStatus == LmsSubmissionStatus.Graded }
+                    }
+                    if (alreadyGraded) latest else latest.copy(lmsAssignmentGroups = latest.lmsAssignmentGroups +
+                        (courseId to groups.withAssignmentStatus(assignmentId, LmsSubmissionStatus.Submitted)))
+                }
+            }
+        }
+        if (request == LmsQuizRequest.Read) operation()
+        else scope.async(start = CoroutineStart.UNDISPATCHED) { operation() }.await()
+    }
+
+    internal suspend fun saveQuizDraft(
+        courseId: Int, quizId: Long, attempt: LmsQuizAttempt, questionId: Long, answer: JsonElement,
+    ) = withContext(Dispatchers.Main.immediate) {
+        scope.async(start = CoroutineStart.UNDISPATCHED) {
+            val course = requireNotNull(state.value.courses.firstOrNull { it.course_id == courseId })
+            withAssignmentCommentAccess(courseId) { server, student ->
+                saveClassicQuizDraft(server, student, course, quizId, attempt, questionId, answer)
+            }
+        }.await()
+    }
+
+    internal suspend fun sendLmsAssignmentComment(courseId: Int, assignmentId: Long, text: String): LmsAssignmentCommentResult =
+        withContext(Dispatchers.Main.immediate) {
+            scope.async(start = CoroutineStart.UNDISPATCHED) {
+                val key = Triple(stateEpoch, courseId, assignmentId)
+                require(assignmentCommentSends.add(key)) { "이미 코멘트를 보내고 있어요." }
+                try {
+                    withAssignmentCommentAccess(courseId) { server, student ->
+                        sendCourseAssignmentComment(server, student, courseId, assignmentId, text)
+                    }
+                } finally {
+                    assignmentCommentSends.remove(key)
+                }
+            }.await()
+        }
+
+    private suspend fun <T> withAssignmentCommentAccess(
+        courseId: Int, request: suspend DevicePortalClient.(String, String) -> T,
+    ): T =
+        withContext(Dispatchers.Main.immediate) {
+            val portal = requireNotNull(devicePortal)
+            val student = requireNotNull(state.value.profile?.student_id)
+            val server = serverUrl
+            val epoch = stateEpoch
+            fun current() = !closed && server == serverUrl && epoch == stateEpoch && state.value.authenticated &&
+                state.value.profile?.student_id == student && state.value.courses.any { it.course_id == courseId }
+            if (!current()) throw CancellationException()
+            portal.request(server, student).also {
+                if (!current()) throw CancellationException()
+            }
+        }
+
+    internal suspend fun submitLmsAssignment(
+        courseId: Int, assignmentId: Long, draft: LmsAssignmentDraft, onStep: (String) -> Unit,
+    ): LmsAssignmentDetail = withContext(Dispatchers.Main.immediate) {
+        scope.async(start = CoroutineStart.UNDISPATCHED) {
+            updateLmsAssignmentDetail(courseId, assignmentId) { server, student, course ->
+                submitCourseAssignment(server, student, course, assignmentId, draft, onStep)
+            }
+        }.await()
+    }
+
+    private suspend fun updateLmsAssignmentDetail(
+        courseId: Int, assignmentId: Long,
+        request: suspend DevicePortalClient.(String, String, LmsCourse) -> LmsAssignmentDetail,
+    ): LmsAssignmentDetail =
+        withContext(Dispatchers.Main.immediate) {
+            val portal = requireNotNull(devicePortal)
+            val active = state.value
+            val student = requireNotNull(active.profile?.student_id)
+            val course = requireNotNull(active.courses.firstOrNull { it.course_id == courseId })
+            val server = serverUrl
+            val epoch = stateEpoch
+            fun current() = !closed && server == serverUrl && epoch == stateEpoch && state.value.authenticated &&
+                state.value.courses.any { it.course_id == courseId && it.term == course.term }
+            val target = LmsRefreshTarget.Assignments(courseId)
+            courseListLocks.getOrPut(target) { Mutex() }.withLock {
+                if (!current()) throw CancellationException()
+                val detail = portal.request(server, student, course)
+                if (!current()) throw CancellationException()
+                detail.assignment.submissionStatus?.let { status ->
+                    mutableState.update { latest ->
+                        val groups = latest.lmsAssignmentGroups[courseId] ?: return@update latest
+                        latest.copy(lmsAssignmentGroups = latest.lmsAssignmentGroups +
+                            (courseId to groups.withAssignmentStatus(assignmentId, status)))
+                    }
+                }
+                detail
+            }
+        }
+
+    internal suspend fun lmsAssignmentImage(courseId: Int, url: String): ByteArray =
+        requireNotNull(devicePortal).courseAssignmentImage(requireNotNull(state.value.profile?.student_id), courseId, url)
+
+    internal suspend fun downloadLmsAssignmentFile(courseId: Int, url: String) =
+        requireNotNull(devicePortal).downloadCourseAssignmentFile(requireNotNull(state.value.profile?.student_id), courseId, url)
+
+    fun loadLmsAnnouncements(courseId: Int, refresh: Boolean = false) {
+        val portal = devicePortal ?: return
+        readCachedLms(courseId, LmsRefreshTarget.Announcements(courseId), "과목 공지 갱신 중…", refresh,
+            cache = portal::cachedCourseAnnouncements, load = portal::courseAnnouncements) { notices ->
+            copy(lmsCourseAnnouncements = lmsCourseAnnouncements + (courseId to notices))
+        }
+    }
+
+    internal fun refreshLmsAssignmentStatus(courseId: Int, assignmentId: Long) =
+        refreshCourseItem(courseId, LmsRefreshTarget.Assignments(courseId),
+            load = { server, student, course -> refreshCourseAssignmentStatus(server, student, course, assignmentId) }) { status ->
+            val groups = lmsAssignmentGroups[courseId] ?: return@refreshCourseItem this
+            copy(lmsAssignmentGroups = lmsAssignmentGroups + (courseId to groups.withAssignmentStatus(assignmentId, status)))
+        }
+
+    internal fun refreshLmsVideoStatus(courseId: Int, moduleItemId: Long) =
+        refreshCourseItem(courseId, LmsRefreshTarget.Weekly(courseId),
+            load = { server, student, course -> refreshCourseVideoStatus(server, student, course, moduleItemId) }) { item ->
+            val content = lmsCourseContents[courseId] ?: return@refreshCourseItem this
+            copy(lmsCourseContents = lmsCourseContents + (courseId to content.withVideoStatus(item)))
+        }
+
+    private fun <T : Any> refreshCourseItem(
+        courseId: Int, target: LmsRefreshTarget,
+        load: suspend DevicePortalClient.(String, String, LmsCourse) -> T?, apply: AppState.(T) -> AppState,
+    ) {
+        val portal = devicePortal ?: return
         val active = state.value
-        if (active.courses.none { it.course_id == courseId }) return
-        readLms(LmsRefreshTarget.Assignments(courseId), "과제 및 평가 갱신 중…") { _, student, current, _ ->
-            val groups = devicePortal?.courseAssignments(student, courseId)
-                ?: throw IllegalArgumentException("학교 LMS에서 과제 목록을 확인해주세요.")
-            if (current()) mutableState.update { it.copy(lmsAssignmentGroups = it.lmsAssignmentGroups + (courseId to groups)) }
+        val student = active.profile?.student_id?.takeIf { active.authenticated && !closed } ?: return
+        val course = active.courses.firstOrNull { it.course_id == courseId } ?: return
+        val server = serverUrl
+        val epoch = stateEpoch
+        fun current() = !closed && server == serverUrl && epoch == stateEpoch &&
+            state.value.courses.any { it.course_id == courseId && it.term == course.term }
+        scope.launch {
+            try {
+                courseListLocks.getOrPut(target) { Mutex() }.withLock {
+                    if (!current()) return@withLock
+                    val result = portal.load(server, student, course) ?: return@withLock
+                    if (current()) mutableState.update { it.apply(result) }
+                }
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { /* Keep the last confirmed status on the list. */ }
         }
     }
-    fun loadLmsAnnouncements(courseId: Int) {
-        if (state.value.courses.none { it.course_id == courseId }) return
-        readLms(LmsRefreshTarget.Announcements(courseId), "과목 공지 갱신 중…") { _, student, current, _ ->
-            val notices = devicePortal?.courseAnnouncements(student, courseId)
-                ?: throw IllegalArgumentException("학교 LMS에서 공지 목록을 확인해주세요.")
-            if (current()) mutableState.update { it.copy(lmsCourseAnnouncements = it.lmsCourseAnnouncements + (courseId to notices)) }
+
+    private fun <T> readCachedLms(
+        courseId: Int, target: LmsRefreshTarget, stage: String, refresh: Boolean,
+        cache: suspend (String, String, LmsCourse) -> CourseListSnapshot<T>?,
+        load: suspend (String, Int) -> T,
+        apply: AppState.(T) -> AppState,
+    ) {
+        val course = state.value.courses.firstOrNull { it.course_id == courseId } ?: return
+        readLms(target, stage, refresh) { server, student, current, _, forced ->
+            courseListLocks.getOrPut(target) { Mutex() }.withLock {
+                fun activeCourse() = current() && state.value.courses.any { it.course_id == courseId && it.term == course.term }
+                if (!activeCourse()) return@withLock
+                val saved = cache(server, student, course)
+                if (!activeCourse()) return@withLock
+                if (saved != null) {
+                    mutableState.update { it.apply(saved.value) }
+                    if (!forced && saved.observation.isFresh(Clock.System.now().toEpochMilliseconds())) return@withLock
+                }
+                val result = load(student, courseId)
+                if (activeCourse()) mutableState.update { it.apply(result) }
+            }
         }
     }
 
@@ -590,10 +1006,59 @@ class AppController(
         }
     }
 
+    private suspend fun reconcileDeviceAcademic(student: String, pull: Boolean, verifyServer: Boolean = false) = academicReconcileMutex.withLock {
+        val native = devicePortal ?: return@withLock
+        val server = serverUrl
+        val token = api.store.token ?: return@withLock
+        fun current() = !closed && serverUrl == server && api.store.token == token && state.value.profile?.student_id == student
+        if (!current()) return@withLock
+        if (state.value.profile?.academic_sync != true || !state.value.knuServerConnected) {
+            if (!verifyServer || !knuProfile().academic_sync || !current()) return@withLock
+        }
+        val sent = native.cached(server, student)?.pendingAcademicUpload()
+        if (sent == null && !pull) return@withLock
+        val snapshot = api.academicSnapshot(sent)
+        currentCoroutineContext().ensureActive()
+        if (current()) native.updateAcademicCache(server, student) { it.reconcileAcademic(snapshot, sent) }?.let(::applyLocal)
+    }
+
+    private fun startDeviceAcademicWatch() {
+        val active = state.value
+        if (devicePortal == null || !foreground || !active.knuServerConnected || deviceAcademicWatch?.isActive == true) return
+        val student = active.profile?.takeIf { it.academic_sync }?.student_id ?: return
+        val server = serverUrl
+        val token = api.store.token ?: return
+        fun current() = !closed && foreground && serverUrl == server && api.store.token == token &&
+            state.value.profile?.student_id == student
+        deviceAcademicWatch = scope.launch {
+            var retry = 1000L
+            while (current()) {
+                try {
+                    api.watchAcademicChanges {
+                        if (!current()) throw CancellationException()
+                        reconcileDeviceAcademic(student, pull = true)
+                        retry = 1000L
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    if (e is ApiException && e.status == 401 && current()) {
+                        handleServerUnauthorized()
+                        return@launch
+                    }
+                }
+                if (current()) delay(retry)
+                retry = (retry * 2).coerceAtMost(30_000L)
+            }
+        }
+    }
+
     private suspend fun uploadLocal(value: DevicePortalData) = deviceUploadMutex.withLock {
-        if (value.synced_at <= 0 || value.name.isBlank() || value.major.isBlank() || api.store.token.isNullOrBlank()) return@withLock
+        if (value.synced_at <= 0 || api.store.token.isNullOrBlank()) return@withLock
         val token = api.store.token
         try {
+            reconcileDeviceAcademic(value.student_id, pull = false)
+            if (api.store.token != token || value.name.isBlank() || value.major.isBlank()) return@withLock
             api.saveDevicePortal(value)
             if (api.store.token != token) return@withLock
             mutableState.update { if (it.schoolSyncFailed || it.manualAcademicSyncStage != null || it.academicSectionStages.isNotEmpty()) it
@@ -615,12 +1080,6 @@ class AppController(
             return
         }
         val server = serverUrl
-        val cached = native.cached(server, student)
-        if (cached != null && cached.synced_at > 0 && cached.needsSchoolProfileRefresh(schoolClock.now())) {
-            startDevicePortalSync(student, null, "profile")
-            startDevicePortalSync(student, null, section = section)
-            return
-        }
         val epoch = stateEpoch
         fun current() = !closed && epoch == stateEpoch && serverUrl == server &&
             state.value.authenticated && state.value.profile?.student_id == student
@@ -660,15 +1119,15 @@ class AppController(
 
     private fun startDevicePortalSync(
         studentId: String, password: String?, kind: String = "portal", section: PortalAcademicSection? = null,
-        reconnect: Boolean = false,
+        reconnect: Boolean = false, rerunActive: Boolean = false, initialLogin: DevicePortalLogin? = null,
     ) {
         val native = devicePortal ?: return
-        val request = DeviceSyncRequest(kind, section, password, reconnect)
+        val request = DeviceSyncRequest(kind, section, password, reconnect, initialLogin)
         if (reconnect) {
             deviceSyncQueue.removeAll { it.key == request.key }
             deviceSyncQueue.addFirst(request)
         } else {
-            if (state.value.manualAcademicSyncKind == request.key || deviceSyncQueue.any { it.key == request.key }) return
+            if ((!rerunActive && state.value.manualAcademicSyncKind == request.key) || deviceSyncQueue.any { it.key == request.key }) return
             deviceSyncQueue.addLast(request)
         }
         mutableState.update { it.copy(queuedSchoolSyncKinds = deviceSyncQueue.map { request -> request.key }.toSet()) }
@@ -702,32 +1161,20 @@ class AppController(
                     queuedSchoolSyncKinds = deviceSyncQueue.map { queued -> queued.key }.toSet(),
                     manualAcademicSyncStage = stage, academicSyncIssue = null, error = null, message = null) }
             }
-            fun queueProfileFollowUps() {
-                for (section in listOf(PortalAcademicSection.Grades, PortalAcademicSection.Credits)) {
-                    // Keep the pending academic requests in order and finish these reads before closing the portal.
-                    val boundary = deviceSyncQueue.indexOfFirst { it.section == null || it.reconnect }
-                        .takeIf { it >= 0 } ?: deviceSyncQueue.size
-                    val existing = deviceSyncQueue.indexOfFirst { it.section == section }
-                    if (existing in 0 until boundary || deviceSyncQueue.getOrNull(existing)?.reconnect == true) continue
-                    val followUp = if (existing >= 0) deviceSyncQueue.removeAt(existing)
-                        else DeviceSyncRequest("portal", section, null, false)
-                    deviceSyncQueue.add(boundary, followUp)
-                }
-                mutableState.update { it.copy(queuedSchoolSyncKinds = deviceSyncQueue.map { queued -> queued.key }.toSet()) }
-            }
             while (current() && deviceSyncQueue.isNotEmpty()) {
                 var work = beginNext("학교 연결 중…")
                 var credentialsUpdated = !work.reconnect
                 try {
-                    if (work.kind == "profile" && !work.reconnect &&
-                        localData(studentId)?.needsSchoolProfileRefresh(schoolClock.now()) != true) continue
                     if (work.reconnect) {
                         val password = requireNotNull(work.password)
                         val login = native.reauthenticate(studentId, password, progress)
                         if (!current()) return@launch
                         if (login.studentId != studentId) throw SchoolPortalLoginRequired("학교 계정과 앱에 연결된 학번이 다릅니다.")
-                        progress("KNU 서버에 새 비밀번호 저장 중…")
-                        replaceSchoolCredentials(server, login, password)
+                        if (server.isNotBlank() || !native.supportsCanvasTokens) {
+                            progress("KNU 서버에 새 비밀번호 저장 중…")
+                            replaceSchoolCredentials(server, login, password)
+                        }
+                        native.ensureCanvasToken(studentId, progress)
                         if (!current()) return@launch
                         credentialsUpdated = true
                         mutableState.update { it.copy(schoolSyncFailed = false, academicSyncIssue = null) }
@@ -736,22 +1183,41 @@ class AppController(
                             continue
                         }
                     }
-                    if (work.section != null || work.kind == "profile") {
+                    if (work.kind == "profile") {
+                        val saved = localData(studentId) ?: continue
+                        if (!foreground || !saved.needsSchoolProfileRefresh(schoolClock.now())) continue
+                        native.synchronizeProfile(studentId, work.password, progress)?.let(::savePartial)
+                    } else if (work.kind == "screen") {
+                        val section = requireNotNull(work.section)
+                        if (!foreground || visibleAcademicSection != section) continue
+                        val before = localData(studentId) ?: continue
+                        if (academicFieldsOnOpen(before, section).isEmpty()) continue
+                        pullAcademicBeforeRecovery(studentId)
+                        if (!current()) return@launch
+                        if (!foreground || visibleAcademicSection != section) continue
+                        val saved = localData(studentId) ?: continue
+                        val fields = academicFieldsOnOpen(saved, section)
+                        if (fields.isNotEmpty()) {
+                            val timetableCheck = TimetableTerm.regularTermAt(schoolClock.now())
+                                .takeIf { AcademicField.Timetable in fields && timetableDefaultNeedsCheck(saved, it) }
+                            val result = native.recoverSchoolData(saved, fields, false, work.password, progress, ::savePartial)
+                            savePartial(result)
+                            if (timetableCheck != null && AcademicField.Timetable in result.academic_observations) {
+                                checkedDefaultTimetableFor = timetableCheck
+                            }
+                        }
+                    } else if (work.section != null) {
                         val completed = mutableSetOf<PortalAcademicSection>()
                         native.synchronizeAcademicBatch(studentId, work.section, nextSection = {
                             val queued = deviceSyncQueue.firstOrNull()
-                            if (current() && queued?.section != null && !queued.reconnect && queued.section !in completed) {
+                            if (current() && queued?.section != null && queued.kind != "screen" && !queued.reconnect && queued.section !in completed) {
                                 work = beginNext("다음 학사정보 확인 중…")
                                 work.section
                             } else null
                         }, onStep = progress, onSection = { finished, result ->
                             if (current()) {
-                                val previous = if (finished == null) native.cached(server, studentId) else null
                                 savePartial(result)
                                 if (finished != null) completed.add(finished)
-                                if (previous != null && (previous.major != result.major || previous.year != result.year)) {
-                                    queueProfileFollowUps()
-                                }
                             }
                         }, password = work.password)
                     } else {
@@ -761,7 +1227,28 @@ class AppController(
                                     state.value.profile?.major.orEmpty(), state.value.profile?.year ?: 0, synced_at = 0)
                                 native.synchronizeLms(previous, work.password, progress)
                             }
-                            "all" -> native.synchronizeAll(studentId, work.password, progress, ::savePartial)
+                            "all" -> {
+                                val before = localData(studentId) ?: continue
+                                val missing = before.missingAcademicFields()
+                                val currentTerm = TimetableTerm.regularTermAt(schoolClock.now())
+                                if (missing.isNotEmpty() || hasOlderDefaultTimetable(before, currentTerm)) {
+                                    pullAcademicBeforeRecovery(studentId)
+                                }
+                                if (!current()) return@launch
+                                val saved = localData(studentId) ?: continue
+                                val fields = saved.staleAcademicFields(missing, schoolClock.now().toEpochMilliseconds()).toMutableSet()
+                                if (hasOlderDefaultTimetable(saved, currentTerm)) fields.add(AcademicField.Timetable)
+                                val lmsMissing = saved.lms == null
+                                val prepareLms: (suspend (suspend () -> Unit) -> Unit)? = work.initialLogin?.let { login ->
+                                    { verifyCanvas ->
+                                        restoreCanvasOnLogin(native, login)
+                                        verifyCanvas()
+                                        if (current()) maintainKnuConnection(login, work.password)
+                                    }
+                                }
+                                if (fields.isEmpty() && !lmsMissing && prepareLms == null) continue
+                                native.recoverSchoolData(saved, fields, lmsMissing, work.password, progress, ::savePartial, prepareLms)
+                            }
                             else -> native.synchronize(studentId, work.password, progress)
                         }
                         if (!current()) return@launch
@@ -772,8 +1259,7 @@ class AppController(
                             if (!current()) return@launch
                             publish(native.cached(server, studentId) ?: value)
                         } else {
-                            native.save(server, value)
-                            publish(value)
+                            publish(native.saveAcademicSync(server, result, scheduleLms = true))
                         }
                     }
                 } catch (e: CancellationException) {
@@ -788,7 +1274,10 @@ class AppController(
                         schoolReconnectKind = work.key.takeIf { reconnect } ?: it.schoolReconnectKind) }
                     if (reconnect) break
                 } finally {
-                    if (current()) mutableState.update { it.copy(manualAcademicSyncStage = null, manualAcademicSyncKind = null) }
+                    if (current()) {
+                        mutableState.update { it.copy(manualAcademicSyncStage = null, manualAcademicSyncKind = null) }
+                        work.initialLogin?.let { maintainKnuConnection(it, work.password) }
+                    }
                 }
             }
             if (current() && locallyUpdated) scope.launch upload@{
@@ -895,13 +1384,46 @@ class AppController(
         }
     }
 
+    private suspend fun refreshCanvasToken(server: String, student: String) {
+        val native = devicePortal ?: return
+        if (!native.supportsCanvasTokens || !server.startsWith("https://")) return
+        val knuToken = api.store.token ?: return
+        val candidate = native.canvasAccessToken(student)
+        val capturedApi = KnuApi(api.client, MemorySessionStore(server).apply { token = knuToken })
+        val selected = capturedApi.syncCanvasToken(candidate)
+        currentCoroutineContext().ensureActive()
+        if (server == serverUrl && knuToken == api.store.token) {
+            native.replaceCanvasToken(student, candidate, selected)
+        }
+    }
+
+    private suspend fun restoreCanvasOnLogin(native: DevicePortalClient, login: DevicePortalLogin) {
+        val server = serverUrl
+        if (!native.supportsCanvasTokens || !server.startsWith("https://")) return
+        withTimeoutOrNull(5_000) {
+            try {
+                val token = api.deviceLogin(login.studentId, login.lmsCookie)
+                ensureActive()
+                if (server != serverUrl || token.isBlank()) return@withTimeoutOrNull
+                api.store.token = token
+                refreshCanvasToken(server, login.studentId)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                // School login can finish with an unavailable or older KNU server.
+            }
+        }
+    }
+
     private fun maintainKnuConnection(initialLogin: DevicePortalLogin? = null, enteredPassword: String? = null) {
         val native = devicePortal ?: return
-        if (closed || !state.value.authenticated || connectionRetryJob?.isActive == true) return
+        if (closed || serverUrl.isBlank() || !state.value.authenticated || connectionRetryJob?.isActive == true) return
         connectionRetryJob = scope.launch {
             var proof = initialLogin
             var password = enteredPassword
             var retryMillis = 5000L
+            var lastCanvasSync = 0L
+            var lastCanvasToken: CanvasAccessToken? = null
             do {
                 var verifyingSchoolSession = false
                 try {
@@ -910,16 +1432,41 @@ class AppController(
                         val cookie = proof?.takeIf { it.studentId == student }?.lmsCookie ?: native.lmsSessionCookie()
                         proof = null
                         verifyingSchoolSession = true
-                        if (cookie.isNullOrBlank()) throw ApiException(401, "LMS를 다시 동기화하면 KNU 서버에 연결할 수 있어요.")
-                        val token = api.deviceLogin(student, cookie)
+                        val canvas = native.canvasAccessToken(student).takeIf { serverUrl.startsWith("https://") }
+                        suspend fun canvasLogin(): String = canvas?.let { api.canvasLogin(student, it) }
+                            ?: throw ApiException(401, "LMS를 다시 동기화하면 KNU 서버에 연결할 수 있어요.")
+                        val token = if (cookie.isNullOrBlank()) canvasLogin() else try {
+                            api.deviceLogin(student, cookie)
+                        } catch (e: ApiException) {
+                            if (e.status != 401 || canvas == null) throw e
+                            canvasLogin()
+                        }
                         require(token.isNotBlank()) { "서버에서 로그인 토큰을 받지 못했습니다." }
                         ensureActive()
                         api.store.token = token
                         verifyingSchoolSession = false
                     }
-                    state.value.profile?.student_id?.let { student -> linkSchoolCredentials(student, password) }
+                    state.value.profile?.student_id?.let { student ->
+                        val now = Clock.System.now().toEpochMilliseconds()
+                        if (native.supportsCanvasTokens && (now - lastCanvasSync >= 300_000 ||
+                                native.canvasAccessToken(student) != lastCanvasToken)) {
+                            try {
+                                refreshCanvasToken(serverUrl, student)
+                                lastCanvasToken = native.canvasAccessToken(student)
+                                lastCanvasSync = now
+                            } catch (error: CancellationException) {
+                                throw error
+                            } catch (_: Exception) {
+                                // An older server or a temporary school error does not block KNU access.
+                                lastCanvasSync = now
+                                lastCanvasToken = native.canvasAccessToken(student)
+                            }
+                        }
+                        linkSchoolCredentials(student, password)
+                    }
                     password = null
                     if (state.value.knuServerConnected) {
+                        startDeviceAcademicWatch()
                         syncInterestSettings(api.interestSettings(timeoutMillis = 10000))
                         if (devicePortalJob?.isActive != true && state.value.academicSectionStages.isEmpty()) localData()?.let { uploadLocal(it) }
                     } else {
@@ -948,9 +1495,10 @@ class AppController(
     private fun handleServerUnauthorized() {
         if (devicePortal != null && localData() != null) {
             api.store.token = null
+            deviceAcademicWatch?.cancel(); deviceAcademicWatch = null
             state.value.profile?.student_id?.let(api::clearDevicePortalUpload)
             mutableState.update { it.copy(knuServerConnected = false, codexLogin = null,
-                noticesLoading = false, noticesRefreshing = false, universityLoading = false,
+                homeLoading = false, noticesLoading = false, noticesRefreshing = false, universityLoading = false,
                 universityRefreshing = false, universityDocumentLoadingId = null) }
             maintainKnuConnection()
         } else {
@@ -991,15 +1539,64 @@ class AppController(
         }
     }
 
+    private suspend fun pullAcademicBeforeRecovery(student: String) {
+        if (serverUrl.isBlank() || api.store.token.isNullOrBlank()) return
+        try {
+            withTimeoutOrNull(3_000L) { reconcileDeviceAcademic(student, pull = true, verifyServer = true) }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // A school read can proceed when the KNU server is unavailable.
+        }
+    }
+
+    fun schoolNetworkRestored() {
+        if (foreground) {
+            mutableState.update { it.copy(lmsInboxRefreshRevision = it.lmsInboxRefreshRevision + 1) }
+            resumeIncompleteSchoolSync(rerunActive = true)
+            refreshProfileAroundSemesterStart()
+            visibleAcademicSection?.let(::refreshAcademicOnOpen)
+        }
+    }
+
+    private fun refreshProfileAroundSemesterStart() {
+        if (closed || state.value.schoolReconnectKind != null) return
+        val saved = localData() ?: return
+        if (AcademicField.Profile !in saved.missingAcademicFields() && saved.needsSchoolProfileRefresh(schoolClock.now())) {
+            startDevicePortalSync(saved.student_id, null, "profile")
+        }
+    }
+
+    private fun resumeIncompleteSchoolSync(rerunActive: Boolean = false) {
+        val active = state.value
+        if (closed || active.schoolReconnectKind != null || active.academicSectionStages.isNotEmpty()) return
+        val saved = localData() ?: return
+        if (saved.lms == null || saved.missingAcademicFields().isNotEmpty() ||
+            hasOlderDefaultTimetable(saved, TimetableTerm.regularTermAt(schoolClock.now()))
+        ) {
+            startDevicePortalSync(saved.student_id, null, "all", rerunActive = rerunActive)
+        }
+    }
+
     fun setForeground(active: Boolean) {
+        if (active && !foreground) {
+            mutableState.update { it.copy(lmsInboxRefreshRevision = it.lmsInboxRefreshRevision + 1) }
+        }
         foreground = active
         if (!active) {
             historyJob?.cancel(); historyJob = null
             academicSyncJob?.cancel(); academicSyncJob = null
+            deviceAcademicWatch?.cancel(); deviceAcademicWatch = null
             homeRefreshJob?.cancel(); homeRefreshJob = null
             return
         }
-        if (devicePortal != null) maintainKnuConnection()
+        if (devicePortal != null) {
+            resumeIncompleteSchoolSync(rerunActive = true)
+            refreshProfileAroundSemesterStart()
+            visibleAcademicSection?.let(::refreshAcademicOnOpen)
+            maintainKnuConnection()
+            startDeviceAcademicWatch()
+        }
         startHistorySync()
         startAcademicSync(checkStatus = true)
         startHomeRefresh()
@@ -1179,6 +1776,28 @@ class AppController(
         try {
             val normalized = normalizeServerUrl(url, allowLocalHttp)
             if (normalized != api.store.serverUrl) {
+                val native = devicePortal
+                val school = localData()
+                if (serverUrl.isBlank() && native?.supportsCanvasTokens == true && school != null) {
+                    devicePortalJob?.cancel()
+                    devicePortalJob = null
+                    deviceSyncQueue.clear()
+                    api.store.token = null
+                    api.store.serverUrl = normalized
+                    try {
+                        native.attachServer("", normalized, school)
+                    } catch (error: Exception) {
+                        api.store.serverUrl = ""
+                        throw error
+                    }
+                    mutableState.update { it.copy(message = "KNU 서버 주소를 저장했습니다.", lmsInboxReadTargets = emptySet(),
+                        lmsInboxConversationHead = null,
+                        lmsBackgroundReadTargets = emptySet(), lmsInboxBackgroundRefreshing = false,
+                        manualAcademicSyncStage = null, manualAcademicSyncKind = null, queuedSchoolSyncKinds = emptySet()) }
+                    resumeIncompleteSchoolSync()
+                    maintainKnuConnection()
+                    return
+                }
                 resetSession()
                 api.store.serverUrl = normalized
                 mutableState.update { it.copy(message = "서버 주소를 저장했습니다. 변경한 서버에 다시 로그인해주세요.") }
@@ -1188,9 +1807,9 @@ class AppController(
     fun login(studentId: String, password: String) = action {
         require(studentId.isNotBlank() && password.isNotEmpty()) { "학번과 비밀번호를 입력해주세요." }
         val student = studentId.trim()
-        require(serverUrl.isNotBlank()) { "서버 연결 설정에서 KNU 서버 주소를 먼저 입력해주세요." }
-        api.store.serverUrl = normalizeServerUrl(api.store.serverUrl, allowLocalHttp)
         val native = devicePortal
+        require(serverUrl.isNotBlank() || native?.supportsCanvasTokens == true) { "서버 연결 설정에서 KNU 서버 주소를 먼저 입력해주세요." }
+        if (serverUrl.isNotBlank()) api.store.serverUrl = normalizeServerUrl(api.store.serverUrl, allowLocalHttp)
         if (native != null) {
             val login = try {
                 native.authenticate(student, password) { stage -> mutableState.update { it.copy(manualAcademicSyncStage = stage) } }
@@ -1202,8 +1821,9 @@ class AppController(
             loadInterestSettings()
             restoreNoticeAlerts()
             applyLocal(identity)
-            startDevicePortalSync(student, password, "all")
-            maintainKnuConnection(login, password)
+            val canvasLogin = login.takeIf { native.supportsCanvasTokens }
+            startDevicePortalSync(student, password, "all", initialLogin = canvasLogin)
+            if (canvasLogin == null) maintainKnuConnection(login, password)
             return@action
         }
         val token = api.login(student, password)
@@ -1214,6 +1834,9 @@ class AppController(
     }
     private fun resetSession() {
         stateEpoch++
+        timetableLookupJob?.cancel()
+        timetableLookupJob = null
+        checkedDefaultTimetableFor = null
         contentOwner()?.let { owner ->
             contentCacheStore?.clear(owner)
             chatCacheStore?.clear(owner)
@@ -1226,10 +1849,13 @@ class AppController(
         state.value.profile?.student_id?.let(api::clearDevicePortalUpload)
         scope.cancel()
         scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+        lastInboxListRead = null
+        courseListLocks.clear()
         codexJob = null
         historyJob = null
         schoolModelJob = null
         academicSyncJob = null
+        deviceAcademicWatch = null
         universityJob = null
         universityRequest++
         universityDocumentJob = null
@@ -1241,6 +1867,7 @@ class AppController(
         schoolCredentialsCheckedAt = 0
         homeRefreshJob = null
         homeVisible = false
+        visibleAcademicSection = null
         homeETag = null
         interestJob = null
         interestOwner = null
@@ -1292,13 +1919,21 @@ class AppController(
 
     private suspend fun refreshHomeData(current: () -> Boolean = { true }) = homeRefreshMutex.withLock {
         if (!current()) return@withLock
-        val update = api.homeIfChanged(homeETag)
-        currentCoroutineContext().ensureActive()
-        if (!current()) return@withLock
-        homeETag = update.eTag
-        val home = update.data ?: return@withLock
-        mutableState.update { it.copy(home = home) }
-        updateContentCache { cache -> cache.copy(home = home) }
+        val server = serverUrl
+        val token = api.store.token
+        fun sameSession() = serverUrl == server && api.store.token == token
+        mutableState.update { it.copy(homeLoading = true) }
+        try {
+            val update = api.homeIfChanged(homeETag)
+            currentCoroutineContext().ensureActive()
+            if (!current() || !sameSession()) return@withLock
+            homeETag = update.eTag
+            val home = update.data ?: return@withLock
+            mutableState.update { it.copy(home = home) }
+            updateContentCache { cache -> cache.copy(home = home) }
+        } finally {
+            if (sameSession()) mutableState.update { it.copy(homeLoading = false) }
+        }
     }
 
     fun refreshSettings(noticeAlerts: Boolean = true, personalModels: Boolean = true) = serverAction {
@@ -1348,6 +1983,7 @@ class AppController(
             knuConnectionIssue = null, noticesError = null) }
         guideCatalogWithoutPagination = null
         prepareOwnCurriculumCache()
+        startDeviceAcademicWatch()
         startHomeRefresh()
         if (devicePortalJob?.isActive != true && state.value.academicSectionStages.isEmpty()) localData(profile.student_id)?.let { uploadLocal(it) }
         val errors = mutableListOf<String>()
@@ -1368,13 +2004,21 @@ class AppController(
             if (current.noticesLoading) return@load
             val filters = current.noticeFilters
             val request = noticeRequest
-            val v = api.notices(filters, current.noticePage)
-            if (request == noticeRequest && filters == state.value.noticeFilters) {
-                mutableState.update {
-                    it.copy(notices = v.notices, noticePage = v.page, noticeTotalPages = v.total_pages,
-                        noticeRequestedPage = v.page, noticesError = null)
+            val server = serverUrl
+            val token = api.store.token
+            fun sameRequest() = request == noticeRequest && serverUrl == server && api.store.token == token
+            mutableState.update { it.copy(noticesLoading = true) }
+            try {
+                val v = api.notices(filters, current.noticePage)
+                if (sameRequest() && filters == state.value.noticeFilters) {
+                    mutableState.update {
+                        it.copy(notices = v.notices, noticePage = v.page, noticeTotalPages = v.total_pages,
+                            noticeRequestedPage = v.page, noticesError = null)
+                    }
+                    cacheNoticesPage(filters, v, profile.student_id)
                 }
-                cacheNoticesPage(filters, v, profile.student_id)
+            } finally {
+                if (sameRequest()) mutableState.update { it.copy(noticesLoading = false) }
             }
         }
         if (localData(profile.student_id) == null) {
@@ -1813,6 +2457,22 @@ class AppController(
     suspend fun portalCounselingDetail(selection: PortalCounselingSelection): PortalCounselingDetail =
         requireNotNull(counseling { device, server, student -> device.portalCounselingDetail(server, student, selection) })
 
+    fun portalCounselingCancellations() = flow {
+        counseling { device, server, student -> device.portalCounselingCancellations(server, student) }?.let { emitAll(it) }
+    }
+
+    suspend fun cancelPortalCounseling(selection: PortalCounselingSelection) {
+        counseling { device, server, student ->
+            scope.async { device.cancelPortalCounseling(server, student, selection) }.await()
+        }
+    }
+
+    suspend fun checkPortalCounselingCancellation(portalKey: String) {
+        counseling { device, server, student ->
+            scope.async { device.checkPortalCounselingCancellation(server, student, portalKey) }.await()
+        }
+    }
+
     suspend fun submitCounseling(application: CounselingApplication): CounselingReceipt =
         counseling { device, server, student ->
             scope.async { device.submitCounseling(server, student, application) }.await()
@@ -2028,6 +2688,7 @@ class AppController(
             localInterests = storage.read(owner)
             interestOwner = owner
             mutableState.update { it.copy(interestKeywords = localInterests.keywords,
+                hiddenRecommendedNoticeUrls = localInterests.hiddenRecommendedNoticeUrls,
                 noticeAlertCategories = localInterests.categories, noticeAlertFilter = localInterests.alertFilter) }
         } catch (_: Exception) {
             mutableState.update { it.copy(interestSyncMessage = "기기의 공지 알림 설정을 읽지 못했습니다.") }
@@ -2038,7 +2699,22 @@ class AppController(
         interestStore?.write(owner, value)
         localInterests = value
         mutableState.update { it.copy(interestKeywords = value.keywords,
+            hiddenRecommendedNoticeUrls = value.hiddenRecommendedNoticeUrls,
             noticeAlertCategories = value.categories, noticeAlertFilter = value.alertFilter) }
+    }
+
+    fun hideRecommendedNotice(url: String) {
+        val active = state.value
+        if (!active.authenticated || active.home.candidates.none { it.url == url }) return
+        loadInterestSettings()
+        val owner = contentOwner(active.profile?.student_id)?.takeIf { it == interestOwner } ?: return
+        try {
+            persistInterests(owner, localInterests.copy(
+                hiddenRecommendedNoticeUrls = localInterests.hiddenRecommendedNoticeUrls + url,
+            ))
+        } catch (_: Exception) {
+            mutableState.update { it.copy(error = "추천 공지 숨김을 저장하지 못했습니다.") }
+        }
     }
 
     fun changeInterests(values: List<String>) = changeInterestSettings { settings ->
@@ -2281,6 +2957,96 @@ class AppController(
         }
     }
     fun cancelCodex() { codexJob?.cancel(); mutableState.update { it.copy(codexLogin = null) } }
+    internal fun setAcademicScreenVisible(section: PortalAcademicSection, visible: Boolean) {
+        if (visible) {
+            visibleAcademicSection = section
+            if (foreground) refreshAcademicOnOpen(section)
+        } else if (visibleAcademicSection == section) {
+            visibleAcademicSection = null
+        }
+    }
+
+    internal val timetableTermLookupSupported get() = devicePortal?.supportsTimetableTermLookup == true
+
+    internal fun showDefaultTimetable() {
+        timetableLookupJob?.cancel()
+        mutableState.update { it.copy(timetableLookup = null) }
+    }
+
+    internal fun lookupTimetable(term: TimetableTerm, refresh: Boolean = false) {
+        val active = state.value
+        val student = active.profile?.student_id?.takeIf { active.authenticated && !closed } ?: return
+        val native = devicePortal?.takeIf { it.supportsTimetableTermLookup } ?: return
+        if (!refresh && active.timetable.timetableTerm() == term) {
+            showDefaultTimetable()
+            return
+        }
+        val previous = active.timetableLookup?.takeIf { it.term == term }
+        if (previous?.loading == true) return
+        timetableLookupJob?.cancel()
+        mutableState.update { it.copy(timetableLookup = TimetableLookup(term, data = previous?.data)) }
+        val server = serverUrl
+        timetableLookupJob = scope.launch {
+            fun updateLookup(edit: (TimetableLookup) -> TimetableLookup) {
+                if (!isActive || closed || server != serverUrl) return
+                mutableState.update { current ->
+                    val lookup = current.timetableLookup
+                    if (current.authenticated && current.profile?.student_id == student && lookup?.term == term) {
+                        current.copy(timetableLookup = edit(lookup))
+                    } else current
+                }
+            }
+            try {
+                val cached = native.cachedTimetable(server, student, term)
+                if (cached != null) {
+                    updateLookup { it.copy(data = cached, loading = refresh) }
+                    if (!refresh) return@launch
+                }
+                val data = native.lookupTimetable(student, term)
+                require(data != null && data.timetableTerm() == term) { "선택한 학기의 시간표를 확인하지 못했습니다." }
+                var saveError: String? = null
+                try {
+                    native.saveTimetable(server, student, term, data)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    saveError = "조회한 시간표를 휴대폰에 저장하지 못했습니다."
+                }
+                updateLookup { it.copy(data = data, loading = false, error = saveError) }
+            } catch (cancelled: CancellationException) {
+                if (!isActive) throw cancelled
+                updateLookup { it.copy(loading = false, error = "학교 연결이 중단되었습니다. 다시 시도해주세요.") }
+            } catch (error: Exception) {
+                updateLookup { it.copy(loading = false, error = error.userMessage()) }
+            }
+        }
+    }
+
+    private fun refreshAcademicOnOpen(section: PortalAcademicSection) {
+        val active = state.value
+        if (closed || !active.authenticated || active.schoolReconnectKind != null || section.name in active.academicSectionStages) return
+        val saved = localData() ?: return
+        if (section == PortalAcademicSection.Timetable && active.timetableLookup != null) return
+        if (academicFieldsOnOpen(saved, section).isNotEmpty()) {
+            startDevicePortalSync(saved.student_id, null, "screen", section)
+        }
+    }
+
+    private fun academicFieldsOnOpen(saved: DevicePortalData, section: PortalAcademicSection): Set<AcademicField> {
+        val now = schoolClock.now()
+        if (section == PortalAcademicSection.Timetable && timetableDefaultNeedsCheck(saved, TimetableTerm.regularTermAt(now))) {
+            return section.fields
+        }
+        return saved.staleAcademicFields(section.fields, now.toEpochMilliseconds())
+    }
+
+    private fun timetableDefaultNeedsCheck(saved: DevicePortalData, currentTerm: TimetableTerm) =
+        timetableTermLookupSupported && checkedDefaultTimetableFor != currentTerm &&
+            (saved.timetable.timetableTerm() == null || hasOlderDefaultTimetable(saved, currentTerm))
+
+    private fun hasOlderDefaultTimetable(saved: DevicePortalData, currentTerm: TimetableTerm) =
+        timetableTermLookupSupported && saved.timetable.timetableTerm()?.precedesRegularTerm(currentTerm) == true
+
     fun refreshAcademic(section: PortalAcademicSection) {
         val active = state.value
         val student = active.profile?.student_id?.takeIf { active.authenticated && !closed } ?: return

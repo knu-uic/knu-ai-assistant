@@ -1,5 +1,6 @@
 package kr.ac.kongju.knupick.data
 
+import kotlinx.coroutines.flow.Flow
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlin.time.Duration.Companion.days
@@ -138,9 +139,15 @@ private const val MaxCachedCounselingRecords = 50
     val result_confirmed: Boolean? = null,
     val result_confirmed_at: String? = null,
     val portal_key: String? = null,
-)
+) {
+    val canCancel get() = portal_key != null && status == "신청"
+}
 
 @Serializable data class PortalCounselingSelection(val record: PortalCounselingRecord, val from: String, val to: String)
+
+enum class CounselingCancellationStatus { Pending, Confirmed, Unconfirmed, Rejected }
+
+data class CounselingCancellation(val status: CounselingCancellationStatus, val message: String = "")
 
 @Serializable data class PortalCounselingDetail(
     val success: Boolean,
@@ -169,6 +176,9 @@ interface DeviceCounselingClient {
         server: String, student: String, from: String?, to: String?, onHistory: (PortalCounselingHistory) -> Unit,
     ): PortalCounselingHistory
     suspend fun portalCounselingDetail(server: String, student: String, selection: PortalCounselingSelection): PortalCounselingDetail
+    fun portalCounselingCancellations(server: String, student: String): Flow<Map<String, CounselingCancellation>>
+    suspend fun cancelPortalCounseling(server: String, student: String, selection: PortalCounselingSelection)
+    suspend fun checkPortalCounselingCancellation(server: String, student: String, portalKey: String)
     suspend fun counselingHistory(server: String, student: String): CounselingRequests
     suspend fun submitCounseling(server: String, student: String, application: CounselingApplication): CounselingReceipt
     suspend fun verifyCounseling(server: String, student: String, id: String): CounselingReceipt

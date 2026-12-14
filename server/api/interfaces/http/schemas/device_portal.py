@@ -38,7 +38,13 @@ class PortalLocation(PortalModel):
         return value
 
 
+class PortalTimetableTerm(PortalModel):
+    year: int = Field(ge=1000, le=9999)
+    semester: int = Field(ge=1, le=4)
+
+
 class PortalTimetable(PortalLocation):
+    term: PortalTimetableTerm | None = None
     frame_name: str = Field(max_length=100)
     rows: list[list[str]] = Field(min_length=1, max_length=100)
 

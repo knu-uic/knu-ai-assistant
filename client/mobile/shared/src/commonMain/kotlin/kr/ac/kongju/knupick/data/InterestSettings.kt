@@ -1,6 +1,10 @@
 package kr.ac.kongju.knupick.data
 
 import kotlinx.serialization.Serializable
+import kotlinx.datetime.DateTimeUnit
+import kotlinx.datetime.LocalDate
+import kotlinx.datetime.minus
+import kotlin.time.Clock
 
 const val MAX_INTERESTS = 15
 const val MAX_KEYWORD_LENGTH = 40
@@ -40,6 +44,7 @@ fun mergeInterests(base: List<String>, local: List<String>, remote: List<String>
     val keywords: List<String> = emptyList(), val base: List<String> = emptyList(), val revision: Long? = null,
     val categories: List<String> = emptyList(), val baseCategories: List<String> = emptyList(),
     val alertFilter: NoticeAlertFilter = NoticeAlertFilter(), val baseAlertFilter: NoticeAlertFilter = NoticeAlertFilter(),
+    val hiddenRecommendedNoticeUrls: Set<String> = emptySet(),
 ) {
     val pending get() = keywords != base || categories != baseCategories || alertFilter != baseAlertFilter
 }
@@ -55,9 +60,10 @@ fun LocalInterestSettings.receive(remote: RemoteInterestSettings): LocalInterest
     val remoteCategories = noticeAlertCategories.filter(remote.categories::contains)
     val mergedCategories = if (categories == baseCategories) remoteCategories else
         noticeAlertCategories.filter(mergeSelections(baseCategories, categories, remoteCategories)::contains)
-    return LocalInterestSettings(
-        merged, remoteKeywords, remote.revision, mergedCategories, remoteCategories,
-        alertFilter.receive(baseAlertFilter, remote.alert_filter), remote.alert_filter,
+    return copy(
+        keywords = merged, base = remoteKeywords, revision = remote.revision,
+        categories = mergedCategories, baseCategories = remoteCategories,
+        alertFilter = alertFilter.receive(baseAlertFilter, remote.alert_filter), baseAlertFilter = remote.alert_filter,
     )
 }
 
@@ -66,14 +72,30 @@ interface InterestSettingsStore {
     fun write(scope: String, settings: LocalInterestSettings)
 }
 
-fun recommendedNotices(home: HomeData, interests: List<String>, profile: Profile?, limit: Int = 3): List<HomeNotice> =
-    home.candidates.mapNotNull { candidate ->
+fun recommendedNotices(
+    home: HomeData,
+    interests: List<String>,
+    profile: Profile?,
+    limit: Int = 3,
+    hiddenUrls: Set<String> = emptySet(),
+    today: LocalDate = LocalDate.fromEpochDays(Clock.System.now().koreanDayNumber()),
+): List<HomeNotice> {
+    val cutoff = today.minus(3, DateTimeUnit.MONTH)
+    val todayDay = today.toEpochDays()
+    return home.candidates.mapNotNull { candidate ->
+        if (candidate.url in hiddenUrls) return@mapNotNull null
+        val posted = candidate.posted_at?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
+            ?: return@mapNotNull null
+        if (posted !in cutoff..today) return@mapNotNull null
+        val deadline = candidate.end_date?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
+        val daysLeft = deadline?.let { (it.toEpochDays() - todayDay).toInt() } ?: candidate.days_left
+        if (daysLeft != null && daysLeft < 0) return@mapNotNull null
         val haystack = "${candidate.title} ${candidate.search_text}".lowercase()
         val matched = interests.filter { it.lowercase() in haystack }
-        var score = matched.size * 10
-        if (!profile?.major.isNullOrBlank() && candidate.department == profile?.major) score += 5
-        if (profile?.year != null && "${profile.year}학년" in candidate.target) score += 3
-        if ("전체" in candidate.target) score += 1
-        candidate.days_left?.takeIf { it in 0..14 }?.let { score += 5 - it / 3 }
-        if (score == 0) null else score to candidate.copy(matched_keywords = matched.take(2))
+        val relevant = matched.isNotEmpty() ||
+            (!profile?.major.isNullOrBlank() && candidate.department == profile?.major) ||
+            (profile?.year != null && "${profile.year}학년" in candidate.target) ||
+            "전체" in candidate.target
+        if (relevant) posted to candidate.copy(days_left = daysLeft, matched_keywords = matched.take(2)) else null
     }.sortedByDescending { it.first }.take(limit).map { it.second }
+}

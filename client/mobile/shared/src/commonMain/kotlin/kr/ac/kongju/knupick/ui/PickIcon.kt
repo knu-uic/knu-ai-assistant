@@ -15,9 +15,23 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.unit.dp
 
+internal const val TrashIcon = 29
 internal const val CounselingIcon = 30
 internal const val LinkIcon = 31
 internal const val UnlinkIcon = 32
+internal const val LmsTodoIcon = 33
+internal const val AttachmentArchiveIcon = 34
+internal const val AttachmentImageIcon = 35
+internal const val AttachmentTableIcon = 36
+internal const val AttachmentSlidesIcon = 37
+internal const val AttachmentAudioIcon = 38
+internal const val AttachmentDownloadIcon = 39
+internal const val AttachmentFolderIcon = 40
+internal const val InboxAttachIcon = 41
+internal const val InboxSendIcon = 42
+internal const val InboxRecipientIcon = 43
+internal const val RecentNotificationsIcon = 44
+internal const val LmsInboxIcon = 45
 
 /** Small code-native outline icons, shared by Android and iOS. */
 @Composable fun PickIcon(kind: Int, modifier: Modifier = Modifier.size(24.dp)) {
@@ -226,7 +240,7 @@ internal const val UnlinkIcon = 32
                 drawPath(pencil, color, style = Stroke(line, join = StrokeJoin.Round))
                 segment(15f, 5.5f, 18.5f, 9f)
             }
-            29 -> {
+            TrashIcon -> {
                 segment(4f, 6f, 20f, 6f)
                 segment(9f, 6f, 9f, 3f); segment(9f, 3f, 15f, 3f); segment(15f, 3f, 15f, 6f)
                 val bin = Path().apply {
@@ -289,6 +303,95 @@ internal const val UnlinkIcon = 32
                 segment(8f, 18.2f, 16f, 18.2f)
                 segment(12f, 18.5f, 12f, 22.1f)
             }
+            AttachmentArchiveIcon -> {
+                drawRoundRect(color, point(4f, 4f), Size(16 * scale, 16 * scale), CornerRadius(2 * scale), style = Stroke(line))
+                segment(12f, 4f, 12f, 14f)
+                segment(10f, 8f, 12f, 8f); segment(12f, 11f, 14f, 11f)
+                drawCircle(color, 1.3f * scale, point(12f, 16f), style = Stroke(line))
+            }
+            AttachmentImageIcon -> {
+                drawRoundRect(color, point(3f, 4f), Size(18 * scale, 16 * scale), CornerRadius(2 * scale), style = Stroke(line))
+                drawCircle(color, 1.5f * scale, point(16f, 9f))
+                segment(4f, 16f, 9f, 11f); segment(9f, 11f, 16f, 18f)
+                segment(13f, 15f, 16f, 13f); segment(16f, 13f, 20f, 17f)
+            }
+            AttachmentTableIcon -> {
+                drawRoundRect(color, point(4f, 4f), Size(16 * scale, 16 * scale), CornerRadius(2 * scale), style = Stroke(line))
+                segment(4f, 9f, 20f, 9f); segment(4f, 14f, 20f, 14f); segment(11f, 9f, 11f, 20f)
+            }
+            AttachmentSlidesIcon -> {
+                drawRoundRect(color, point(3f, 4f), Size(18 * scale, 13 * scale), CornerRadius(2 * scale), style = Stroke(line))
+                segment(12f, 17f, 12f, 21f); segment(8f, 21f, 16f, 21f)
+                segment(7f, 9f, 17f, 9f); segment(7f, 12f, 13f, 12f)
+            }
+            AttachmentAudioIcon -> {
+                drawCircle(color, 2.4f * scale, point(8f, 17f), style = Stroke(line))
+                segment(10.5f, 17f, 10.5f, 5f); segment(10.5f, 5f, 18f, 8f)
+            }
+            InboxAttachIcon -> {
+                val clip = Path().apply {
+                    moveTo(8f * scale, 13f * scale)
+                    lineTo(14f * scale, 7f * scale)
+                    quadraticTo(17f * scale, 4f * scale, 19f * scale, 7f * scale)
+                    quadraticTo(21f * scale, 9f * scale, 18f * scale, 12f * scale)
+                    lineTo(11f * scale, 19f * scale)
+                    quadraticTo(7f * scale, 23f * scale, 4f * scale, 19f * scale)
+                    quadraticTo(1f * scale, 16f * scale, 5f * scale, 12f * scale)
+                    lineTo(13f * scale, 4f * scale)
+                }
+                drawPath(clip, color, style = Stroke(line, cap = StrokeCap.Round))
+            }
+            InboxSendIcon -> {
+                segment(12f, 20f, 12f, 4f)
+                segment(5.5f, 10.5f, 12f, 4f); segment(12f, 4f, 18.5f, 10.5f)
+            }
+            AttachmentFolderIcon -> {
+                val folder = Path().apply {
+                    moveTo(3f * scale, 19f * scale)
+                    lineTo(3f * scale, 6f * scale)
+                    lineTo(9f * scale, 6f * scale)
+                    lineTo(11f * scale, 8f * scale)
+                    lineTo(21f * scale, 8f * scale)
+                    lineTo(21f * scale, 19f * scale)
+                    close()
+                }
+                drawPath(folder, color, style = Stroke(line, join = StrokeJoin.Round))
+            }
+            AttachmentDownloadIcon -> {
+                segment(12f, 3f, 12f, 14f)
+                segment(7.5f, 10f, 12f, 14.5f); segment(12f, 14.5f, 16.5f, 10f)
+                segment(4f, 15f, 4f, 20f); segment(4f, 20f, 20f, 20f); segment(20f, 20f, 20f, 15f)
+            }
+            LmsTodoIcon -> {
+                val barStroke = 2.8f * scale
+                val dotRadius = 1.45f * scale
+                listOf(6.6f to 18.0f, 12.0f to 20.6f, 17.4f to 14.0f).forEach { (y, endX) ->
+                    drawCircle(color, dotRadius, point(3.2f, y))
+                    drawLine(color, point(8.0f, y), point(endX, y), barStroke, StrokeCap.Round)
+                }
+            }
+            RecentNotificationsIcon -> {
+                val bell = Path().apply {
+                    moveTo(4f * scale, 17f * scale)
+                    cubicTo(5.3f * scale, 15.9f * scale, 6.5f * scale, 14.5f * scale, 6.5f * scale, 12f * scale)
+                    lineTo(6.5f * scale, 9f * scale)
+                    cubicTo(6.5f * scale, 5.9f * scale, 8.9f * scale, 3.5f * scale, 12f * scale, 3.5f * scale)
+                    cubicTo(15.1f * scale, 3.5f * scale, 17.5f * scale, 5.9f * scale, 17.5f * scale, 9f * scale)
+                    lineTo(17.5f * scale, 12f * scale)
+                    cubicTo(17.5f * scale, 14.5f * scale, 18.7f * scale, 15.9f * scale, 20f * scale, 17f * scale)
+                    close()
+                }
+                drawPath(bell, color, style = Stroke(line, join = StrokeJoin.Round))
+                drawArc(color, 0f, 180f, false, point(9.8f, 18.4f), Size(4.4f * scale, 4.4f * scale),
+                    style = Stroke(line, cap = StrokeCap.Round))
+            }
+            LmsInboxIcon -> {
+                drawRoundRect(color, point(3f, 5.5f), Size(18f * scale, 13f * scale),
+                    CornerRadius(2.5f * scale), style = Stroke(line))
+                segment(4f, 7f, 12f, 12.8f)
+                segment(12f, 12.8f, 20f, 7f)
+            }
+            // InboxRecipientIcon and fallback outline person icon.
             else -> {
                 drawCircle(color, 4 * scale, point(12f, 7f), style = Stroke(line))
                 drawArc(color, 180f, 180f, false, point(4f, 14f), Size(16 * scale, 14 * scale), style = Stroke(line))

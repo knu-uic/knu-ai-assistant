@@ -1,21 +1,20 @@
 (function (request) {
     const frames = [], visited = new Set();
-    function visit(w, id) {
+    function visit(w) {
         if (visited.has(w)) return;
         visited.add(w);
         try {
             const url = new URL(w.location.href);
             if (url.origin !== 'https://knuis-s.kongju.ac.kr') return;
             const d = w.document;
-            frames.push({w, d, id, path: url.pathname});
-            for (const child of d.querySelectorAll('iframe,frame'))
-                visit(child.contentWindow, child.id || child.name || '');
+            frames.push({w, d, path: url.pathname});
+            for (const child of d.querySelectorAll('iframe,frame')) visit(child.contentWindow);
         } catch (_) { /* The portal can replace or close a frame during collection. */ }
     }
-    visit(window, '');
+    visit(window);
 
     function frameFor(name) {
-        return frames.find(frame => frame.path.includes(name) || frame.id.includes(name));
+        return frames.find(frame => frame.path.startsWith('/View/') && frame.path.endsWith('/' + name + '.html'));
     }
     function node(frame, id) { return frame?.d.getElementById(id); }
     function text(element) {
@@ -124,8 +123,9 @@
         win[name] = function (response, grid, serviceError) {
             try {
                 const result = complete.call(this, response, grid, serviceError);
-                state.failed = Boolean(serviceError) || (response && response.status !== 200 &&
-                    !(response.status === 0 && response.responseText));
+                state.failed = Boolean(serviceError) || (response && (response.status !== 200 &&
+                    !(response.status === 0 && response.responseText) ||
+                    /^\s*(?:<!doctype\s+html|<html\b)/i.test(response.responseText || '')));
                 state.done = true;
                 return result;
             } finally {
@@ -143,7 +143,8 @@
         return JSON.stringify([division, plain(get('STF_MNGT_NO')), sequence, division === 'S' ? activity : '']);
     }
 
-    if (['HistorySearch', 'ReadHistory', 'OpenHistoryDetail', 'ReadHistoryDetail'].includes(request.op)) {
+    if (['HistorySearch', 'ReadHistory', 'OpenHistoryDetail', 'ReadHistoryDetail',
+        'CheckCancellation', 'PrepareCancellation', 'SendCancellation'].includes(request.op)) {
         const inquiry = frameFor('WEESDV0050');
         if (!inquiry) return '{}';
         const win = inquiry.w;
@@ -151,7 +152,7 @@
             if (win.__knuCounselingHistory) return '{"searched":true}';
             const fields = win._my_Page00_F_SRCH;
             const button = node(inquiry, 'F_TOPMENU.BTN_SRCH');
-            if (!fields?.GetValue || !fields.SetValue || !button || button.disabled) return '{}';
+            if (inquiry.d.readyState === 'loading' || !fields?.GetValue || !fields.SetValue || !button || button.disabled) return '{}';
             const portalFrom = date(fields.GetValue('S_SYM'));
             const portalTo = date(fields.GetValue('S_EYM'));
             if (!portalFrom || !portalTo) return '{}';
@@ -178,16 +179,74 @@
         const count = /^총\s*(\d+)\s*건$/.exec(plain(win.rnoCnt));
         if (!count || grid?.arrRows?.length !== Number(count[1])) return '{}';
         const data = grid.arrData;
+        const rowKey = row => historyKey(field => data?.[field]?.[row]);
+        const locateRecord = () => {
+            let row = -1;
+            let complete = true;
+            for (let index = 0; index < grid.arrRows.length; index++) {
+                const key = rowKey(index);
+                if (key == null) complete = false;
+                else if (key === request.portal_key) {
+                    if (row >= 0) return {row: -1, missing: false};
+                    row = index;
+                }
+            }
+            return {row, missing: row < 0 && complete};
+        };
+        if (!['ReadHistory', 'OpenHistoryDetail', 'ReadHistoryDetail'].includes(request.op)) {
+            if (!request.portal_key || history.from !== request.from || history.to !== request.to) {
+                return '{"error":"invalid_history_range"}';
+            }
+            const {row, missing} = locateRecord();
+            if (request.op === 'CheckCancellation') {
+                if (missing) return '{"cancellation_status":"missing"}';
+                const status = row >= 0 ? plain(data.CNSL_STT_CD?.[row]) : '';
+                if (status === 'G4C001') return '{"cancellation_status":"applied"}';
+                if (status === 'G4C003') return '{"cancellation_status":"canceled"}';
+                return '{"cancellation_status":"unknown"}';
+            }
+            const detail = history.detail;
+            if (!detail?.done) return '{}';
+            const fields = win._my_Page00_F1;
+            const sameTarget = () => {
+                if (row < 0 || detail.key !== request.portal_key || !fields?.GetValue || !grid.GetValue) return false;
+                const select = field => plain(grid.GetValue(field));
+                return historyKey(select) === request.portal_key && !!select('STF_MNGT_NO') &&
+                    plain(fields.GetValue('STF_MNGT_NO')) === select('STF_MNGT_NO') &&
+                    plain(fields.GetValue('CNSL_SEQ')) === select('CNSL_SEQ') &&
+                    plain(win.L_CNS_DIV) === select('CNS_DIV') &&
+                    plain(data.CNSL_STT_CD?.[row]) === 'G4C001' && plain(fields.GetValue('CNSL_STT_CD')) === 'G4C001';
+            };
+            if (detail.failed || !sameTarget()) return '{"error":"cancellation_unavailable"}';
+            const button = node(inquiry, 'F_TOPMENU.BTN_DEL');
+            const dialog = win.Master00?.commFunc;
+            const form = win.Page00?.funcMain;
+            if (!button || button.disabled || plain(button.value || button.title || button.textContent) !== '삭제' ||
+                typeof dialog?.fn_MsgBox !== 'function' || typeof form?.fn_msgboxReturn !== 'function') return '{}';
+            if (request.op === 'PrepareCancellation') return '{"ready":true}';
+            if (win.__knuCounselingCancellationIssued) return '{}';
+            win.__knuCounselingCancellationIssued = true;
+            let sent = false;
+            const original = dialog.fn_MsgBox;
+            try {
+                dialog.fn_MsgBox = function (_, style, message) {
+                    if (sent || style !== 'YESNO' || win.g_MSGBOX_INDEX !== 'BTN_DEL' ||
+                        String(message).replace(/\s+/g, '') !== '상담신청내역을정말삭제하시겠습니까?' || !sameTarget()) return;
+                    sent = true;
+                    form.fn_msgboxReturn('YES');
+                };
+                activate(inquiry, button);
+            } finally {
+                dialog.fn_MsgBox = original;
+            }
+            return JSON.stringify({sent});
+        }
         if (request.op === 'OpenHistoryDetail') {
             if (history.detail?.key === request.portal_key) return '{"opened":true}';
             if (history.detail && !history.detail.done) return '{}';
-            const rows = [];
-            for (let row = 0; row < grid.arrRows.length; row++) {
-                if (historyKey(field => data?.[field]?.[row]) === request.portal_key) rows.push(row);
-            }
-            if (rows.length !== 1) return '{"error":"history_detail_missing"}';
+            const {row} = locateRecord();
+            if (row < 0) return '{"error":"history_detail_missing"}';
             if (!grid.SetRowNo || !grid.GetValue || !win.Webcrea?.Refresh) return '{}';
-            const row = rows[0];
             grid.SetRowNo(row);
             if (historyKey(field => grid.GetValue(field)) !== request.portal_key) return '{}';
             const detail = {
@@ -239,7 +298,7 @@
                 status: label('CNSL_STT_CD', data?.CNSL_STT_CD?.[row], {G4C001: '신청', G4C002: '완료', G4C003: '취소'}),
                 result_confirmed: confirmed === 'Y' ? true : confirmed === 'N' ? false : null,
                 result_confirmed_at: dateAndTime(data?.STD_CFM_DTTM?.[row]),
-                portal_key: historyKey(field => data?.[field]?.[row]),
+                portal_key: rowKey(row),
             });
         }
         return JSON.stringify({from: history.from, to: history.to, items});
@@ -247,22 +306,55 @@
 
     if (request.op === 'InquirySearch' || request.op === 'InquiryRead') {
         const inquiry = frameFor('WEESDV0050');
-        const values = inquiry?.w._my_Page00_G1?.arrData;
-        if (!inquiry || !values || !Array.isArray(values.CNSL_TTL)) return '{}';
+        if (!inquiry) return '{}';
+        const win = inquiry.w;
+        const pending = win.__knuCounselingReceiptQuery;
         if (request.op === 'InquirySearch') {
-            if (!activate(inquiry, node(inquiry, 'F_TOPMENU.BTN_SRCH'))) return '{}';
-            inquiry.w.__knuCounselingSearched = Date.now();
+            if (pending && pending.key === request.reuse_key) return '{"searched":true}';
+            const button = node(inquiry, 'F_TOPMENU.BTN_SRCH');
+            if (inquiry.d.readyState === 'loading' || !button || button.disabled) return '{}';
+            // A newly opened inquiry has no result counter until its first search.
+            const fields = win._my_Page00_F_SRCH;
+            if (!date(fields?.GetValue?.('S_SYM')) || !date(fields?.GetValue?.('S_EYM'))) return '{}';
+            const query = {key: request.reuse_key, done: false, failed: false};
+            if (!watchHistoryQuery(win, 'FuncPage00_G1_OnPOSTQUERY', query)) return '{}';
+            win.__knuCounselingReceiptQuery = query;
+            activate(inquiry, button);
             return '{"searched":true}';
         }
-        if (Date.now() - (inquiry.w.__knuCounselingSearched || Infinity) < 1200) return '{}';
+        if (!pending?.done || pending.key !== request.reuse_key) return '{}';
+        if (pending.failed) return '{"error":"inquiry_search_failed"}';
+        const grid = win._my_Page00_G1;
+        const values = grid?.arrData;
+        const count = /^총\s*(\d+)\s*건$/.exec(plain(win.rnoCnt));
+        if (!count || grid?.arrRows?.length !== Number(count[1])) return '{}';
+        const collectExisting = request.collect_existing_keys === true;
+        const adviserId = plain(request.advisor_id);
+        if (!collectExisting && !adviserId) return '{"error":"inquiry_identity_unavailable"}';
         const mode = app.mode === 'visit' ? 'G4B001' : 'G4B002';
-        let matches = 0;
-        for (let row = 0; row < values.CNSL_TTL.length; row++) {
-            if (plain(values.CNSL_TTL[row]) === app.title && plain(values.ASK_CTNT?.[row]) === app.content &&
-                person(values.KOR_NM?.[row]) === person(app.advisor) && values.CNSL_TYPE_CD?.[row] === mode &&
-                (app.mode !== 'visit' || date(values.CNSL_DTTM?.[row]) === date(app.date))) matches++;
+        const slotStart = time(app.time).match(/^(\d{1,2}):(\d{2})(?:\s*~|$)/);
+        const appointment = slotStart ? date(app.date) + ' ' + slotStart[1].padStart(2, '0') + ':' + slotStart[2] : '';
+        const keys = new Set();
+        const duplicates = new Set();
+        const matches = new Set();
+        for (let row = 0; row < grid.arrRows.length; row++) {
+            const key = historyKey(field => values?.[field]?.[row]);
+            if (!key) {
+                if (collectExisting) return '{"error":"inquiry_identity_unavailable"}';
+                continue;
+            }
+            if (keys.has(key)) duplicates.add(key);
+            keys.add(key);
+            const status = plain(values.CNSL_STT_CD?.[row]);
+            if (!collectExisting && plain(values.STF_MNGT_NO?.[row]) === adviserId &&
+                plain(values.CNSL_TTL?.[row]) === app.title && plain(values.ASK_CTNT?.[row]) === app.content &&
+                plain(values.CNSL_TYPE_CD?.[row]) === mode && (status === 'G4C001' || status === 'G4C002') &&
+                (app.mode !== 'visit' || (appointment && dateAndTime(values.CNSL_DTTM?.[row]) === appointment))) {
+                matches.add(key);
+            }
         }
-        return JSON.stringify({matches});
+        for (const key of duplicates) matches.delete(key);
+        return JSON.stringify({receipt_keys: [...(collectExisting ? keys : matches)]});
     }
 
     if (request.op === 'OpenAdvisors') {
@@ -309,12 +401,14 @@
         return '{"selected":true}';
     }
 
-    if (request.op === 'Confirm') {
+    if (request.op === 'ConfirmReady' || request.op === 'Confirm') {
+        if (!form?.w.__knuCounselingSaving) return '{}';
         for (const frame of frames) {
             const button = node(frame, 'frmBtn5.btnOk');
             const message = (frame.d.body?.innerText || '').replace(/\s+/g, '');
             const expected = /(?:상담신청(?:을)?|자료를저장|저장)하시겠습니까\?/.test(message);
-            if (button && expected && !frame.w.__knuCounselingConfirmed) {
+            if (button && !button.disabled && expected && !frame.w.__knuCounselingConfirmed) {
+                if (request.op === 'ConfirmReady') return '{"ready":true}';
                 frame.w.__knuCounselingConfirmed = true;
                 if (activate(frame, button)) return '{"confirmed":true}';
                 frame.w.__knuCounselingConfirmed = false;
@@ -338,7 +432,7 @@
         const event = form.w.Page00?.G1?.[column];
         if (!button || button.disabled || !event?.OnCLICK) return '{}';
         event.OnCLICK(button, grid);
-        return form.w.P_TYPE === mode ? '{"set":true}' : '{}';
+        return form.w.P_TYPE === mode ? JSON.stringify({set: true, advisor_id: plain(grid.GetValue('STF_MNGT_NO'))}) : '{}';
     }
 
     const topicControls = new Map();

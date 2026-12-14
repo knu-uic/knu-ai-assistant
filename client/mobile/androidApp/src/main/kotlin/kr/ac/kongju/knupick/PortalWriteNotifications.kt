@@ -24,9 +24,13 @@ internal class PortalWriteNotifications(private val context: Context) {
     fun progress(job: PortalWriteJob?, stage: PortalWriteStage): Notification {
         val message = when (stage) {
             PortalWriteStage.Queued -> "작업 대기 중"
-            PortalWriteStage.FindingTarget -> if (job?.counseling != null) "상담 교수와 신청 정보 확인 중"
-                else "과목·분반 및 작업 대상 확인 중"
+            PortalWriteStage.FindingTarget -> when {
+                job?.counselingCancellation != null -> "취소할 상담 확인 중"
+                job?.counseling != null -> "상담 교수와 신청 정보 확인 중"
+                else -> "과목·분반 및 작업 대상 확인 중"
+            }
             PortalWriteStage.Sending -> when {
+                job?.counselingCancellation != null -> "학교 포털에 상담 취소 전송 중"
                 job?.counseling != null -> "학교 포털에 상담 신청 전송 중"
                 job?.draft?.operation in setOf(PortalPostOperation.Delete, PortalPostOperation.RemoveAttachment) -> "학교 포털에 삭제 요청 중"
                 job?.file != null -> "학교 포털에 파일 업로드 중"
@@ -47,12 +51,17 @@ internal class PortalWriteNotifications(private val context: Context) {
 
     fun result(job: PortalWriteJob, phase: PortalWritePhase, error: String): Notification {
         val (status, message) = when (phase) {
-            PortalWritePhase.Sent -> if (job.counseling != null) "접수 완료" to "학교 포털에서 상담 신청 접수를 확인했습니다."
-                else "완료" to "학교 포털에서 완료를 확인했습니다."
+            PortalWritePhase.Sent -> when {
+                job.counselingCancellation != null -> "완료" to "학교 포털에서 상담 취소를 확인했습니다."
+                job.counseling != null -> "접수 완료" to "학교 포털에서 상담 신청 접수를 확인했습니다."
+                else -> "완료" to "학교 포털에서 완료를 확인했습니다."
+            }
             PortalWritePhase.Rejected -> "실패" to error
-            PortalWritePhase.Unconfirmed -> "확인 필요" to if (job.counseling != null)
-                "앱의 상담 조회에서 접수 여부를 확인해 주세요."
-            else "앱에서 상태 확인을 눌러 학교 포털 기록을 다시 조회할 수 있습니다."
+            PortalWritePhase.Unconfirmed -> "확인 필요" to when {
+                job.counselingCancellation != null -> "상담 내용에서 취소 여부를 다시 확인할 수 있습니다."
+                job.counseling != null -> "앱의 상담 조회에서 접수 여부를 확인해 주세요."
+                else -> "앱에서 상태 확인을 눌러 학교 포털 기록을 다시 조회할 수 있습니다."
+            }
             PortalWritePhase.Queued, PortalWritePhase.Dispatched -> error("작업이 아직 진행 중입니다.")
         }
         return builder("${job.actionLabel()} $status", message)
@@ -66,6 +75,7 @@ internal class PortalWriteNotifications(private val context: Context) {
     }
 
     fun clearResult(jobId: String) { manager.cancel(jobId, ID) }
+    fun clearProgress() { manager.cancel(ID) }
 
     private fun builder(title: String, message: String) = Notification.Builder(context, CHANNEL)
         .setSmallIcon(R.drawable.ic_lms_notification)
@@ -76,6 +86,7 @@ internal class PortalWriteNotifications(private val context: Context) {
         .setOnlyAlertOnce(true)
 
     private fun PortalWriteJob.actionLabel(): String {
+        if (counselingCancellation != null) return "상담 취소"
         if (counseling != null) return "상담 신청"
         val post = draft ?: return "리포트 제출"
         val subject = if (post.request.action == PortalBoardAction.Question) "질의사항" else "게시물"

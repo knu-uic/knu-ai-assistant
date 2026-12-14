@@ -1,5 +1,6 @@
 package kr.ac.kongju.knupick
 
+import android.net.Uri
 import android.webkit.CookieManager
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -12,6 +13,22 @@ internal object SchoolPlayerUi {
     private const val canvasDetailPattern = """^\/courses\/[0-9]+\/(?:assignments|discussion_topics)\/[0-9]+\/?$"""
     private val canvasDetailPath = Regex(canvasDetailPattern)
     fun isCanvasDetail(path: String) = canvasDetailPath.matches(path)
+
+    fun isCanvasCoursePage(url: Uri, courseId: Int): Boolean {
+        if (!isSchoolHttps(url) || url.host != "knulms.kongju.ac.kr" || courseId <= 0) return false
+        val path = url.path.orEmpty()
+        return path == "/courses/$courseId" || path.startsWith("/courses/$courseId/")
+    }
+
+    fun isCanvasLogin(url: Uri): Boolean {
+        if (!isSchoolHttps(url)) return false
+        val path = url.path.orEmpty()
+        return url.host in schoolLoginHosts ||
+            (url.host == "knulms.kongju.ac.kr" && (path == "/login" || path.startsWith("/login/")))
+    }
+
+    private fun isSchoolHttps(url: Uri): Boolean =
+        url.scheme == "https" && url.userInfo == null && url.port in listOf(-1, 443)
 
     private val nativeControls = Regex(
         "(<use_android_html5_default_controls\\b[^>]*>)\\s*(?:false|true)\\s*(</use_android_html5_default_controls\\s*>)",

@@ -5,7 +5,7 @@ from fastapi import Depends, FastAPI
 from api.deps import require_user
 from interfaces.http.codmes import plugin_data
 from interfaces.http.shared import assets, auth, health, me, notices, document_data, university_life
-from interfaces.http.client import chat, conversations, counseling, llm_accounts, lms, portal, search
+from interfaces.http.client import academic, chat, conversations, counseling, llm_accounts, lms, portal, search
 from interfaces.http import admin, document_model
 
 
@@ -26,6 +26,7 @@ def register_http_routes(app: FastAPI) -> None:
     app.include_router(me.router, prefix="/api", dependencies=[Depends(require_user)])
 
     # KNU client contracts shared by the web and mobile applications.
+    app.include_router(academic.router, prefix="/api")
     app.include_router(chat.router, prefix="/api", dependencies=[Depends(require_user)])
     app.include_router(counseling.router, prefix="/api", dependencies=[Depends(require_user)])
     app.include_router(conversations.router, prefix="/api", dependencies=[Depends(require_user)])

@@ -28,12 +28,24 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kr.ac.kongju.knupick.AppController
 import kr.ac.kongju.knupick.AppState
 import kr.ac.kongju.knupick.data.CreditRow
 import kr.ac.kongju.knupick.data.PortalAcademicSection
 import kr.ac.kongju.knupick.data.parseCredits
 
-@Composable internal fun AcademicCreditScreen(state: AppState, onRefresh: () -> Unit) {
+@Composable internal fun RefreshAcademicOnOpen(controller: AppController, section: PortalAcademicSection, studentId: String?) {
+    if (studentId == null) return
+    DisposableEffect(controller, section, studentId) {
+        controller.setAcademicScreenVisible(section, true)
+        onDispose { controller.setAcademicScreenVisible(section, false) }
+    }
+}
+
+internal fun AppController.requestAcademicPullRefresh(section: PortalAcademicSection): Boolean =
+    requestPullRefresh(section, refreshing = { it.schoolRefreshRequested(section.name) }) { refreshAcademic(section) }
+
+@Composable internal fun AcademicCreditScreen(state: AppState, onRefresh: () -> Boolean) {
     val credits = remember(state.portal.graduation_credits) { parseCredits(state.portal.graduation_credits) }
     val graduationCredits = credits.firstOrNull { it.label == "졸업학점계" }
     val creditGroups = credits.filterNot { it.label == "졸업학점계" }.groupBy { credit ->
@@ -44,7 +56,8 @@ import kr.ac.kongju.knupick.data.parseCredits
         }
     }
 
-    PortalAcademicScreen("취득학점", state, PortalAcademicSection.Credits, onRefresh) {
+    val loadingEmpty = credits.isEmpty() && state.academicContentLoading(PortalAcademicSection.Credits)
+    PortalAcademicScreen("취득학점", state, PortalAcademicSection.Credits, onRefresh, loadingEmpty, "취득학점 가져오는 중..") {
         graduationCredits?.let { credit -> item { GraduationCreditCard(credit) } }
         listOf("교양", "전공", "기타").forEach { group ->
             val groupRows = creditGroups[group].orEmpty()
@@ -52,9 +65,7 @@ import kr.ac.kongju.knupick.data.parseCredits
         }
         if (credits.isNotEmpty()) {
             item { Caption("부족학점은 기준학점에서 취득학점을 뺀 참고값입니다. 최종 졸업 충족 여부는 학교 포털과 담당 부서에서 확인하세요.") }
-        } else if (state.portal.graduation_credits == null && state.waitingForInitialAcademicData()) {
-            item { InitialAcademicLoading("취득학점") }
-        } else if (!schoolSyncing(state)) {
+        } else if (!loadingEmpty) {
             item { EmptyAcademic("동기화된 학점 자료가 없습니다.") }
         }
     }
@@ -64,14 +75,19 @@ import kr.ac.kongju.knupick.data.parseCredits
     title: String,
     state: AppState,
     section: PortalAcademicSection,
-    onRefresh: () -> Unit,
+    onRefresh: () -> Boolean,
+    loadingEmpty: Boolean,
+    loadingLabel: String = "불러오는 중..",
     content: LazyListScope.() -> Unit,
 ) {
     RefreshablePage(
-        refreshing = state.schoolRefreshRequested(section.name),
+        refreshKey = section,
         enabled = state.canRefreshSchoolData(),
+        refreshing = state.schoolRefreshRequested(section.name),
         onRefresh = onRefresh,
-        header = { PageTitle(title, syncState = state, schoolSyncKind = section.name) { RecentNotificationsButton() } },
+        loadingEmptyContent = loadingEmpty,
+        loadingLabel = loadingLabel,
+        header = { PageTitle(title, syncState = state, schoolSyncKind = section.name) },
     ) {
         LazyColumn(
             Modifier.fillMaxSize(),
@@ -184,17 +200,3 @@ import kr.ac.kongju.knupick.data.parseCredits
     }
 }
 @Composable internal fun EmptyAcademic(text: String) { PickCard { Caption(text) } }
-
-internal fun AppState.waitingForInitialAcademicData() =
-    manualAcademicSyncKind == "all" || "all" in queuedSchoolSyncKinds
-
-@Composable internal fun InitialAcademicLoading(label: String, modifier: Modifier = Modifier) {
-    Column(
-        modifier.fillMaxWidth().padding(vertical = 36.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        CircularProgressIndicator(Modifier.size(24.dp), color = Blue, strokeWidth = 2.dp)
-        Caption("${label} 정보를 가져오는 중…")
-    }
-}

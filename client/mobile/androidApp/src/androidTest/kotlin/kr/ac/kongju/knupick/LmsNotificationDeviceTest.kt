@@ -26,6 +26,28 @@ class LmsNotificationDeviceTest {
     private val fixtureAssignmentTitle = "시험 새 과제"
     private val fixtureNoticeTitle = "시험 새 공지"
 
+    @Test fun assignmentNotificationsUseTheFirstSuccessfulCourseListAsTheirBaseline() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val name = "assignment-notification-test-${UUID.randomUUID()}"
+        val prefs = context.getSharedPreferences(name, Context.MODE_PRIVATE)
+        val course = LmsCourse(7, "수업")
+        val existing = LmsAssignment(11, "기존 과제", "/courses/7/assignments/11", null, null,
+            LmsSubmissionStatus.Unsubmitted)
+        val added = existing.copy(id = 12, title = "추가 과제", lockAtMillis = 1_798_000_000_000L)
+        fun observe(vararg items: LmsAssignment) = AndroidLmsBackground.recordAssignmentSnapshot(
+            prefs, "student", course, listOf(LmsAssignmentGroup(null, "과제", items.toList())),
+        )
+        try {
+            assertTrue(observe(existing).isEmpty())
+            assertEquals(listOf("assignment:12"), observe(existing, added).map { it.key })
+            assertTrue(observe(added.copy(title = "수정"), existing, added).isEmpty())
+            assertTrue(observe().isEmpty())
+            assertTrue(observe(existing, added).isEmpty())
+        } finally {
+            context.deleteSharedPreferences(name)
+        }
+    }
+
     @Test fun learningRegistrationUsesTheSchoolMessageAndCourse() {
         val subject = "[시험 과목] '학습 자료'가 등록되었습니다."
         val body = " - 학습요소 바로가기 : http://knulms.kongju.ac.kr/courses/123/modules/items/456?return_url=test"
@@ -82,7 +104,7 @@ class LmsNotificationDeviceTest {
                 catch (e: LmsSessionExpired) { println("Course activity source $name unavailable: redirect/auth"); null }
                 catch (e: LmsFetchFailed) { println("Course activity source $name unavailable: HTTP ${e.status}"); null }
             for (course in courses) {
-                deadlines += reader.courseDeadlines(course).size
+                deadlines += assignmentDeadlines(course, reader.courseAssignments(course.course_id)).size
                 optionalRead("files") { reader.courseFiles(course) }?.let { files += it.size; fileReads++ }
                 optionalRead("feedback") {
                     reader.courseFeedback(course, setOf(LmsAlertType.Grade, LmsAlertType.SubmissionComment))
@@ -214,12 +236,19 @@ class LmsNotificationDeviceTest {
             lms = DeviceLmsData(listOf(course), listOf(existing)))
         val updated = baseline.copy(synced_at = 2,
             lms = DeviceLmsData(listOf(course), listOf(existing, assignment, notice, completed, lecture)))
+        val assignmentList = listOf(LmsAssignmentGroup(null, "과제", listOf(
+            LmsAssignment(2, assignment.title, "/courses/8/assignments/2", null, null, LmsSubmissionStatus.Unsubmitted),
+            LmsAssignment(4, completed.title, "/courses/8/assignments/4", null, null, LmsSubmissionStatus.Submitted),
+        )))
         var keepForInspection = false
         try {
             AndroidLmsBackground.notifyNewItems(isolated, owner, baseline)
+            assertTrue(AndroidLmsBackground.recordAssignmentSnapshot(prefs, owner, course, emptyList()).isEmpty())
             SystemClock.sleep(300)
             assertTrue(posted().isEmpty())
             AndroidLmsBackground.notifyNewItems(isolated, owner, updated)
+            AndroidLmsBackground.postAlerts(isolated, updated,
+                AndroidLmsBackground.recordAssignmentSnapshot(prefs, owner, course, assignmentList))
             val deadline = SystemClock.elapsedRealtime() + 3000
             while (posted().size < 2 && SystemClock.elapsedRealtime() < deadline) SystemClock.sleep(100)
             val titles = posted().map { it.notification.extras.getCharSequence(Notification.EXTRA_TITLE)?.toString() }
@@ -231,6 +260,7 @@ class LmsNotificationDeviceTest {
             }
             clearPosted()
             AndroidLmsBackground.notifyNewItems(isolated, owner, updated)
+            assertTrue(AndroidLmsBackground.recordAssignmentSnapshot(prefs, owner, course, assignmentList).isEmpty())
             SystemClock.sleep(300)
             assertTrue("A later background read must not notify for the same items", posted().isEmpty())
             AndroidLmsBackground.setAlertType(isolated, server, testId, LmsAlertType.Assignment, false)

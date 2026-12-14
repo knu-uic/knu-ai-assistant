@@ -151,7 +151,11 @@ data class PortalBoardsSnapshot(
     val courses: Map<Int, Map<PortalBoardCategory, List<PortalBoardPost>>> = emptyMap(),
     val incomplete: Boolean = false,
     val reportsCheckedAt: Map<Int, Long> = emptyMap(),
+    val checked: Map<Int, Map<PortalBoardCategory, CourseListObservation>> = emptyMap(),
 ) {
+    fun isFresh(courseId: Int, category: PortalBoardCategory, now: Long): Boolean =
+        courses[courseId]?.containsKey(category) == true && checked[courseId]?.get(category)?.isFresh(now) == true
+
     fun post(target: PortalBoardTarget): PortalBoardPost? {
         if (year != target.year || semester != target.semester) return null
         return courses[target.courseId]?.get(target.category)?.firstOrNull { it.id == target.postId }
@@ -159,26 +163,18 @@ data class PortalBoardsSnapshot(
 
     fun withCategoryFrom(source: PortalBoardsSnapshot, courseId: Int, category: PortalBoardCategory): PortalBoardsSnapshot? {
         if (year != source.year || semester != source.semester) return null
-        val existing = courses[courseId] ?: return null
-        val posts = source.courses[courseId]?.get(category) ?: return null
-        return copy(courses = courses + (courseId to (existing + (category to posts))),
-            reportsCheckedAt = if (category == PortalBoardCategory.Reports)
-                (reportsCheckedAt - courseId) + source.reportsCheckedAt.filterKeys { it == courseId }
-            else reportsCheckedAt)
+        if (courseId !in courses || source.courses[courseId]?.containsKey(category) != true) return null
+        return withRefreshedCategory(source.copy(courses = source.courses.filterKeys { it == courseId }), category)
     }
 
     fun withRefreshedCategory(source: PortalBoardsSnapshot, category: PortalBoardCategory): PortalBoardsSnapshot {
-        val base = if (year == source.year && semester == source.semester) this
-            else PortalBoardsSnapshot(source.year, source.semester, incomplete = true)
-        val updated = base.courses.toMutableMap()
-        for ((courseId, categories) in source.courses) {
-            val posts = categories[category] ?: continue
-            updated[courseId] = updated[courseId].orEmpty() + (category to posts)
+        return source.copy(incomplete = true,
+            courses = source.courses.mapValues { (_, categories) -> categories.filterKeys { it == category } }
+                .filterValues { it.isNotEmpty() },
+        ).retaining(this).let { merged ->
+            if (year == merged.year && semester == merged.semester) merged.copy(incomplete = incomplete)
+            else merged
         }
-        val checked = if (category == PortalBoardCategory.Reports)
-            (base.reportsCheckedAt - source.courses.filterValues { category in it }.keys) + source.reportsCheckedAt
-        else base.reportsCheckedAt
-        return base.copy(courses = updated, reportsCheckedAt = checked)
     }
 
     fun withReportSubmission(courseId: Int, reportId: String, submission: String, submittedAt: String): PortalBoardsSnapshot? {
@@ -192,8 +188,29 @@ data class PortalBoardsSnapshot(
     }
 
     fun retaining(previous: PortalBoardsSnapshot?): PortalBoardsSnapshot {
-        if (!incomplete || previous == null || year != previous.year || semester != previous.semester) return this
-        return copy(courses = previous.courses + courses,
-            reportsCheckedAt = (previous.reportsCheckedAt - courses.keys) + reportsCheckedAt)
+        if (previous == null) return this
+        if (year != previous.year || semester != previous.semester) {
+            val incoming = checked.values.flatMap { it.values }.maxByOrNull { it.sequence }
+            val hasNewer = incoming != null && previous.checked.values.any { categories ->
+                categories.values.any { !it.accepts(incoming) }
+            }
+            return if (hasNewer) previous else this
+        }
+        val retainMissing = incomplete || checked.isNotEmpty()
+        val merged = if (retainMissing) previous.courses.toMutableMap() else mutableMapOf()
+        val observed = if (retainMissing) previous.checked.toMutableMap() else mutableMapOf()
+        val reports = if (retainMissing) previous.reportsCheckedAt.toMutableMap() else mutableMapOf()
+        for ((course, categories) in courses) for ((category, posts) in categories) {
+            val before = previous.checked[course]?.get(category)
+            val incoming = checked[course]?.get(category)
+            val accepted = before == null || (incoming != null && before.accepts(incoming))
+            val available = if (accepted) posts else previous.courses[course]?.get(category) ?: continue
+            merged[course] = merged[course].orEmpty() + (category to available)
+            (if (accepted) incoming else before)?.let { observed[course] = observed[course].orEmpty() + (category to it) }
+            if (category == PortalBoardCategory.Reports) {
+                (if (accepted) reportsCheckedAt[course] else previous.reportsCheckedAt[course])?.let { reports[course] = it }
+            }
+        }
+        return copy(courses = merged, checked = observed, reportsCheckedAt = reports)
     }
 }

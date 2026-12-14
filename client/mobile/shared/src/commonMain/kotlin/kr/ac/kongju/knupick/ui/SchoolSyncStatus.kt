@@ -105,10 +105,9 @@ internal fun SchoolSyncIndicator(
             if (waiting) {
                 CompositionLocalProvider(LocalContentColor provides Muted) { PickIcon(7, Modifier.size(16.dp)) }
             } else if (syncing) {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(if (showLed) 20.dp else 14.dp),
-                    strokeWidth = 2.dp,
-                    color = Blue
+                LoadingSpinner(
+                    size = if (showLed) 22.dp else 16.dp,
+                    description = stage,
                 )
             } else if (!showLed && syncFailed) {
                 Text("!", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.error)
@@ -145,7 +144,7 @@ internal fun SchoolSyncIndicator(
                 }
                 if (syncing && !waiting) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        CircularProgressIndicator(Modifier.size(12.dp), strokeWidth = 1.6.dp, color = Blue)
+                        LoadingSpinner(size = 14.dp, description = stage)
                         Text(stage, color = Muted, fontSize = 12.sp)
                     }
                 }

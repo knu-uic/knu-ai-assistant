@@ -51,7 +51,7 @@ def _cached_home_revision(major: str | None, time_bucket: int) -> str:
 
 def _home_etag(major: str | None, today: date) -> str:
     revision = _cached_home_revision(major, int(time.monotonic() // 2))
-    seed = f"{today.isoformat()}|{major or ''}|{revision}"
+    seed = f"home-v2|{today.isoformat()}|{major or ''}|{revision}"
     return f'"home-{hashlib.sha256(seed.encode()).hexdigest()[:24]}"'
 
 
@@ -88,6 +88,7 @@ async def me(request: Request, username: str = Depends(require_user)) -> MeProfi
     courses = await anyio.to_thread.run_sync(partial(get_lms_courses, student_id))
     return MeProfile(
         student_id=student_id,
+        academic_sync=True,
         name=user.get("name"),
         major=user.get("major"),
         year=user.get("year"),

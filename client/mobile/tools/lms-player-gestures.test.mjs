@@ -20,7 +20,17 @@ function fixture(options = {}) {
             return event;
         }
     }
+    const videoClasses = new Set();
     class Video {
+        classList = {
+            contains: name => videoClasses.has(name),
+            remove: name => videoClasses.delete(name),
+            toggle(name) {
+                if (videoClasses.delete(name)) return false;
+                videoClasses.add(name);
+                return true;
+            },
+        };
         controls = true;
         readyState = 4;
         isConnected = true;
@@ -73,7 +83,8 @@ function fixture(options = {}) {
     const point = (x = 50, y = 50) => ({identifier: 1, clientX: x, clientY: y});
     const start = (x, y) => document.emit('touchstart', {touches: [point(x, y)]});
     const end = (x, y) => document.emit('touchend', {changedTouches: [point(x, y)]});
-    return {document, window, video, rates, feedback, seeks, tick, point, start, end};
+    const hidden = () => videoClasses.has('knu-paused-controls-hidden');
+    return {document, window, video, rates, feedback, seeks, tick, point, start, end, hidden};
 }
 
 test('hold applies 2x only after the delay and restores the actual previous speed on release', () => {
@@ -87,11 +98,22 @@ test('hold applies 2x only after the delay and restores the actual previous spee
     f.tick(501); assert.equal(f.document.emit('click').prevented, false);
 });
 
-for (const kind of ['touchcancel', 'drag', 'pinch', 'blur', 'pagehide', 'resize', 'hidden', 'fullscreenchange', 'pause', 'ended', 'emptied']) {
+test('an active speed hold follows the same finger until it lifts', () => {
+    const f = fixture(); f.start(); f.tick(450);
+    for (const [x, y] of [[90, 80], [230, 190], [420, 260]]) {
+        const move = f.document.emit('touchmove', {touches: [f.point(x, y)]});
+        assert.equal(move.prevented, true);
+        assert.equal(f.video.playbackRate, 2);
+    }
+    f.end(420, 260);
+    assert.equal(f.video.playbackRate, 1.25);
+    assert.deepEqual(f.feedback, [true, false]);
+});
+
+for (const kind of ['touchcancel', 'pinch', 'blur', 'pagehide', 'resize', 'hidden', 'fullscreenchange', 'pause', 'ended', 'emptied']) {
     test(`active hold restores speed on ${kind}`, () => {
         const f = fixture(); f.start(); f.tick(450);
-        if (kind === 'drag') f.document.emit('touchmove', {touches: [f.point(80, 50)]});
-        else if (kind === 'pinch') f.document.emit('touchstart', {touches: [f.point(), {...f.point(), identifier: 2}]});
+        if (kind === 'pinch') f.document.emit('touchstart', {touches: [f.point(), {...f.point(), identifier: 2}]});
         else if (kind === 'hidden') { f.document.hidden = true; f.document.emit('visibilitychange'); }
         else if (['blur', 'pagehide', 'resize'].includes(kind)) f.window.emit(kind);
         else f.document.emit(kind);
@@ -137,6 +159,49 @@ test('ordinary double taps still use the school seek handlers', () => {
         const f = fixture(); f.start(x); f.tick(50); f.end(x);
         f.tick(70); f.start(x); f.tick(50); f.end(x); f.tick(1000);
         assert.deepEqual(f.seeks, [direction]); assert.deepEqual(f.rates, []);
+    }
+});
+
+test('a paused video can hide its controls and restore them with a second tap', () => {
+    const f = fixture(); f.video.paused = true;
+    f.start(); assert.equal(f.end().prevented, true);
+    f.tick(350); assert.equal(f.hidden(), true);
+    f.start(200, 220); assert.equal(f.end(200, 220).prevented, true);
+    assert.equal(f.hidden(), false);
+    assert.equal(f.video.paused, true);
+    assert.deepEqual(f.seeks, []);
+});
+
+test('paused taps leave the visible play button and progress controls usable', () => {
+    const f = fixture(); f.video.paused = true;
+    for (const [x, y] of [[200, 108], [200, 220]]) {
+        f.start(x, y); assert.equal(f.end(x, y).prevented, false);
+    }
+    f.tick(1000); assert.equal(f.hidden(), false);
+});
+
+test('a double tap while paused seeks without hiding the controls', () => {
+    const f = fixture(); f.video.paused = true;
+    f.start(); f.end(); f.tick(100); f.start(); f.end(); f.tick(350);
+    assert.deepEqual(f.seeks, ['backward']);
+    assert.equal(f.hidden(), false);
+});
+
+test('dragging or holding while paused leaves the controls visible', () => {
+    const f = fixture(); f.video.paused = true;
+    f.start(); f.document.emit('touchmove', {touches: [f.point(80, 50)]}); f.end(80, 50);
+    f.tick(350); assert.equal(f.hidden(), false);
+    f.start(); f.tick(450); f.end();
+    f.tick(350); assert.equal(f.hidden(), false);
+});
+
+test('resuming playback restores controls and cancels a pending hide', () => {
+    for (const delay of [100, 350]) {
+        const f = fixture(); f.video.paused = true;
+        f.start(); f.end(); f.tick(delay);
+        f.video.paused = false; f.document.emit('play');
+        f.video.paused = true; f.document.emit('pause');
+        f.tick(350); assert.equal(f.hidden(), false);
     }
 });
 

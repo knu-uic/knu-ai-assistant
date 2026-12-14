@@ -14,7 +14,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -161,7 +160,7 @@ internal fun ChatTranscript(
     }
     if (!ready && output == null) {
         Box(modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-            CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
+            LoadingStatus("대화 가져오는 중..")
         }
         return
     }
@@ -233,7 +232,7 @@ internal fun ChatTranscript(
                         if (!state.loadingOlderMessages) onLoadOlder()
                     }
                     Box(Modifier.fillMaxWidth().padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
-                        if (state.loadingOlderMessages) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                        if (state.loadingOlderMessages) LoadingStatus("이전 대화 가져오는 중..", fontSize = 12.sp)
                         else TextButton(onClick = onLoadOlder) { Text("이전 대화 불러오기", fontSize = 12.sp) }
                     }
                 }

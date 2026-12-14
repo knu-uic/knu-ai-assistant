@@ -3,7 +3,7 @@
 from functools import partial
 
 import anyio
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response
 from redis.exceptions import RedisError
 
 from api.auth_sessions import has_todo_password, migrate_todo_password, save_todo_password
@@ -17,6 +17,8 @@ from api.deps import (
 )
 from api.ratelimit import limiter, user_or_ip
 from interfaces.http.schemas.auth import (
+    CanvasLoginRequest,
+    CanvasTokenSyncRequest,
     PortalLoginRequest,
     SchoolCredentialsRequest,
     TokenResponse,
@@ -41,6 +43,32 @@ async def device_login(request: Request, req: DeviceLoginRequest) -> TokenRespon
     if await anyio.to_thread.run_sync(partial(get_user, req.student_id)) is None:
         await anyio.to_thread.run_sync(partial(upsert_user, student_id=req.student_id, name=identity["name"], major="", year=None))
     return TokenResponse(access_token=create_portal_access_token(req.student_id))
+
+
+@router.post("/auth/canvas-login", response_model=TokenResponse)
+@limiter.limit(RATE_LIMIT_AUTH)
+async def canvas_login(request: Request, response: Response) -> TokenResponse:
+    from db.users import get_user, upsert_user
+    from sync.device_identity import SchoolSessionRejected, verify_canvas_token
+
+    try:
+        body = CanvasLoginRequest.model_validate(await request.json())
+    except ValueError:
+        raise HTTPException(status_code=422, detail="Canvas 로그인 요청을 확인해주세요.") from None
+    try:
+        identity = await anyio.to_thread.run_sync(
+            verify_canvas_token, body.student_id, body.credential.token.get_secret_value(),
+        )
+    except SchoolSessionRejected:
+        raise HTTPException(status_code=401, detail="Canvas 토큰이 만료되었거나 학번이 일치하지 않습니다.") from None
+    except RuntimeError as error:
+        raise HTTPException(status_code=502, detail=str(error)) from None
+    if await anyio.to_thread.run_sync(get_user, body.student_id) is None:
+        await anyio.to_thread.run_sync(
+            partial(upsert_user, student_id=body.student_id, name=identity["name"], major="", year=None),
+        )
+    response.headers["Cache-Control"] = "no-store"
+    return TokenResponse(access_token=create_portal_access_token(body.student_id))
 
 @router.post("/auth/portal-login", response_model=TokenResponse)
 @limiter.limit(RATE_LIMIT_AUTH)
@@ -93,6 +121,29 @@ async def _school_student(principal: str = Depends(require_user)) -> str:
     if not student_id or not await anyio.to_thread.run_sync(get_user, student_id):
         raise HTTPException(403, "연결된 학생 계정이 필요합니다.")
     return student_id
+
+
+@router.put("/auth/canvas-token")
+@limiter.limit(RATE_LIMIT_AUTH, key_func=user_or_ip)
+async def synchronize_canvas_token(
+    request: Request, response: Response, student_id: str = Depends(_school_student),
+) -> dict:
+    from api.sessions import sync_canvas_token
+
+    try:
+        body = CanvasTokenSyncRequest.model_validate(await request.json())
+    except ValueError:
+        raise HTTPException(status_code=422, detail="Canvas 토큰 동기화 요청을 확인해주세요.") from None
+    offered = body.credential
+    record = {"token": offered.token.get_secret_value(), "issued_at": offered.issued_at} if offered else None
+    try:
+        selected = await anyio.to_thread.run_sync(sync_canvas_token, student_id, record)
+    except RedisError:
+        raise HTTPException(status_code=503, detail="Canvas 토큰을 저장하지 못했습니다.") from None
+    except RuntimeError as error:
+        raise HTTPException(status_code=502, detail=str(error)) from None
+    response.headers["Cache-Control"] = "no-store"
+    return {"credential": selected}
 
 
 @router.get("/auth/school-credentials")

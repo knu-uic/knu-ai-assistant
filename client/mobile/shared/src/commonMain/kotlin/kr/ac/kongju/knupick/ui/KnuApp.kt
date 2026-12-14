@@ -18,6 +18,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -28,20 +29,25 @@ import androidx.compose.ui.semantics.contentDescription
 import kotlin.math.abs
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.sp
 import kr.ac.kongju.knupick.AppController
 import kr.ac.kongju.knupick.AppState
+import kr.ac.kongju.knupick.LmsRefreshTarget
 import kr.ac.kongju.knupick.data.*
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.CancellationException
+import kotlinx.datetime.LocalDate
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import org.jetbrains.compose.resources.decodeToImageBitmap
@@ -52,8 +58,6 @@ internal val Muted = Color(0xFF65748B)
 internal val Soft = Color(0xFFE8F1FB)
 internal val Background = Color(0xFFF4F7FB)
 private val LocalOpenMenu = staticCompositionLocalOf<(() -> Unit)?> { null }
-private val LocalOpenRecentNotifications = staticCompositionLocalOf<(() -> Unit)?> { null }
-private val LocalHasUnreadNotifications = compositionLocalOf { false }
 private val scheme = lightColorScheme(primary = Blue, onPrimary = Color.White,
     primaryContainer = Soft, onPrimaryContainer = Blue, background = Background,
     secondary = Blue, onSecondary = Color.White, secondaryContainer = Soft, onSecondaryContainer = Blue,
@@ -81,20 +85,57 @@ fun KnuApp(controller: AppController, openUrl: (String) -> Unit, notificationSet
     recentNotificationHistory: RecentNotificationHistory? = null,
     lmsAlertSettings: LmsAlertSettings? = null,
     lmsBackgroundSettings: LmsBackgroundSettings? = null,
-    schoolPortalConnection: SchoolPortalConnection? = null) {
+    schoolPortalConnection: SchoolPortalConnection? = null,
+    personalCalendarStore: PersonalCalendarStore? = null,
+    chooseLmsAssignmentFile: (suspend () -> PortalReportFile?)? = null) {
     val state by controller.state.collectAsState()
+    val calendarOwner = state.profile?.student_id?.takeIf { state.authenticated && it.isNotBlank() }
+        ?.let { "${controller.serverUrl}\n$it" }
+    val personalCalendar = remember(personalCalendarStore, calendarOwner) {
+        if (personalCalendarStore != null && calendarOwner != null) PersonalCalendarState(personalCalendarStore, calendarOwner)
+        else null
+    }
+    LaunchedEffect(personalCalendar) { personalCalendar?.load() }
     val recentNotifications = recentNotificationHistory?.entries?.collectAsState()?.value
     var page by rememberSaveable(state.authenticated) { mutableStateOf(AppPage.Home) }
+    var lmsMenuVisit by remember(state.authenticated) { mutableIntStateOf(0) }
     var settingsPage by rememberSaveable(state.authenticated) { mutableStateOf<SettingsPage?>(null) }
     var showChatAccountManagement by rememberSaveable(state.authenticated) { mutableStateOf(false) }
     val displayedPage = if (showChatAccountManagement) AppPage.Settings else page
     var recentSettingsPage by rememberSaveable(state.authenticated) { mutableStateOf<SettingsPage?>(null) }
     var serverDialog by remember { mutableStateOf(false) }
     var showRecentNotifications by rememberSaveable(state.authenticated) { mutableStateOf(false) }
+    val notificationScope = "${controller.serverUrl}\n${state.profile?.student_id.orEmpty()}"
+    var recentNotificationDotKeys by rememberSaveable(state.authenticated, notificationScope) {
+        mutableStateOf(emptyList<String>())
+    }
+    var recentNotificationVisitCaptured by rememberSaveable(state.authenticated, notificationScope) {
+        mutableStateOf(false)
+    }
+    LaunchedEffect(state.authenticated, notificationScope, showRecentNotifications, recentSettingsPage, recentNotifications) {
+        if (!state.authenticated || !showRecentNotifications) {
+            recentNotificationVisitCaptured = false
+            recentNotificationDotKeys = emptyList()
+            return@LaunchedEffect
+        }
+        val entries = recentNotifications ?: return@LaunchedEffect
+        if (recentSettingsPage != null) return@LaunchedEffect
+        val unseenKeys = entries.filter(RecentNotification::hasUnseenBadge).map { it.key }
+        if (!recentNotificationVisitCaptured) {
+            recentNotificationVisitCaptured = true
+            recentNotificationDotKeys = unseenKeys
+        } else if (unseenKeys.isNotEmpty()) {
+            recentNotificationDotKeys = (recentNotificationDotKeys + unseenKeys).distinct()
+        }
+        if (unseenKeys.isNotEmpty()) {
+            recentNotificationHistory.markAllSeen()
+        }
+    }
     var loggingOut by remember(state.authenticated) { mutableStateOf(false) }
     var schoolReconnectDismissed by remember(state.schoolReconnectKind) { mutableStateOf(false) }
     val drawer = rememberDrawerState(DrawerValue.Closed)
     val chatDrawer = key(state.authenticated) { rememberAiChatPanelState() }
+    val timetableState = key(state.authenticated, state.profile?.student_id) { rememberSaveableStateHolder() }
     LaunchedEffect(state.authenticated, state.requestedScreen) {
         if (state.authenticated && state.requestedScreen != null) {
             page = when (state.requestedScreen) {
@@ -111,6 +152,20 @@ fun KnuApp(controller: AppController, openUrl: (String) -> Unit, notificationSet
     val uiScope = rememberCoroutineScope()
     fun openChat() { uiScope.launch { drawer.close(); chatDrawer.open() } }
     fun closeChat() { uiScope.launch { chatDrawer.close() } }
+    fun openTodoTask(task: LmsTask, target: LmsCourseItemTarget?) {
+        if (target != null) {
+            controller.openLms(target)
+            return
+        }
+        val url = task.url ?: return
+        val courseId = task.linkedCourseId()
+        if (courseId == null || lmsPage == null) {
+            openUrl(url)
+        } else {
+            val isLecture = task.task_type == "lecture"
+            lmsPage(LmsPageRequest(courseId, url, task.title, isLecture, isLecture))
+        }
+    }
     LaunchedEffect(chatDrawer.isOpen, state.authenticated) {
         controller.setChatVisible(state.authenticated && chatDrawer.isOpen)
     }
@@ -134,6 +189,7 @@ fun KnuApp(controller: AppController, openUrl: (String) -> Unit, notificationSet
         }
         if (state.authenticated && showRecentNotifications && recentNotifications != null) {
             val settings = recentSettingsPage
+            val sessionUnseenKeys = remember(recentNotificationDotKeys) { recentNotificationDotKeys.toSet() }
             RecentNotificationsDialog(
                 recentNotifications,
                 back = {
@@ -153,13 +209,15 @@ fun KnuApp(controller: AppController, openUrl: (String) -> Unit, notificationSet
                     }
                 },
                 dismiss = recentNotificationHistory::dismiss, clear = recentNotificationHistory::clear,
+                showNewBadge = { it.showsNewDot(sessionUnseenKeys) },
             ) { notification ->
                 recentNotificationHistory.markRead(notification.key)
                 showRecentNotifications = false
                 when {
                     notification.noticeId != null -> controller.openPushedNotice(notification.noticeId)
                     notification.portalTarget != null -> controller.openPortalPost(notification.portalTarget)
-                    notification.lmsInbox -> openUrl(SCHOOL_LMS_INBOX_URL)
+                    notification.lmsInbox -> if (controller.devicePortalAvailable) controller.openLmsInbox(notification.lmsConversationId)
+                        else openUrl(SCHOOL_LMS_INBOX_URL)
                     notification.lmsUrl != null -> openUrl(notification.lmsUrl)
                     else -> controller.openLms(notification.lmsTarget)
                 }
@@ -190,7 +248,15 @@ fun KnuApp(controller: AppController, openUrl: (String) -> Unit, notificationSet
                             AppPage.entries.filter { it != AppPage.Settings }.forEach { destination ->
                                 NavigationDrawerItem(
                                     selected = displayedPage == destination,
-                                    onClick = { showChatAccountManagement = false; page = destination; uiScope.launch { drawer.close() } },
+                                    onClick = {
+                                        if (destination == AppPage.Lms) {
+                                            controller.selectLmsTab("courses")
+                                            lmsMenuVisit++
+                                        }
+                                        showChatAccountManagement = false
+                                        page = destination
+                                        uiScope.launch { drawer.close() }
+                                    },
                                     icon = { PickIcon(destination.icon) },
                                     label = { Text(destination.label) },
                                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 3.dp),
@@ -231,12 +297,9 @@ fun KnuApp(controller: AppController, openUrl: (String) -> Unit, notificationSet
                 }) {
                 CompositionLocalProvider(
                     LocalOpenMenu provides { uiScope.launch { chatDrawer.close(); drawer.open() } },
-                    LocalOpenRecentNotifications provides if (recentNotifications == null) null else {
-                        { showRecentNotifications = true }
-                    },
-                    LocalHasUnreadNotifications provides recentNotifications.orEmpty().any { !it.isRead },
                     LocalOpenSchoolReconnect provides { schoolReconnectDismissed = false },
                     LocalSchoolPortalConnection provides schoolPortalConnection,
+                    LocalPersonalCalendar provides personalCalendar,
                 ) {
                     Scaffold(containerColor = Background, contentWindowInsets = WindowInsets.safeDrawing) { padding ->
                         Box(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)) {
@@ -259,12 +322,23 @@ fun KnuApp(controller: AppController, openUrl: (String) -> Unit, notificationSet
                                     when (displayedPage) {
                                         AppPage.Notices -> NoticeScreen(state, controller, openUrl)
                                         AppPage.UniversityLife -> UniversityLifeScreen(state, controller, openUrl)
-                                        AppPage.Timetable -> TimetableScreen(state) { controller.refreshAcademic(PortalAcademicSection.Timetable) }
-                                        AppPage.Lms -> LmsScreen(state, controller, openUrl, lmsPage, lmsPlayer,
-                                            allowBack = !chatDrawer.isOpen && drawer.currentValue == DrawerValue.Closed,
-                                            portalBoardActions = portalBoardActions)
-                                        AppPage.Grades -> AcademicGradeScreen(state) { controller.refreshAcademic(PortalAcademicSection.Grades) }
-                                        AppPage.Credits -> AcademicCreditScreen(state) { controller.refreshAcademic(PortalAcademicSection.Credits) }
+                                        AppPage.Timetable -> timetableState.SaveableStateProvider(AppPage.Timetable.name) {
+                                            TimetableScreen(state, controller, ::openTodoTask)
+                                        }
+                                        AppPage.Lms -> key(lmsMenuVisit) {
+                                            LmsScreen(state, controller, openUrl, lmsPage, lmsPlayer,
+                                                allowBack = !chatDrawer.isOpen && drawer.currentValue == DrawerValue.Closed,
+                                                portalBoardActions = portalBoardActions,
+                                                chooseAssignmentFile = chooseLmsAssignmentFile)
+                                        }
+                                        AppPage.Grades -> {
+                                            RefreshAcademicOnOpen(controller, PortalAcademicSection.Grades, state.profile?.student_id)
+                                            AcademicGradeScreen(state) { controller.requestAcademicPullRefresh(PortalAcademicSection.Grades) }
+                                        }
+                                        AppPage.Credits -> {
+                                            RefreshAcademicOnOpen(controller, PortalAcademicSection.Credits, state.profile?.student_id)
+                                            AcademicCreditScreen(state) { controller.requestAcademicPullRefresh(PortalAcademicSection.Credits) }
+                                        }
                                         AppPage.Counseling -> key(controller.serverUrl, state.profile?.student_id) {
                                             CounselingScreen(
                                                 if (controller.counselingOnDevice) state.profile?.student_id?.isNotBlank() == true
@@ -287,7 +361,9 @@ fun KnuApp(controller: AppController, openUrl: (String) -> Unit, notificationSet
                                             lmsBackgroundSettings = lmsBackgroundSettings,
                                         )
                                         AppPage.Home -> HomeScreen(
-                                            state, controller, { page = AppPage.Notices }, ::openChat, openUrl, lmsPage,
+                                            state, controller, { page = AppPage.Notices }, ::openChat, openUrl, ::openTodoTask,
+                                            openNotifications = recentNotifications?.let { { showRecentNotifications = true } },
+                                            hasUnreadNotifications = recentNotifications.orEmpty().hasUnseenNotifications(),
                                         )
                                     }
                                 }
@@ -297,6 +373,7 @@ fun KnuApp(controller: AppController, openUrl: (String) -> Unit, notificationSet
                 }
             }
         }
+        personalCalendar?.let { PersonalCalendarEditor(it) }
     }
 }
 
@@ -418,18 +495,15 @@ internal fun pageIconFor(title: String): Int? = when (title) {
     }
 }
 
-@Composable internal fun RecentNotificationsButton() {
-    LocalOpenRecentNotifications.current?.let { open ->
-        val unread = LocalHasUnreadNotifications.current
-        IconButton(onClick = open, modifier = Modifier.semantics {
-            contentDescription = "최근 알림"
-            if (unread) stateDescription = "읽지 않은 알림 있음"
-        }) {
-            Box(Modifier.size(22.dp), contentAlignment = Alignment.Center) {
-                PickIcon(17, Modifier.size(20.dp))
-                if (unread) Box(Modifier.align(Alignment.TopEnd).size(7.dp)
-                    .background(MaterialTheme.colorScheme.error, CircleShape))
-            }
+@Composable private fun RecentNotificationsButton(open: () -> Unit, unread: Boolean) {
+    IconButton(onClick = open, modifier = Modifier.semantics {
+        contentDescription = "최근 알림"
+        if (unread) stateDescription = "읽지 않은 알림 있음"
+    }) {
+        Box(Modifier.size(24.dp), contentAlignment = Alignment.Center) {
+            PickIcon(RecentNotificationsIcon, Modifier.size(22.dp))
+            if (unread) Box(Modifier.align(Alignment.TopEnd).offset(x = 1.dp, y = (-1).dp).size(7.dp)
+                .background(MaterialTheme.colorScheme.error, CircleShape))
         }
     }
 }
@@ -467,30 +541,67 @@ internal fun pageIconFor(title: String): Int? = when (title) {
 @Composable private fun LoginScreen(state: AppState, controller: AppController, serverSettings: () -> Unit) {
     var studentId by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
-    Column(Modifier.fillMaxSize().background(Background).safeDrawingPadding().imePadding().verticalScroll(rememberScrollState()).padding(26.dp),
-        verticalArrangement = Arrangement.spacedBy(22.dp)) {
-        Spacer(Modifier.height(28.dp))
-        BrandMark(64)
-        Text("학교 생활에 필요한 정보,\nKNU PICK 하나로.", fontSize = 30.sp, lineHeight = 42.sp, fontWeight = FontWeight.Bold)
+    Column(
+        Modifier
+            .fillMaxSize()
+            .background(Background)
+            .safeDrawingPadding()
+            .imePadding()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 24.dp, vertical = 20.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        Spacer(Modifier.height(10.dp))
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            BrandMark(56)
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    "학교 생활에 필요한 정보,",
+                    fontSize = 18.sp,
+                    lineHeight = 24.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = Ink,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    buildAnnotatedString {
+                        withStyle(SpanStyle(color = Blue, fontWeight = FontWeight.ExtraBold)) {
+                            append("KNU PICK")
+                        }
+                        withStyle(SpanStyle(color = Ink, fontWeight = FontWeight.Bold)) {
+                            append(" 하나로.")
+                        }
+                    },
+                    fontSize = 23.sp,
+                    lineHeight = 29.sp,
+                )
+            }
+        }
         Caption("내 학과 공지부터 시간표와 과제까지.\n공주대학교 포털 계정으로 시작하세요.")
         PickCard {
-            Text("포털 로그인", fontWeight = FontWeight.Bold, fontSize = 20.sp)
+            Text("포털 로그인", fontWeight = FontWeight.Bold, fontSize = 20.sp, color = Ink)
             OutlinedTextField(studentId, { studentId = it }, label = { Text("학번") }, singleLine = true,
                 enabled = !state.busy, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.fillMaxWidth())
             OutlinedTextField(password, { password = it }, label = { Text("포털 비밀번호") }, singleLine = true,
                 enabled = !state.busy, visualTransformation = PasswordVisualTransformation(),
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password), modifier = Modifier.fillMaxWidth())
-            Caption("웹과 앱에서 학교 자료를 자동으로 조회할 수 있도록 비밀번호를 학번별로 암호화해 서버에 일정 기간 보관합니다.")
-            if (controller.devicePortalAvailable) Caption("이 기기의 학사정보 동기화를 위한 인증 정보도 기기에 암호화해 저장합니다.")
+            Spacer(Modifier.height(2.dp))
             Button(onClick = { controller.login(studentId, password); password = "" },
-                enabled = !state.busy && controller.serverUrl.isNotBlank() && studentId.isNotBlank() && password.isNotEmpty(), modifier = Modifier.fillMaxWidth().height(50.dp)) {
+                enabled = !state.busy && (controller.serverUrl.isNotBlank() || controller.canLoginWithoutServer) &&
+                    studentId.isNotBlank() && password.isNotEmpty(), modifier = Modifier.fillMaxWidth().height(50.dp)) {
                 Text(if (state.busy) state.manualAcademicSyncStage ?: "학교 로그인 중…" else "로그인",
                     fontWeight = FontWeight.Bold)
             }
         }
         Feedback(state, controller::dismissMessage)
         TextButton(onClick = serverSettings, enabled = !state.busy, modifier = Modifier.align(Alignment.CenterHorizontally)) { Text("서버 연결 설정") }
-        Caption(if (controller.serverUrl.isBlank()) "서버 연결 설정에서 KNU 서버 주소를 입력해주세요."
+        Caption(if (controller.serverUrl.isBlank() && controller.canLoginWithoutServer) "학교 계정만으로 LMS를 이용할 수 있어요. AI와 대화 공유는 서버 연결 후 사용할 수 있어요."
+            else if (controller.serverUrl.isBlank()) "서버 연결 설정에서 KNU 서버 주소를 입력해주세요."
             else "연결 서버: ${controller.serverUrl}")
         if (controller.serverUrl.startsWith("http:")) Caption("개발용 HTTP 연결입니다. 신뢰할 수 있는 로컬 환경에서만 사용하세요.")
     }
@@ -540,7 +651,9 @@ internal fun pageIconFor(title: String): Int? = when (title) {
     var url by remember { mutableStateOf(controller.serverUrl) }
     AlertDialog(onDismissRequest = dismiss, title = { Text("서버 연결 설정") }, text = {
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text("주소 변경 시 이 기기의 로그인·저장된 학사정보·표시 중인 대화를 비웁니다. 서버에 저장된 기록은 삭제되지 않습니다.", fontSize = 13.sp)
+            if (controller.serverUrl.isNotBlank()) {
+                Text("주소 변경 시 이 기기의 로그인·저장된 학사정보·표시 중인 대화를 비웁니다. 서버에 저장된 기록은 삭제되지 않습니다.", fontSize = 13.sp)
+            }
             OutlinedTextField(url, { url = it }, label = { Text("KNU API 서버 주소") }, singleLine = true,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri))
             Caption("서버매니저에 표시된 HTTPS 접속 주소를 입력하세요.")
@@ -560,12 +673,34 @@ private const val HomeSummaryMaxItems = 10
     openNotices: () -> Unit,
     openChat: () -> Unit,
     openUrl: (String) -> Unit,
-    openLmsPage: ((LmsPageRequest) -> Unit)?,
+    openTask: (LmsTask, LmsCourseItemTarget?) -> Unit,
+    openNotifications: (() -> Unit)?,
+    hasUnreadNotifications: Boolean,
 ) {
-    val todoItems = rememberLmsTodoItems(state).asSequence()
-        .filter { it.submitted != true }.take(HomeSummaryMaxItems).toList()
-    val recommended = remember(state.home, state.interestKeywords, state.profile) {
-        recommendedNotices(state.home, state.interestKeywords, state.profile, limit = HomeSummaryMaxItems)
+    val calendar = LocalPersonalCalendar.current
+    val schoolItems = rememberLmsTodoItems(state).filter { it.submitted != true }
+        .map { it.asTodoRow(it.openAction(state.courses, openTask, controller::openPortalPost)) }
+    val personalTasks = personalTodoRows(calendar, tasksOnly = true).filter { it.completed != true }
+    val todoItems = (personalTasks + schoolItems).inTodoOrder().take(HomeSummaryMaxItems)
+    val today = rememberKoreanToday()
+    val recommended = remember(state.home, state.interestKeywords, state.profile, state.hiddenRecommendedNoticeUrls, today) {
+        recommendedNotices(state.home, state.interestKeywords, state.profile, limit = HomeSummaryMaxItems,
+            hiddenUrls = state.hiddenRecommendedNoticeUrls, today = LocalDate.fromEpochDays(today))
+    }
+    var noticeToHide by remember(state.profile?.student_id) { mutableStateOf<HomeNotice?>(null) }
+    noticeToHide?.let { notice ->
+        AlertDialog(
+            onDismissRequest = { noticeToHide = null },
+            title = { Text("추천 공지 숨기기") },
+            text = { Text(notice.title) },
+            confirmButton = {
+                TextButton(onClick = {
+                    controller.hideRecommendedNotice(notice.url)
+                    noticeToHide = null
+                }) { Text("숨기기") }
+            },
+            dismissButton = { TextButton(onClick = { noticeToHide = null }) { Text("취소") } },
+        )
     }
     val (noticeRowHeight, todoRowHeight) = with(LocalDensity.current) {
         val firstLine = maxOf(17.sp.toDp(), 14.sp.toDp() + 4.dp)
@@ -573,20 +708,6 @@ private const val HomeSummaryMaxItems = 10
             maxOf(42.dp, firstLine + 13.sp.toDp() + 6.dp).roundToPx().toDp()
     }
     val sectionHeadingHeight = with(LocalDensity.current) { maxOf(48.dp, 22.sp.toDp() + 12.dp) }
-    fun openTask(task: LmsTask, target: LmsCourseItemTarget?) {
-        if (target != null) {
-            controller.openLms(target)
-            return
-        }
-        val url = task.url ?: return
-        val courseId = task.linkedCourseId()
-        if (courseId == null || openLmsPage == null) {
-            openUrl(url)
-        } else {
-            val isLecture = task.task_type == "lecture"
-            openLmsPage(LmsPageRequest(courseId, url, task.title, isLecture, isLecture))
-        }
-    }
     Column(Modifier.fillMaxSize()) {
         Box(
             Modifier
@@ -611,7 +732,11 @@ private const val HomeSummaryMaxItems = 10
                 )
                 SchoolSyncLed(state)
             }
-            Box(Modifier.align(Alignment.CenterEnd)) { RecentNotificationsButton() }
+            if (openNotifications != null) {
+                Box(Modifier.align(Alignment.CenterEnd)) {
+                    RecentNotificationsButton(openNotifications, hasUnreadNotifications)
+                }
+            }
         }
         BoxWithConstraints(Modifier.fillMaxWidth().weight(1f).padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 16.dp)) {
             val sectionGap = 8.dp
@@ -626,25 +751,31 @@ private const val HomeSummaryMaxItems = 10
                 HomeSummarySection(
                     "나를 위한 공지", recommended,
                     noticeRowHeight, visibleRows, sectionHeadingHeight,
-                    openNotices, empty = {
+                    openNotices, loading = state.homeLoading, loadingLabel = "공지 가져오는 중..", empty = {
                         if (state.knuServerConnected) Caption("추천 공지가 아직 없습니다.") else KnuDisconnectedLabel()
                     },
                 ) { notice ->
+                    val category = notice.category.orEmpty().ifBlank { "일반" }
                     HomeSummaryRow(
-                        label = notice.category.orEmpty().ifBlank { "일반" },
+                        label = category,
+                        labelColor = homeNoticeCategoryColor(category),
                         title = notice.title,
                         daysLeft = notice.days_left,
                         deadlineLabel = notice.d_label,
                         open = { openUrl(notice.url) },
+                        onLongPress = { noticeToHide = notice },
                     )
                 }
                 HomeSummarySection(
                     "할 일 목록", todoItems, todoRowHeight, visibleRows,
                     sectionHeadingHeight, { controller.openLms() },
-                    empty = { Caption(if (schoolSyncing(state)) "강의를 동기화하고 있어요." else "남은 할 일이 없습니다.") },
+                    loading = state.lmsContentLoading(LmsRefreshTarget.Todo), loadingLabel = "할 일 가져오는 중..",
+                    empty = { Caption("남은 할 일이 없습니다.") },
                 ) { task ->
-                    HomeSummaryRow(task.label, task.title, task.daysLeft, subtitle = task.course.course_name,
-                        open = task.openAction(state.courses, ::openTask, controller::openPortalPost))
+                    HomeSummaryRow(
+                        label = task.label, labelColor = todoCategoryColor(task.label),
+                        title = task.title, daysLeft = task.daysLeft, subtitle = task.subtitle, open = task.open,
+                    )
                 }
             }
         }
@@ -687,7 +818,7 @@ private fun HomeWelcome(profile: Profile?, openChat: () -> Unit, modifier: Modif
 @Composable
 private fun <T> HomeSummarySection(
     title: String, entries: List<T>, rowHeight: Dp, visibleRows: Int, headingHeight: Dp, open: () -> Unit,
-    empty: @Composable () -> Unit, row: @Composable (T) -> Unit,
+    loading: Boolean, loadingLabel: String = "불러오는 중..", empty: @Composable () -> Unit, row: @Composable (T) -> Unit,
 ) {
     Column {
         Row(Modifier.fillMaxWidth().height(headingHeight),
@@ -705,19 +836,25 @@ private fun <T> HomeSummarySection(
             color = MaterialTheme.colorScheme.surface,
             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
         ) {
-            val listState = rememberLazyListState()
-            LazyColumn(
-                Modifier.height(rowHeight * visibleRows),
-                state = listState, flingBehavior = rememberSnapFlingBehavior(listState, SnapPosition.Start),
-            ) {
-                if (entries.isEmpty()) item { Box(Modifier.padding(12.dp)) { empty() } }
-                itemsIndexed(entries) { index, entry ->
-                    Box(Modifier.fillMaxWidth().height(rowHeight)) {
-                        row(entry)
-                        if (index < entries.lastIndex) HorizontalDivider(
-                            Modifier.align(Alignment.BottomCenter).padding(horizontal = 12.dp),
-                            color = MaterialTheme.colorScheme.outline.copy(alpha = .6f),
-                        )
+            if (loading && entries.isEmpty()) {
+                Box(Modifier.fillMaxWidth().height(rowHeight * visibleRows), contentAlignment = Alignment.Center) {
+                    LoadingStatus(loadingLabel, Modifier.padding(horizontal = 16.dp), fontSize = 13.sp)
+                }
+            } else {
+                val listState = rememberLazyListState()
+                LazyColumn(
+                    Modifier.height(rowHeight * visibleRows),
+                    state = listState, flingBehavior = rememberSnapFlingBehavior(listState, SnapPosition.Start),
+                ) {
+                    if (entries.isEmpty()) item { Box(Modifier.padding(12.dp)) { empty() } }
+                    itemsIndexed(entries) { index, entry ->
+                        Box(Modifier.fillMaxWidth().height(rowHeight)) {
+                            row(entry)
+                            if (index < entries.lastIndex) HorizontalDivider(
+                                Modifier.align(Alignment.BottomCenter).padding(horizontal = 12.dp),
+                                color = MaterialTheme.colorScheme.outline.copy(alpha = .6f),
+                            )
+                        }
                     }
                 }
             }
@@ -728,11 +865,13 @@ private fun <T> HomeSummarySection(
 @Composable
 private fun HomeSummaryRow(
     label: String,
+    labelColor: Color,
     title: String,
     daysLeft: Int?,
     deadlineLabel: String? = null,
     subtitle: String? = null,
     open: (() -> Unit)?,
+    onLongPress: (() -> Unit)? = null,
 ) {
     val deadline = when {
         daysLeft == 0 -> "D-Day"
@@ -740,24 +879,44 @@ private fun HomeSummaryRow(
         daysLeft != null -> "D+${-daysLeft}"
         else -> deadlineLabel?.takeIf { it.isNotBlank() }
     }
-    val click = if (open == null) Modifier else Modifier.clickable(onClick = open)
-    Column(
+    val click = when {
+        open == null -> Modifier
+        onLongPress == null -> Modifier.clickable(onClick = open)
+        else -> Modifier.combinedClickable(onClick = open, onLongClick = onLongPress, onLongClickLabel = "추천 공지 숨기기")
+    }
+    Box(
         Modifier.fillMaxSize().then(click).padding(horizontal = 12.dp),
-        verticalArrangement = Arrangement.Center,
+        contentAlignment = Alignment.CenterStart,
     ) {
-        val labelWidth = if (subtitle == null) 67.dp else 36.dp
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text(label, Modifier.width(labelWidth), color = Blue, fontSize = 11.sp, lineHeight = 15.sp,
-                fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(title, Modifier.weight(1f), color = Ink, fontSize = 13.sp, lineHeight = 17.sp,
-                fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            if (deadline != null) NoticeDeadlineBadge(deadline, daysLeft, compact = true)
-        }
-        if (subtitle != null) {
-            Text(subtitle, Modifier.padding(start = labelWidth + 6.dp), color = Muted, fontSize = 10.sp,
-                lineHeight = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+                label,
+                Modifier.alignByBaseline().widthIn(max = 88.dp).clip(RoundedCornerShape(5.dp))
+                    .background(labelColor.copy(alpha = .12f)).padding(horizontal = 5.dp, vertical = 2.dp),
+                color = labelColor, fontSize = 11.sp, lineHeight = 15.sp,
+                fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis,
+            )
+            Column(Modifier.weight(1f).alignByBaseline()) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(title, Modifier.weight(1f), color = Ink, fontSize = 13.sp, lineHeight = 17.sp,
+                        fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (deadline != null) NoticeDeadlineBadge(deadline, daysLeft, compact = true)
+                }
+                if (subtitle != null) {
+                    Text(subtitle, color = Muted, fontSize = 10.sp, lineHeight = 13.sp,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
         }
     }
+}
+
+private fun homeNoticeCategoryColor(label: String): Color = when (label) {
+    "장학" -> Color(0xFF623B92)
+    "수강" -> Blue
+    "취업(진로)", "취업", "진로" -> Color(0xFF14605C)
+    "행사(공모전)", "행사·공모전", "행사", "공모전" -> Color(0xFF825006)
+    else -> Color(0xFF455165)
 }
 
 @Composable private fun ChatScreen(state: AppState, controller: AppController, settings: () -> Unit,
@@ -861,9 +1020,29 @@ private fun HomeSummaryRow(
             }
         }
         val scroll = remember(state.conversationId, state.conversationOpenCount) { LazyListState() }
-        ChatTranscript(state, controller.api, scroll, visible, openUrl, controller::openChatLmsItem, controller::openPushedNotice,
-            onSuggestion = { question = it },
-            onLoadOlder = { controller.loadOlderMessages() }, modifier = Modifier.weight(1f))
+        val firstIndex = state.oldestMessageIndex ?: 0
+        val answeredIndex = remember(state.messages, firstIndex) {
+            state.messages.indexOfLast { it.role == "assistant" }.takeIf { it >= 0 }?.let { (firstIndex + it) * 2 + 1 } ?: -1
+        }
+        val output = state.chatOutput
+        val streaming = output != null && (output.text.isNotBlank() || output.timeline?.drafts?.values?.any { it.isNotBlank() } == true)
+        val latestAnswer = if (streaming) (firstIndex + state.messages.size) * 2 else answeredIndex
+        var seenAnswer by remember(scroll) { mutableIntStateOf(latestAnswer) }
+        SideEffect { if (visible && !scroll.canScrollBackward && seenAnswer != latestAnswer) seenAnswer = latestAnswer }
+        Box(Modifier.weight(1f).fillMaxWidth()) {
+            ChatTranscript(state, controller.api, scroll, visible, openUrl, controller::openChatLmsItem, controller::openPushedNotice,
+                onSuggestion = { question = it },
+                onLoadOlder = { controller.loadOlderMessages() }, modifier = Modifier.fillMaxSize())
+            if (visible) {
+                ScrollToLatestButton(
+                    list = scroll,
+                    label = "최신 답변으로 이동",
+                    newContent = latestAnswer > seenAnswer,
+                    newContentLabel = "새 답변 있음",
+                    modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 4.dp),
+                )
+            }
+        }
         Row(Modifier.fillMaxWidth().background(Color.White).padding(8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedTextField(question, { if (it.length <= MAX_CHAT_QUESTION_LENGTH) { question = it; controller.setChatDraftActive(it.isNotBlank()) } }, modifier = Modifier.weight(1f),
                 placeholder = { Text("학교 정보 물어보기", fontSize = 13.sp) }, maxLines = 4, enabled = !state.busy)
@@ -887,8 +1066,8 @@ internal fun NoticeAnswerImage(api: KnuApi, part: AnswerPart, openUrl: (String) 
         Image(image, contentDescription = part.caption.ifBlank { "공지 원본 그림" },
             modifier = Modifier.fillMaxWidth().heightIn(max = 420.dp).aspectRatio(image.width.toFloat() / image.height.coerceAtLeast(1)),
             contentScale = ContentScale.Fit)
-    } ?: Box(Modifier.fillMaxWidth().heightIn(min = 44.dp), contentAlignment = Alignment.CenterStart) {
-        Caption(if (failure) "원본 그림을 불러오지 못했습니다." else "원본 그림을 불러오는 중…")
+    } ?: Box(Modifier.fillMaxWidth().heightIn(min = 64.dp), contentAlignment = Alignment.Center) {
+        if (failure) Caption("원본 그림을 불러오지 못했습니다.") else LoadingStatus("이미지 가져오는 중..", fontSize = 13.sp)
     }
     if (part.caption.isNotBlank()) Caption(part.caption)
     TextButton(onClick = { openUrl("${api.store.serverUrl.trimEnd('/')}/api/notice-assets/${part.assetId}/content") }) { Text("원본 크게 보기") }

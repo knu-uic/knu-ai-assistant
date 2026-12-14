@@ -1,6 +1,9 @@
 package kr.ac.kongju.knupick.ui
 
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyListScope
@@ -17,15 +20,24 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kr.ac.kongju.knupick.AppController
@@ -67,7 +79,7 @@ internal fun LazyListScope.lmsCourseList(state: AppState, controller: AppControl
                 Text(error, color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
             }
         }
-        if (state.courses.isEmpty()) item { PickCard { Caption("LMS를 동기화하면 수강 과목이 표시됩니다.") } }
+        if (state.courses.isEmpty() && !state.lmsContentLoading(LmsRefreshTarget.Courses)) item { PickCard { Caption("LMS를 동기화하면 수강 과목이 표시됩니다.") } }
         val favoriteIds = state.favoriteCourseIds
         val (favorites, otherCourses) = state.courses.partition { it.course_id in favoriteIds }
         items(favorites + otherCourses, key = { "course_${it.course_id}" }) { item ->
@@ -98,21 +110,16 @@ internal fun LazyListScope.lmsCourseList(state: AppState, controller: AppControl
     }
     if (section == LmsCourseSection.Assignments) {
         lmsAssignmentList(
-            course,
             state.lmsAssignmentGroups[course.course_id],
             LmsRefreshTarget.Assignments(course.course_id) in state.lmsRefreshStages,
             state.lmsRefreshErrors[LmsRefreshTarget.Assignments(course.course_id)],
             focusedItemId,
-            { controller.loadLmsAssignments(course.course_id) },
-            open,
-        ) { assignment -> openItem(assignment.title, LmsPageRequest(course.course_id, assignment.url, assignment.title)) }
+            { controller.loadLmsAssignments(course.course_id, refresh = true) },
+        ) { assignment -> openItem(assignment.title, assignment.pageRequest(course.course_id)) }
         return
     }
     val target = LmsRefreshTarget.Weekly(course.course_id)
     val loading = target in state.lmsRefreshStages
-    if (loading && content == null) item {
-        LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp))
-    }
     state.lmsRefreshErrors[target]?.takeUnless { loading }?.let { error -> item {
         PickCard {
             Text(error, fontSize = 13.sp, color = MaterialTheme.colorScheme.error)
@@ -126,7 +133,7 @@ internal fun LazyListScope.lmsCourseList(state: AppState, controller: AppControl
         PickCard { Caption("등록된 주차별 학습 항목이 없습니다.")
             TextButton(onClick = { open(LmsPageRequest(course.course_id, "https://knulms.kongju.ac.kr/courses/${course.course_id}/modules", "학교 강의실")) }) { Text("학교 강의실 열기") } }
     }
-    content?.modules?.forEach { module ->
+    content?.modules?.let(::weeklyModulesForDisplay)?.forEach { module ->
         item(key = "module_${course.course_id}_${module.id}") {
             val isExpanded = module.id in expanded
             PickCard(contentPadding = 14.dp, horizontalPadding = 8.dp) {
@@ -141,17 +148,10 @@ internal fun LazyListScope.lmsCourseList(state: AppState, controller: AppControl
                 ) {
                     Text(module.title, Modifier.weight(1f), fontWeight = FontWeight.Bold, color = Ink, fontSize = 15.sp)
                     if (module.locked) Tag("잠김")
-                    val complete = module.items.count { it.completed == true }
-                    val incomplete = module.items.count { it.completed == false }
-                    Row(
-                        Modifier.clearAndSetSemantics { contentDescription = "완료 ${complete}개, 미완료 ${incomplete}개" },
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        LearningStatusCount(19, complete, LearningCompleteColor)
-                        VerticalDivider(Modifier.height(12.dp), color = Soft)
-                        LearningStatusCount(6, incomplete, MaterialTheme.colorScheme.error)
-                    }
+                    val unknown = module.items.isNotEmpty() && module.items.all { it.completed == null }
+                    val complete = if (unknown) null else module.items.count { it.completed == true }
+                    val total = if (unknown) null else module.items.count { it.completed != null }
+                    LearningProgressBattery(complete, total)
                     CompositionLocalProvider(LocalContentColor provides Muted) {
                         PickIcon(9, Modifier.size(20.dp).rotate(if (isExpanded) 180f else 0f))
                     }
@@ -183,7 +183,11 @@ internal fun LmsCourseInvitationsDialog(
         title = { Text("강의 초대") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (state.loading) LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp))
+                if (state.loading && state.items.isEmpty()) {
+                    Box(Modifier.fillMaxWidth().heightIn(min = 88.dp), contentAlignment = Alignment.Center) {
+                        LoadingStatus("강의 초대 가져오는 중..", fontSize = 13.sp)
+                    }
+                } else if (state.loading) LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp))
                 state.error?.let {
                     Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
                     TextButton(onClick = reload, enabled = available) { Text("다시 확인") }
@@ -196,7 +200,7 @@ internal fun LmsCourseInvitationsDialog(
                             invitation.course.term?.let { Caption(it) }
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {
                                 if (state.respondingTo == invitation.enrollmentId) {
-                                    CircularProgressIndicator(Modifier.size(16.dp).semantics { contentDescription = "초대 처리 중" }, strokeWidth = 2.dp)
+                                    LoadingSpinner(size = 16.dp, description = "초대 처리 중")
                                 }
                                 TextButton(onClick = { respond(invitation, LmsInvitationDecision.Reject) }, enabled = available,
                                     colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) {
@@ -217,13 +221,101 @@ internal fun LmsCourseInvitationsDialog(
 }
 
 @Composable
-private fun LearningStatusCount(icon: Int, count: Int, tint: Color) {
-    Row(horizontalArrangement = Arrangement.spacedBy(3.dp), verticalAlignment = Alignment.CenterVertically) {
-        CompositionLocalProvider(LocalContentColor provides tint) {
-            PickIcon(icon, Modifier.size(17.dp))
-            Text(count.toString(), Modifier.widthIn(min = 12.dp), fontSize = 12.sp, lineHeight = 16.sp,
-                fontWeight = FontWeight.Bold, softWrap = false)
+private fun LearningProgressBattery(complete: Int?, total: Int?) {
+    val hasItems = complete != null && total != null && total > 0
+    val progress = if (hasItems) (complete.toFloat() / total).coerceIn(0f, 1f) else 0f
+    val animatedProgress by animateFloatAsState(progress, tween(280), label = "module_progress")
+    val isFull = hasItems && complete == total
+    val isIncomplete = hasItems && complete < total
+    val borderColor = when {
+        isFull -> Color(0xFF8DB7EA)
+        isIncomplete -> Color(0xFFE7A2AA)
+        else -> Color(0xFFD5DDE7)
+    }
+    val bodyBackground = when {
+        isFull -> Color(0xFFF3F8FF)
+        isIncomplete -> Color(0xFFFFF7F8)
+        else -> Color(0xFFF6F8FB)
+    }
+    val fillColors = when {
+        isFull -> listOf(Color(0xFFCDE3FD), Color(0xFFB3D3FA))
+        isIncomplete -> listOf(Color(0xFFFCD6DA), Color(0xFFF7BFC6))
+        else -> listOf(Color.Transparent, Color.Transparent)
+    }
+    val textColor = when {
+        isFull -> Color(0xFF134B8E)
+        isIncomplete -> Color(0xFFB42334)
+        else -> Muted
+    }
+    val bodyShape = RoundedCornerShape(6.5.dp)
+    val trackShape = RoundedCornerShape(4.5.dp)
+    val description = if (complete == null || total == null) "완료·미완료 상태 미확인"
+    else "완료 ${complete}개, 미완료 ${total - complete}개"
+
+    Row(
+        Modifier.clearAndSetSemantics { contentDescription = description },
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(1.5.dp),
+    ) {
+        Box(
+            Modifier
+                .height(20.dp)
+                .clip(bodyShape)
+                .background(bodyBackground)
+                .border(1.dp, borderColor, bodyShape)
+                .padding(2.dp),
+        ) {
+            Box(
+                Modifier
+                    .fillMaxHeight()
+                    .defaultMinSize(minWidth = 42.dp)
+                    .clip(trackShape)
+                    .drawBehind {
+                        if (animatedProgress > 0.005f) {
+                            drawRoundRect(
+                                brush = Brush.horizontalGradient(fillColors, startX = 0f, endX = size.width * animatedProgress),
+                                size = Size(size.width * animatedProgress, size.height),
+                                cornerRadius = CornerRadius(4.5.dp.toPx()),
+                            )
+                        }
+                    }
+                    .padding(horizontal = 5.5.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    buildAnnotatedString {
+                        if (complete != null && total != null) {
+                            withStyle(SpanStyle(color = textColor, fontSize = 10.5.sp, fontWeight = FontWeight.ExtraBold)) {
+                                append(complete.toString())
+                            }
+                            withStyle(SpanStyle(color = textColor.copy(alpha = .74f), fontSize = 9.5.sp, fontWeight = FontWeight.SemiBold)) {
+                                append("/$total")
+                            }
+                        } else {
+                            withStyle(SpanStyle(color = textColor, fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold)) {
+                                append("—")
+                            }
+                        }
+                    },
+                    softWrap = false,
+                    maxLines = 1,
+                    style = LocalTextStyle.current.copy(
+                        fontFeatureSettings = "tnum",
+                        lineHeight = 11.sp,
+                        lineHeightStyle = LineHeightStyle(
+                            alignment = LineHeightStyle.Alignment.Center,
+                            trim = LineHeightStyle.Trim.Both,
+                        ),
+                    ),
+                )
+            }
         }
+        Box(
+            Modifier
+                .width(1.8.dp)
+                .height(6.dp)
+                .background(borderColor, RoundedCornerShape(topEnd = 1.8.dp, bottomEnd = 1.8.dp)),
+        )
     }
 }
 
@@ -295,7 +387,7 @@ private fun LearningItemRow(item: LmsLearningItem, open: () -> Unit) {
                 "file" -> "파일"
                 else -> null
             }
-            if (kind != null || attendance != null || item.dueAt != null || item.locked) {
+            if (kind != null || attendance != null || item.dueAt != null || item.locked || item.progressPercent != null) {
                 FlowRow(
                     Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -307,6 +399,7 @@ private fun LearningItemRow(item: LmsLearningItem, open: () -> Unit) {
                         Text(label, color = tint, fontSize = 11.sp, lineHeight = 14.sp, fontWeight = FontWeight.SemiBold)
                     }
                     item.dueAt?.let { LearningDeadline(it, showSeparator = attendance != null || kind != null) }
+                    item.progressPercent?.let { Text("시청 $it%", fontSize = 11.sp, lineHeight = 14.sp, color = Muted) }
                     if (item.locked) Text("잠김", fontSize = 11.sp, lineHeight = 14.sp, color = Muted)
                 }
             }

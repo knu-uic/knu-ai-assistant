@@ -16,6 +16,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.*
 
@@ -132,8 +133,15 @@ class KnuApi(
         val unsupportedField = if (status == 422) (detail as? JsonArray)?.singleOrNull()?.let { entry ->
             val error = entry as? JsonObject ?: return@let null
             val location = error["loc"] as? JsonArray ?: return@let null
-            if (error["type"] == JsonPrimitive("extra_forbidden") && location.size == 2 &&
-                location.first() == JsonPrimitive("body")) (location.last() as? JsonPrimitive)?.contentOrNull else null
+            if (error["type"] != JsonPrimitive("extra_forbidden") || location.firstOrNull() != JsonPrimitive("body")) {
+                return@let null
+            }
+            when {
+                location.size == 2 -> (location.last() as? JsonPrimitive)?.contentOrNull
+                location.size == 5 && location[1] == JsonPrimitive("values") &&
+                    location[2] == JsonPrimitive("timetable") && location[4] == JsonPrimitive("term") -> "timetable.term"
+                else -> null
+            }
         } else null
         return ApiException(status, (detail as? JsonPrimitive)?.contentOrNull ?: "요청 실패 ($status)", unsupportedField)
     }
@@ -204,11 +212,55 @@ class KnuApi(
             profile
         }
     }
+    internal suspend fun academicSnapshot(update: AcademicUpload?): AcademicSnapshot {
+        if (update == null) return request(HttpMethod.Get, "/me/academic", timeoutMillis = 15_000)
+        return try {
+            request(HttpMethod.Put, "/me/academic", json.encodeToString(update), timeoutMillis = 15_000)
+        } catch (e: ApiException) {
+            val timetable = update.values.timetable
+            if (e.unsupportedField != "timetable.term" || timetable.timetableTerm() == null) throw e
+            val compatible = update.copy(values = update.values.copy(timetable = timetable?.withoutTimetableTerm()))
+            request(HttpMethod.Put, "/me/academic", json.encodeToString(compatible), timeoutMillis = 15_000)
+        }
+    }
+
+    internal suspend fun watchAcademicChanges(onChanged: suspend () -> Unit) {
+        client.prepareGet("${store.serverUrl}/api/me/academic/events") {
+            store.token?.let { bearerAuth(it) }
+            accept(ContentType.Text.EventStream)
+            timeout {
+                requestTimeoutMillis = 330_000
+                socketTimeoutMillis = 45_000
+            }
+        }.execute { response ->
+            if (!response.status.isSuccess()) throw requestError(response.status.value, response.bodyAsText())
+            val channel = response.bodyAsChannel()
+            while (true) {
+                val line = channel.readUTF8Line() ?: break
+                if (line == "data: changed") onChanged()
+            }
+        }
+    }
+
     fun clearDevicePortalUpload(student: String) = portalUploads.clear(store.serverUrl, student)
     suspend fun deviceLogin(studentId: String, lmsCookie: String): String =
         request<TokenResponse>(HttpMethod.Post, "/auth/device-login", buildJsonObject {
             put("student_id", studentId); put("lms_cookie", lmsCookie)
         }.toString(), authenticated = false, timeoutMillis = 25000).access_token
+
+    suspend fun canvasLogin(studentId: String, credential: CanvasAccessToken): String =
+        request<TokenResponse>(HttpMethod.Post, "/auth/canvas-login", buildJsonObject {
+            put("student_id", studentId)
+            put("credential", json.encodeToJsonElement(CanvasAccessToken.serializer(), credential))
+        }.toString(), authenticated = false, timeoutMillis = 25000).access_token
+
+    suspend fun syncCanvasToken(credential: CanvasAccessToken?): CanvasAccessToken? =
+        request<CanvasTokenResponse>(HttpMethod.Put, "/auth/canvas-token", buildJsonObject {
+            credential?.let { put("credential", json.encodeToJsonElement(CanvasAccessToken.serializer(), it)) }
+        }.toString(), timeoutMillis = 35000).credential
+
+    @Serializable
+    private class CanvasTokenResponse(val credential: CanvasAccessToken? = null)
     private suspend fun healthInfo(): JsonObject {
         val result = request<JsonObject>(HttpMethod.Get, "/health", authenticated = false)
         if (result["status"]?.jsonPrimitive?.contentOrNull != "ok")

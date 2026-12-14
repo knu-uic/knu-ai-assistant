@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -21,6 +22,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.DatePicker
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DatePickerDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -49,6 +51,8 @@ import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import kr.ac.kongju.knupick.AppController
+import kr.ac.kongju.knupick.data.CounselingCancellation
+import kr.ac.kongju.knupick.data.CounselingCancellationStatus
 import kr.ac.kongju.knupick.data.PortalCounselingDetail
 import kr.ac.kongju.knupick.data.PortalCounselingHistory
 import kr.ac.kongju.knupick.data.PortalCounselingRecord
@@ -64,6 +68,7 @@ internal fun PortalCounselingHistoryCard(
     visible: Boolean,
     available: Boolean,
     modifier: Modifier,
+    cancellations: Map<String, CounselingCancellation>,
     reconnect: () -> Unit,
     open: (PortalCounselingSelection) -> Unit,
 ) {
@@ -82,13 +87,16 @@ internal fun PortalCounselingHistoryCard(
     val historyScroll = rememberLazyListState()
     val reversed = from > to
 
-    LaunchedEffect(available) {
-        if (!available || cacheReady) return@LaunchedEffect
+    val confirmedCancellations = cancellations.filterValues { it.status == CounselingCancellationStatus.Confirmed }.keys
+    LaunchedEffect(available, confirmedCancellations) {
+        if (!available || (cacheReady && confirmedCancellations.isEmpty())) return@LaunchedEffect
         controller.cachedPortalCounselingHistory()?.let {
             result = it
-            from = it.from
-            to = it.to
-            appliedRange = it.from to it.to
+            if (!cacheReady) {
+                from = it.from
+                to = it.to
+                appliedRange = it.from to it.to
+            }
         }
         cacheReady = true
     }
@@ -180,7 +188,7 @@ internal fun PortalCounselingHistoryCard(
         Column(Modifier.fillMaxWidth().weight(1f, fill = false).height(previewHeight)) {
             if (reversed) Caption("종료일은 시작일 이후여야 합니다.")
             if (!available) Caption("학교 계정으로 로그인하면 상담 내역을 볼 수 있습니다.")
-            if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
+            if (loading && items.isNotEmpty()) LinearProgressIndicator(Modifier.fillMaxWidth())
             if (querying && !loading) Caption("상담 내용 저장 중…")
             if (partialCache && !loading) Caption("저장된 내역만 표시됩니다. 전체 내역은 조회로 확인할 수 있습니다.")
             error?.let { Caption(it) }
@@ -196,12 +204,21 @@ internal fun PortalCounselingHistoryCard(
                         val selection = if (record.portal_key != null) cached?.selectionFor(record) else null
                         val action = selection?.let { selected -> { open(selected) } }
                         Box(Modifier.fillMaxWidth().height(rowHeight)) {
-                            PortalCounselingHistoryRow(record, rowHeight, action)
+                            val cancellation = cancellations[record.portal_key]?.status
+                            val status = when (cancellation) {
+                                CounselingCancellationStatus.Pending -> "취소 확인 중"
+                                CounselingCancellationStatus.Unconfirmed -> "취소 확인 필요"
+                                CounselingCancellationStatus.Confirmed -> "취소"
+                                else -> record.status
+                            }
+                            PortalCounselingHistoryRow(record.copy(status = status), rowHeight, action)
                             if (index < items.lastIndex) HorizontalDivider(Modifier.align(Alignment.BottomCenter), color = Background)
                         }
                     }
                 }
-                if (cached != null && items.isEmpty() && !loading) {
+                if (items.isEmpty() && (loading || (available && !cacheReady))) {
+                    LoadingStatus("상담 가져오는 중..", Modifier.align(Alignment.Center).padding(horizontal = 24.dp))
+                } else if (cached != null && items.isEmpty()) {
                     Box(Modifier.align(Alignment.Center)) { Caption("선택한 기간에 저장된 상담 내역이 없습니다.") }
                 }
             }
@@ -289,12 +306,55 @@ internal fun PortalCounselingDetailsCard(
     controller: AppController,
     selection: PortalCounselingSelection,
     available: Boolean,
+    cancellation: CounselingCancellation?,
     reconnect: () -> Unit,
 ) {
+    val scope = rememberCoroutineScope()
     var details by remember(selection) { mutableStateOf<PortalCounselingDetail?>(null) }
     var error by remember(selection) { mutableStateOf<String?>(null) }
     var reconnectRequired by remember(selection) { mutableStateOf(false) }
     var retry by remember(selection) { mutableIntStateOf(0) }
+    var confirmCancel by remember(selection) { mutableStateOf(false) }
+    var queuing by remember(selection) { mutableStateOf(false) }
+    var cancelError by remember(selection) { mutableStateOf<String?>(null) }
+    val record = selection.record
+    val status = cancellation?.status
+    val canceled = status == CounselingCancellationStatus.Confirmed || details?.canceled == true
+    val pending = queuing || status == CounselingCancellationStatus.Pending
+    val canCancel = available && record.canCancel && !canceled && !pending &&
+        (status == null || status == CounselingCancellationStatus.Rejected)
+
+    fun submitCancellation(verify: Boolean) {
+        if (queuing) return
+        queuing = true
+        cancelError = null
+        scope.launch {
+            try {
+                if (verify) controller.checkPortalCounselingCancellation(requireNotNull(record.portal_key))
+                else controller.cancelPortalCounseling(selection)
+            } catch (canceled: CancellationException) {
+                throw canceled
+            } catch (failure: Exception) {
+                cancelError = failure.message ?: "상담 취소 상태를 확인하지 못했습니다."
+            } finally {
+                queuing = false
+            }
+        }
+    }
+
+    if (confirmCancel) AlertDialog(
+        onDismissRequest = { confirmCancel = false },
+        title = { Text("상담을 취소할까요?") },
+        text = { Text("${record.advisor.ifBlank { "선택한 상담자" }} 상담이 학교 포털에서 취소됩니다.") },
+        confirmButton = {
+            TextButton(enabled = canCancel, onClick = {
+                confirmCancel = false
+                submitCancellation(verify = false)
+            }) { Text("상담 취소", color = MaterialTheme.colorScheme.error) }
+        },
+        dismissButton = { TextButton(onClick = { confirmCancel = false }) { Text("돌아가기") } },
+    )
+
     LaunchedEffect(selection, available, retry) {
         if (!available) return@LaunchedEffect
         error = null
@@ -323,30 +383,45 @@ internal fun PortalCounselingDetailsCard(
                     style = MaterialTheme.typography.titleLarge.copy(lineHeight = 29.sp))
             }
         }
-        CounselingDetailSummary(selection.record, detail?.mode)
+        CounselingDetailSummary(if (canceled) record.copy(status = "취소") else record, detail?.mode)
         HorizontalDivider(color = MaterialTheme.colorScheme.outline)
         when {
             !available -> Caption("학교 계정으로 로그인하면 상담 내용을 볼 수 있습니다.")
-            error != null -> {
+            error != null && !canceled -> {
                 Caption(error.orEmpty())
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (reconnectRequired) TextButton(onClick = reconnect) { Text("학교 계정 다시 연결") }
                     TextButton(onClick = { retry++ }) { Text("다시 조회") }
                 }
             }
-            detail == null -> {
-                Caption("상담 내용을 불러오는 중입니다.")
-                LinearProgressIndicator(Modifier.fillMaxWidth())
+            detail == null && !canceled -> Box(Modifier.fillMaxWidth().heightIn(min = 96.dp), contentAlignment = Alignment.Center) {
+                LoadingStatus("상담 내용 가져오는 중..")
             }
-            else -> {
+            detail != null -> {
                 CounselingDetailEntry("Q", "신청 내용", detail.request, "등록된 신청 내용이 없습니다.")
-                HorizontalDivider(Modifier.padding(start = 36.dp), color = MaterialTheme.colorScheme.outline)
-                CounselingDetailEntry(
-                    if (detail.canceled) "!" else "A",
-                    if (detail.canceled) "취소 내용" else "상담 내용 (답변)",
-                    detail.reply, "포털에 등록된 내용이 없습니다.", highlighted = true,
-                )
+                if (!canceled || detail.canceled) {
+                    HorizontalDivider(Modifier.padding(start = 36.dp), color = MaterialTheme.colorScheme.outline)
+                    CounselingDetailEntry(
+                        if (detail.canceled) "!" else "A",
+                        if (detail.canceled) "취소 내용" else "상담 내용 (답변)",
+                        detail.reply, "포털에 등록된 내용이 없습니다.", highlighted = true,
+                    )
+                }
             }
+        }
+        if (pending) LinearProgressIndicator(Modifier.fillMaxWidth())
+        when {
+            status == CounselingCancellationStatus.Confirmed -> Caption("학교 포털에서 상담 취소를 확인했습니다.")
+            pending -> Caption("상담 취소 상태 확인 중…")
+            status == CounselingCancellationStatus.Unconfirmed -> {
+                Caption("포털에서 취소 여부를 아직 확인하지 못했습니다.")
+                TextButton(enabled = available, onClick = { submitCancellation(verify = true) }) { Text("취소 여부 확인") }
+            }
+            status == CounselingCancellationStatus.Rejected -> Caption(cancellation?.message.orEmpty())
+        }
+        cancelError?.let { Caption(it) }
+        if (canCancel) TextButton(onClick = { confirmCancel = true }) {
+            Text("상담 취소", color = MaterialTheme.colorScheme.error)
         }
     }
 }

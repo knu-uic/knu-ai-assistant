@@ -117,29 +117,52 @@
         const left = windows.find(f => f.id === 'LeftFrame' && f.w.Page00?.funcLeft?.fn_runFileMDI);
         if (!left) return '{}';
         if (request.reuse_key) {
-            const matches = f => f.path.startsWith('https://knuis-s.kongju.ac.kr/View/') &&
-                (request.frame ? f.path.endsWith('/' + request.frame + '.html') : !!arr(f, 'G4')?.SUST_TOT_SUM);
+            const matches = path => path?.startsWith('https://knuis-s.kongju.ac.kr/View/') &&
+                path.endsWith('/' + request.frame + '.html');
             const opened = window.__knuPickMenuOpens ||= Object.create(null);
             const previous = opened[request.menu];
+            const frame = windows.find(f => matches(f.path));
+            const awaitTab = request.await_tab === true;
             if (previous?.key === request.reuse_key) {
-                if (!previous.document || windows.some(f => matches(f) &&
-                        f.d !== previous.document)) {
+                if ((frame && frame.d !== previous.document) || (!awaitTab && !previous.document)) {
                     opened[request.menu] = {key: request.reuse_key};
                     return '{"menu_opened":true}';
                 }
-                return '{}';
+                if (!awaitTab || previous.document || previous.frameElement || window.document.getElementById(request.frame) ||
+                    Date.now() - previous.attemptedAt < 1500) return '{}';
             }
-            const frame = windows.find(matches);
             if (frame) {
                 if (request.activate_tab) left.w.Page00.funcLeft.fn_runFileMDI(request.menu, 0);
-                if (request.reuse_eclass_reader && frame.w.__knuEclassBoards?.done && !frame.w.__knuEclassAction) {
+                if (!request.reload_tab && request.reuse_eclass_reader &&
+                    frame.w.__knuEclassBoards?.done && !frame.w.__knuEclassAction) {
                     delete frame.w.__knuEclassBoards;
                     opened[request.menu] = {key: request.reuse_key};
                     return '{"menu_opened":true,"frame_reused":true}';
                 }
+                const reader = window.__knuPickEclassRead;
+                if (reader?.document === frame.d && !reader.done) {
+                    reader.detaching = true;
+                }
                 // Refresh this frame's data and per-operation Webcrea callbacks while retaining its MDI tab.
                 opened[request.menu] = {key: request.reuse_key, document: frame.d};
                 frame.w.location.reload();
+                return '{}';
+            }
+            if (awaitTab) {
+                if (request.reload_tab && previous?.key !== request.reuse_key) {
+                    const tab = windows.flatMap(f => Array.from(f.d.querySelectorAll('iframe,frame')))
+                        .find(element => matches(element.src));
+                    if (tab) {
+                        // A network error can replace the frame document while the MDI tab retains its URL.
+                        opened[request.menu] = {key: request.reuse_key, frameElement: tab};
+                        tab.src = tab.src;
+                        return '{}';
+                    }
+                }
+                // The integrated shell can be visible before the menu's data has initialized.
+                // Wait for the requested frame instead of treating an early dispatch as success.
+                opened[request.menu] = {key: request.reuse_key, attemptedAt: Date.now()};
+                try { left.w.Page00.funcLeft.fn_runFileMDI(request.menu, 0); } catch (_) {}
                 return '{}';
             }
             opened[request.menu] = {key: request.reuse_key};
@@ -347,7 +370,9 @@
     }
     if (request.op === 'eclass_boards' || request.op === 'eclass_action') {
         const frame = windows.find(f => f.path === 'https://knuis-s.kongju.ac.kr/View/HAKSA/HE/HECV/WHHECV0170.html');
-        if (!frame) return '{"waiting_for":"eclass_frame"}';
+        if (!frame || (request.tab_read_key && frame.d.readyState !== 'complete')) {
+            return '{"waiting_for":"eclass_frame"}';
+        }
         const w = frame.w;
         const viewer = String(w.L_USER_ID ?? '').trim();
         if (!viewer) return '{"waiting_for":"eclass_viewer"}';
@@ -659,15 +684,36 @@
         }));
         if (!specs.length || !w.Page00?.G1?.Data?.OnCLICK || !courseGrid._Set_RowNo ||
             specs.some(spec => typeof spec.grid?.MSVDataParser !== 'function')) return '{"waiting_for":"eclass_grids"}';
-        if (w.__knuEclassBoards) {
-            const job = w.__knuEclassBoards;
-            return JSON.stringify(job.done ? { success: true, data: job.snapshot } : { working: true });
+        const readKey = request.tab_read_key;
+        const existing = readKey ? window.__knuPickEclassRead : w.__knuEclassBoards;
+        const prior = existing && (!readKey || existing.key === readKey) ? existing : null;
+        const working = job => JSON.stringify(readKey ? {
+            working: true, progress: job.next,
+            retry_tab: job.reloadRequested || undefined,
+            data: Object.keys(job.snapshot.courses).length > (request.boards_seen || 0) ? job.snapshot : undefined,
+        } : { working: true });
+        if (prior?.done || (prior && (!readKey || prior.document === frame.d))) {
+            return prior.done ? JSON.stringify({ success: true, data: prior.snapshot,
+                skipped: readKey ? prior.skipped : undefined }) : working(prior);
         }
-
         const matches = request.courses.map(matchCourse).filter(Boolean);
-        const snapshot = { year, semester, courses: {} };
-        if (request.category != null) snapshot.incomplete = true;
-        const job = w.__knuEclassBoards = { snapshot, done: false };
+        const unique = matches.filter(course => matches.filter(other => other.row === course.row).length === 1);
+        const snapshot = prior?.snapshot || { year, semester, courses: {} };
+        if (snapshot.year !== year || snapshot.semester !== semester) return '{"error":"wrong_course"}';
+        if (request.category != null || unique.length !== request.courses.length) snapshot.incomplete = true;
+        const job = prior || { key: readKey, snapshot, done: false, next: 0,
+            retried: false, skipped: 0, courseIds: unique.map(course => course.id) };
+        if (prior?.inFlight && !prior.reloadRequested) {
+            // The common reader restarted a stalled tab before Webcrea returned a result.
+            job.retried = true;
+        }
+        job.document = frame.d;
+        job.detaching = false;
+        job.reloadRequested = false;
+        job.inFlight = false;
+        w.__knuEclassBoards = job;
+        if (readKey) window.__knuPickEclassRead = job;
+        const currentDocument = () => job.document === frame.d && !job.reloadRequested && !job.detaching;
 
         async function readCourse(course) {
             const restore = [];
@@ -680,18 +726,20 @@
                         const result = original.apply(this, args);
                         const rows = this.arrData;
                         if (Array.isArray(rows?.SUBJ_CD) && rows.SUBJ_CD.every((code, i) =>
-                            String(code) === course.code && section(value(rows, 'DECS_NO', i)) === course.section)) resolve();
+                            String(code) === course.code && section(value(rows, 'DECS_NO', i)) === course.section)) resolve(rows);
                         return result;
                     };
                     restore.push(() => { grid.MSVDataParser = original; });
                 })));
                 selectCourse(course);
-                await Promise.race([loaded, new Promise((_, reject) => {
+                const datasets = await Promise.race([loaded, new Promise((_, reject) => {
                     timer = w.setTimeout(() => reject(Error('query_timeout')), 8000);
                 })]);
                 const boards = {};
-                for (const { category, grid, prefix, author, date } of specs) {
-                    const rows = grid.arrData;
+                // Webcrea changes Array.prototype.entries on the integrated portal page.
+                for (let index = 0; index < specs.length; index++) {
+                    const { category, prefix, author, date } = specs[index];
+                    const rows = datasets[index];
                     const ids = new Set();
                     const posts = rows.SUBJ_CD.map((_, i) => ({
                         id: value(rows, prefix + '_NO', i),
@@ -703,7 +751,8 @@
                         submission: value(rows, 'SUBMT_YN', i).slice(0, 12),
                         submitted_at: value(rows, 'SUBMT_DTTM', i).slice(0, 45),
                     })).filter(post => {
-                        if (!post.id || !post.title || ids.has(post.id)) return false;
+                        if (!post.id || !post.title) throw Error('invalid_board_row');
+                        if (ids.has(post.id)) return false;
                         ids.add(post.id);
                         return true;
                     });
@@ -733,9 +782,38 @@
         }
         (async () => {
             try {
-                for (const course of matches) {
-                    if (matches.filter(other => other.row === course.row).length !== 1) continue;
-                    snapshot.courses[course.id] = await readCourse(course);
+                for (; job.next < job.courseIds.length; job.next++) {
+                    const course = unique.find(candidate => candidate.id === job.courseIds[job.next]);
+                    if (!course) {
+                        snapshot.incomplete = true;
+                        job.retried = false;
+                        job.skipped++;
+                        continue;
+                    }
+                    job.inFlight = true;
+                    try {
+                        const boards = await readCourse(course);
+                        if (!currentDocument()) return;
+                        snapshot.courses[course.id] = boards;
+                        job.inFlight = false;
+                        job.retried = false;
+                    } catch (error) {
+                        if (!readKey) throw error;
+                        if (!currentDocument()) return;
+                        job.inFlight = false;
+                        if (!job.retried && error?.message === 'query_timeout') job.retried = true;
+                        else {
+                            job.next++;
+                            job.skipped++;
+                            job.retried = false;
+                            snapshot.incomplete = true;
+                        }
+                        if (job.next >= job.courseIds.length) break;
+                        // Ask the common reader for a fresh tab document before another selection.
+                        // A late response with no rows cannot identify its original course.
+                        job.reloadRequested = true;
+                        return;
+                    }
                     if (JSON.stringify(snapshot).length > 150000) {
                         delete snapshot.courses[course.id];
                         snapshot.incomplete = true;
@@ -743,48 +821,156 @@
                     }
                 }
             } catch (_) { snapshot.incomplete = true; }
-            finally { job.done = true; }
+            finally { if (currentDocument()) job.done = true; }
         })();
-        return JSON.stringify({ working: true });
+        return working(job);
     }
-    // Earlier MDI tabs also contain unrelated grids named G4. Match graduation's actual columns.
-    const target = windows.find(f => request.frame ? (f.id === request.frame || f.path.includes(request.frame)) : !!arr(f, 'G4')?.SUST_TOT_SUM);
+    const frame = request.kind === 1 ? 'WHHSKV0580' : request.frame;
+    const target = windows.find(f => f.path.startsWith('https://knuis-s.kongju.ac.kr/View/') &&
+        f.path.endsWith('/' + frame + '.html'));
     if (!target) return '{}';
-    if (request.op === 'search_all') {
-        // The iframe can exist before Webcrea has registered its search controls.
-        if (target.d.readyState !== 'complete') return '{}';
-        const b = target.w.Page00?.F_TOPMENU?.BTN_SRCH;
-        if (typeof b?.OnCLICK !== 'function' || target.d.getElementById('F_TOPMENU.BTN_SRCH')?.disabled) return '{}';
-        try {
-            const runtime = target.w.Webcrea;
-            if (!runtime?.GetObjectById('G1')) return '{}';
-            let selected = false;
-            for (const select of target.d.querySelectorAll('select')) {
-                const option = Array.from(select.options).find(o => o.text.trim() === '전체');
-                if (!option || select.disabled || option.disabled) continue;
-                select.value = option.value;
-                select.dispatchEvent(new target.w.Event('change', { bubbles: true }));
-                selected = select.value === option.value;
-                break;
+    if (request.kind === 1) {
+        const runtime = target.w.Webcrea;
+        const form = runtime?.GetObjectById('F_SRCH');
+        const timetable = runtime?.GetObjectById('G1');
+        const getTerm = () => ({
+            year: Number(form?.GetValue('YYYY')),
+            semester: Number(form?.GetValue('SHTM')),
+        });
+        const queriedTerm = () => ({ year: Number(target.w.L_YYYY), semester: Number(target.w.L_SHTM) });
+        const validTerm = term => Number.isInteger(term?.year) && term.year >= 1000 && term.year <= 9999 &&
+            Number.isInteger(term.semester) && term.semester >= 1 && term.semester <= 4;
+        const matchesTerm = (a, b) => a.year === b.year && a.semester === b.semester;
+        const extract = (dataset, term) => {
+            const clean = x => x.replace(/<br>/g, ' ').replace(/\s+/g, ' ').trim();
+            const days = request.specs.TIMETABLE_DAYS;
+            const rows = [['교시', ...days.map(([, label]) => label)]];
+            for (let i = 0; i < (dataset?.LTTM_CD?.length ?? 0); i++) {
+                rows.push([clean(value(dataset, 'LTTM_CD', i)), ...days.map(([col]) => clean(value(dataset, col, i)))]);
             }
-            if (!selected) {
-                const semesterId = 'F_SRCH1.S_SHTM';
-                const options = target.d.getElementById('_my_selectbox_items_' + semesterId);
-                const all = options && Array.from(options.querySelectorAll('li[role="selectboxitem"]'))
-                    .find(item => (item.getAttribute('svalue') || item.textContent).trim() === '전체');
-                const code = all?.getAttribute('code');
-                const semester = target.d.getElementById(semesterId);
-                if (code == null || !semester || semester.disabled) return '{}';
-                const isAll = () => semester.value.trim() === '전체' && semester.getAttribute('code') === code;
-                if (!isAll()) all.click();
-                selected = isAll();
-            }
-            if (!selected) return '{}';
-            b.OnCLICK();
-            return JSON.stringify({ requested: true });
-        } catch (_) {
-            return JSON.stringify({ requested: false, search_error: true });
+            return [{ frame_url: target.path, frame_name: target.id, rows, term }];
+        };
+        if (!form?.GetValue || !timetable) return '{}';
+        const win = target.w;
+        const selectedTerm = request.op === 'timetable_term';
+        const reported = queriedTerm();
+        const current = request.current_regular_term;
+        const outdated = validTerm(current) && (!validTerm(reported) || reported.year < current.year ||
+            (reported.year === current.year && current.semester === 2 && [1, 3].includes(reported.semester)));
+        const query = win.__knuPickTimetableQuery;
+        if (query && query.key === request.reuse_key) {
+            if (query.failed) return '{"retry_tab":true}';
+            return query.data ? JSON.stringify({ success: true, data: query.data }) : '{"progress":1}';
         }
+        if (selectedTerm || outdated) {
+            const term = selectedTerm ? request.term : current;
+            const invalid = '{"invalid_timetable_term":true}';
+            if (!validTerm(term)) return invalid;
+            const selectedStudent = String(form.GetValue('STD_NO') ?? '').trim();
+            const start = win.FuncPage00_G1_OnQUERY;
+            const complete = win.FuncPage00_G1_OnPOSTQUERY;
+            if (target.d.readyState !== 'complete' || !selectedStudent || selectedStudent !== request.student_id ||
+                typeof start !== 'function' || typeof complete !== 'function') return '{}';
+            const search = win.Page00?.F_TOPMENU?.BTN_SRCH;
+            const button = target.d.getElementById('F_TOPMENU.BTN_SRCH');
+            const options = target.d.getElementById('_my_selectbox_items_F_SRCH.SHTM');
+            if (!form.SetValue || typeof search?.OnCLICK !== 'function' || !button || button.disabled || !options) return '{}';
+            const option = Array.from(options.querySelectorAll('li[role="selectboxitem"]'))
+                .find(item => Number(item.getAttribute('code')) === term.semester);
+            if (!option) return invalid;
+            form.SetValue('YYYY', String(term.year));
+            if (getTerm().semester !== term.semester) option.click();
+            if (!matchesTerm(getTerm(), term)) return invalid;
+            const pending = win.__knuPickTimetableQuery = {key: request.reuse_key, data: null, failed: false};
+            // Webcrea takes the callback by value inside OnQUERY. Attach it only to this selected term's request.
+            win.FuncPage00_G1_OnQUERY = function (...args) {
+                if (!matchesTerm(queriedTerm(), term)) return start.apply(this, args);
+                win.FuncPage00_G1_OnPOSTQUERY = function (response, grid, serviceError) {
+                    const result = complete.apply(this, arguments);
+                    if (serviceError || (response && (response.status !== 200 &&
+                        !(response.status === 0 && response.responseText) ||
+                        /^\s*(?:<!doctype\s+html|<html\b)/i.test(response.responseText || '')))) {
+                        pending.failed = true;
+                        return result;
+                    }
+                    const dataset = arr(target, 'G1');
+                    if (Array.isArray(dataset?.LTTM_CD) || timetable.RecordCount?.() === 0) {
+                        pending.data = extract(dataset, term);
+                    } else pending.failed = true;
+                    return result;
+                };
+                try { return start.apply(this, args); }
+                finally { win.FuncPage00_G1_OnPOSTQUERY = complete; }
+            };
+            try { search.OnCLICK(); }
+            catch (_) { pending.failed = true; }
+            finally { win.FuncPage00_G1_OnQUERY = start; }
+            return pending.failed ? '{"retry_tab":true}' : '{"progress":1}';
+        }
+        const dataset = arr(target, 'G1');
+        if (!validTerm(reported) || !dataset?.LTTM_CD?.length) return '{}';
+        return JSON.stringify({ success: true, data: extract(dataset, reported) });
+    }
+    if (request.op === 'search_all') {
+        const win = target.w;
+        const callbacks = ['G1', 'G2', 'G3'].map(id => 'FuncPage00_' + id + '_OnPOSTQUERY');
+        const pending = win.__knuPickCumulativeQuery;
+        if (!pending || pending.key !== request.reuse_key) {
+            // The iframe can exist before Webcrea has registered its search controls.
+            if (target.d.readyState !== 'complete') return '{}';
+            const b = win.Page00?.F_TOPMENU?.BTN_SRCH;
+            if (typeof b?.OnCLICK !== 'function' || target.d.getElementById('F_TOPMENU.BTN_SRCH')?.disabled) return '{}';
+            try {
+                const student = win._my_Page00_F_SRCH1?.GetValue?.('S_STD_NO');
+                if (!student || String(student).trim() !== request.student_id) return '{}';
+                if (callbacks.some(name => typeof win[name] !== 'function')) return '{}';
+                let selected = false;
+                for (const select of target.d.querySelectorAll('select')) {
+                    const option = Array.from(select.options).find(o => o.text.trim() === '전체');
+                    if (!option || select.disabled || option.disabled) continue;
+                    select.value = option.value;
+                    select.dispatchEvent(new target.w.Event('change', { bubbles: true }));
+                    selected = select.value === option.value;
+                    break;
+                }
+                if (!selected) {
+                    const semesterId = 'F_SRCH1.S_SHTM';
+                    const options = target.d.getElementById('_my_selectbox_items_' + semesterId);
+                    const all = options && Array.from(options.querySelectorAll('li[role="selectboxitem"]'))
+                        .find(item => (item.getAttribute('svalue') || item.textContent).trim() === '전체');
+                    const code = all?.getAttribute('code');
+                    const semester = target.d.getElementById(semesterId);
+                    if (code == null || !semester || semester.disabled) return '{}';
+                    const isAll = () => semester.value.trim() === '전체' && semester.getAttribute('code') === code;
+                    if (!isAll()) all.click();
+                    selected = isAll();
+                }
+                if (!selected) return '{}';
+                const query = win.__knuPickCumulativeQuery = { key: request.reuse_key, completed: 0, failed: false };
+                for (const name of callbacks) {
+                    const complete = win[name];
+                    win[name] = function (response, grid, serviceError) {
+                        win[name] = complete;
+                        try {
+                            const result = complete.apply(this, arguments);
+                            if (serviceError || (response && response.status !== 200 &&
+                                !(response.status === 0 && response.responseText))) query.failed = true;
+                            query.completed++;
+                            return result;
+                        } catch (error) {
+                            query.failed = true;
+                            throw error;
+                        }
+                    };
+                }
+                b.OnCLICK();
+                return '{"progress":1}';
+            } catch (_) {
+                return '{"retry_tab":true}';
+            }
+        }
+        if (pending.failed) return '{"retry_tab":true}';
+        if (pending.completed < callbacks.length) return JSON.stringify({progress: 1 + pending.completed});
     }
     const raw = {}, codeMap = {};
     for (const id of ['F_SRCH', 'G1', 'G2', 'G3', 'G4', 'F1']) { const a = arr(target, id); if (a) raw[id] = a; }
@@ -794,13 +980,13 @@
     });
     let data = null;
     const s = request.specs;
-    if (request.kind === 0 && count(raw.F_SRCH) && value(raw.F_SRCH, 'NM') && value(raw.F_SRCH, 'SUST_NM')) {
-        data = { student_id: value(raw.F_SRCH, 'STD_NO').trim(), name: value(raw.F_SRCH, 'NM').trim(), major: value(raw.F_SRCH, 'SUST_NM').trim(), year: value(raw.F_SRCH, 'SYEAR') };
-    }
-    if (request.kind === 1 && raw.G1?.LTTM_CD?.length) {
-        const clean = x => x.replace(/<br>/g, ' ').replace(/\s+/g, ' ').trim();
-        data = [{ frame_url: target.path, frame_name: target.id, rows: [['교시', ...s.TIMETABLE_DAYS.map(([, label]) => label)],
-            ...raw.G1.LTTM_CD.map((_, i) => [clean(value(raw.G1, 'LTTM_CD', i)), ...s.TIMETABLE_DAYS.map(([col]) => clean(value(raw.G1, col, i)))])] }];
+    if (request.kind === 0 && count(raw.F_SRCH)) {
+        const student_id = value(raw.F_SRCH, 'STD_NO').trim(), name = value(raw.F_SRCH, 'NM').trim();
+        const major = value(raw.F_SRCH, 'SUST_NM').trim(), year = value(raw.F_SRCH, 'SYEAR');
+        const numericYear = year.match(/\d+/)?.[0];
+        if (student_id && name && major && numericYear !== undefined && Number(numericYear) <= 12) {
+            data = { student_id, name, major, year };
+        }
     }
     if (request.kind === 2 && count(raw.G1) && value(raw.G1, '년도')) {
         data = { frame_url: target.path, grids: { G1: grid(raw.G1, s.GRADE_DIST_G1_SPEC, codeMap, '학기별 성적') },

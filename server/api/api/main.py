@@ -40,6 +40,9 @@ async def _prepare_managed_embedding() -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    from api.academic_events import AcademicEvents
+
+    app.state.academic_events = AcademicEvents()
     await pool.open()
     engine = supervise()
     await anyio.to_thread.run_sync(engine.__enter__)
@@ -50,6 +53,7 @@ async def lifespan(app: FastAPI):
         async with mcp_app.router.lifespan_context(mcp_app):
             yield
     finally:
+        await app.state.academic_events.close()
         from api import document_model
         document_model.unload()
         mcp_asgi_app.app = None

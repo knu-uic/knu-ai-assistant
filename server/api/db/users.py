@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 
+from db.academic import merge_academic
 from db.pool import sync_pool
 from db.interest_settings import interest_settings_record
 
@@ -94,27 +95,40 @@ def upsert_user(
     timetable: list | None = None,
     grade_distribution: dict | None = None,
     cumulative_grades: dict | None = None,
+    *,
+    academic_observed_at: dict[str, int] | None = None,
 ):
+    observations = academic_observed_at or {}
+    values = {"profile": {"name": name, "major": major, "year": year}, "timetable": timetable,
+              "graduation_credits": graduation_credits, "grade_distribution": grade_distribution,
+              "cumulative_grades": cumulative_grades}
+
+    def legacy_json(field):
+        value = values[field]
+        return json.dumps(value, ensure_ascii=False) if value is not None and field not in observations else None
+
+    legacy_profile = (None, None, None) if "profile" in observations else (name, major, year)
     favorites_csv = ",".join(favorite_courses) if favorite_courses is not None else None
-    credits_json = json.dumps(graduation_credits, ensure_ascii=False) if graduation_credits is not None else None
-    timetable_json = json.dumps(timetable, ensure_ascii=False) if timetable is not None else None
-    grade_distribution_json = json.dumps(grade_distribution, ensure_ascii=False) if grade_distribution is not None else None
-    cumulative_grades_json = json.dumps(cumulative_grades, ensure_ascii=False) if cumulative_grades is not None else None
     with sync_pool.connection() as conn:
         conn.execute("""
             INSERT INTO users (student_id, name, major, year, favorite_courses, graduation_credits, timetable, grade_distribution_json, cumulative_grades_json)
             VALUES (%s, %s, %s, %s, COALESCE(%s, ''), %s, %s, %s, %s)
             ON CONFLICT (student_id) DO UPDATE SET
-                name = COALESCE(EXCLUDED.name, users.name),
-                major = COALESCE(EXCLUDED.major, users.major),
-                year = COALESCE(EXCLUDED.year, users.year),
-                favorite_courses = CASE WHEN EXCLUDED.favorite_courses IS NOT NULL AND EXCLUDED.favorite_courses <> '' THEN EXCLUDED.favorite_courses ELSE users.favorite_courses END,
-                graduation_credits = COALESCE(EXCLUDED.graduation_credits, users.graduation_credits),
-                timetable = COALESCE(EXCLUDED.timetable, users.timetable),
-                grade_distribution_json = COALESCE(EXCLUDED.grade_distribution_json, users.grade_distribution_json),
-                cumulative_grades_json = COALESCE(EXCLUDED.cumulative_grades_json, users.cumulative_grades_json);
-        """, (student_id, name, major, year, favorites_csv, credits_json, timetable_json, grade_distribution_json, cumulative_grades_json))
-        conn.commit()
+                name = CASE WHEN users.academic_observed_at ? 'profile' THEN users.name
+                           ELSE COALESCE(NULLIF(NULLIF(users.name, ''), '이름 미설정'), EXCLUDED.name, users.name) END,
+                major = CASE WHEN users.academic_observed_at ? 'profile' THEN users.major
+                            ELSE COALESCE(NULLIF(users.major, ''), EXCLUDED.major, users.major) END,
+                year = CASE WHEN users.academic_observed_at ? 'profile' THEN users.year
+                           ELSE COALESCE(users.year, EXCLUDED.year) END,
+                favorite_courses = COALESCE(NULLIF(EXCLUDED.favorite_courses, ''), users.favorite_courses),
+                graduation_credits = COALESCE(users.graduation_credits, EXCLUDED.graduation_credits),
+                timetable = COALESCE(users.timetable, EXCLUDED.timetable),
+                grade_distribution_json = COALESCE(users.grade_distribution_json, EXCLUDED.grade_distribution_json),
+                cumulative_grades_json = COALESCE(users.cumulative_grades_json, EXCLUDED.cumulative_grades_json)
+        """, (student_id, *legacy_profile, favorites_csv, legacy_json("graduation_credits"), legacy_json("timetable"),
+              legacy_json("grade_distribution"), legacy_json("cumulative_grades")))
+        if observations:
+            merge_academic(conn, student_id, values, observations)
 
 
 def set_favorite_courses(student_id: str, courses: list[str]) -> None:
@@ -137,11 +151,16 @@ def save_device_portal_data(
         return json.dumps(value, ensure_ascii=False) if value is not None else None
     with sync_pool.connection() as conn:
         row = conn.execute(
-            """UPDATE users SET name=%s, major=%s, year=%s,
-                timetable=COALESCE(%s::jsonb, timetable),
-                grade_distribution_json=COALESCE(%s::jsonb, grade_distribution_json),
-                cumulative_grades_json=COALESCE(%s::jsonb, cumulative_grades_json),
-                graduation_credits=COALESCE(%s::jsonb, graduation_credits)
+            """UPDATE users SET
+                name=CASE WHEN academic_observed_at ? 'profile' THEN name
+                          ELSE COALESCE(NULLIF(NULLIF(name, ''), '이름 미설정'), %s, name) END,
+                major=CASE WHEN academic_observed_at ? 'profile' THEN major
+                           ELSE COALESCE(NULLIF(major, ''), %s, major) END,
+                year=CASE WHEN academic_observed_at ? 'profile' THEN year ELSE COALESCE(year, %s) END,
+                timetable=COALESCE(timetable, %s::jsonb),
+                grade_distribution_json=COALESCE(grade_distribution_json, %s::jsonb),
+                cumulative_grades_json=COALESCE(cumulative_grades_json, %s::jsonb),
+                graduation_credits=COALESCE(graduation_credits, %s::jsonb)
                 WHERE student_id=%s RETURNING student_id""",
             (data["name"], data["major"], data["year"], encoded("timetable"), encoded("grade_distribution"),
                 encoded("cumulative_grades"), encoded("graduation_credits"), student_id),

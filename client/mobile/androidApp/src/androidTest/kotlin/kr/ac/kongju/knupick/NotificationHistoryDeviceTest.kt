@@ -70,7 +70,7 @@ class NotificationHistoryDeviceTest {
             fresh.markRead(owner, lms.key)
             fresh.add(owner, lms.copy(receivedAt = 53))
             val reopened = AndroidNotificationHistory(context)
-            assertEquals(listOf(lms.copy(isRead = true)), reopened.read(owner).filter { it.isRead })
+            assertEquals(listOf(lms.copy(isRead = true, isSeen = true)), reopened.read(owner).filter { it.isRead })
             assertEquals(lms, reopened.read(otherOwner).single())
 
             reopened.dismiss(owner, "notice:51")
@@ -79,6 +79,37 @@ class NotificationHistoryDeviceTest {
             fresh.clear(owner)
             assertTrue(fresh.read(owner).isEmpty())
             assertEquals(listOf(lms), fresh.read(otherOwner))
+        } finally {
+            base.deleteSharedPreferences(name)
+        }
+    }
+
+    @Test fun marksAllNotificationsSeenWithoutMarkingThemRead() {
+        val base = InstrumentationRegistry.getInstrumentation().targetContext
+        val name = "recent_notifications_seen_test_${UUID.randomUUID()}"
+        val context = object : ContextWrapper(base) {
+            override fun getSharedPreferences(nameToRead: String?, mode: Int) =
+                super.getSharedPreferences(if (nameToRead == AndroidNotificationHistory.PREFERENCES) name else nameToRead, mode)
+        }
+        val owner = "https://knu.example\nstudent"
+        val otherOwner = "https://knu.example\nother"
+        try {
+            val history = AndroidNotificationHistory(context)
+            val first = RecentNotification("notice:1", "공지 1", "안내", 1L, noticeId = 1L)
+            val second = RecentNotification("notice:2", "공지 2", "안내", 2L, noticeId = 2L)
+            history.add(owner, first)
+            history.add(owner, second)
+            history.add(otherOwner, first)
+
+            history.markAllSeen(owner)
+            val reopened = AndroidNotificationHistory(context)
+            assertTrue(reopened.read(owner).all { it.isSeen })
+            assertTrue(reopened.read(owner).none { it.isRead })
+            assertTrue(reopened.read(otherOwner).none { it.isSeen })
+
+            val incoming = RecentNotification("notice:3", "공지 3", "새 공지", 3L, noticeId = 3L)
+            reopened.add(owner, incoming)
+            assertEquals(listOf(incoming.key), reopened.read(owner).filter { !it.isSeen }.map { it.key })
         } finally {
             base.deleteSharedPreferences(name)
         }

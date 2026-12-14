@@ -473,7 +473,20 @@ def parse_timetable_data(context) -> list[dict] | None:
         period = _tt_clean(_av(arr, "LTTM_CD", i))
         row = [period] + [_tt_clean(_av(arr, day, i)) for day, _ in TIMETABLE_DAYS]
         rows.append(row)
-    return [{"frame_url": frame.url, "frame_name": frame.name or "", "rows": rows}]
+    timetable = {"frame_url": frame.url, "frame_name": frame.name or "", "rows": rows}
+    try:
+        term = frame.evaluate("""() => {
+            const year = Number(window.L_YYYY);
+            const semester = Number(window.L_SHTM);
+            if (!Number.isInteger(year) || year < 1000 || year > 9999 ||
+                !Number.isInteger(semester) || semester < 1 || semester > 4) return null;
+            return {year, semester};
+        }""")
+        if term:
+            timetable["term"] = term
+    except Exception:
+        pass
+    return [timetable]
 
 def run_portal_sync(
     student_id: str,
@@ -616,6 +629,7 @@ def run_portal_sync(
             major = base_profile.get("major")
             year = None
             profile_error = None
+            academic_observed_at: dict[str, int] = {}
             try:
                 print("[3/9] 나의 학적자료 진입 (fn_runFileMDI)...", flush=True)
                 _step("학적정보 가져오는 중")
@@ -633,6 +647,7 @@ def run_portal_sync(
                         "나의 학적자료(WHHHJV0210)에서 F_SRCH를 찾지 못했습니다."
                     )
                 name, major, year = parse_profile_data(profile_frame)
+                academic_observed_at["profile"] = time.time_ns() // 1_000_000
                 print(
                     f"[3/9] 공식 학적정보 파싱 완료: "
                     f"{name} ({major}, {year}학년)",
@@ -656,6 +671,7 @@ def run_portal_sync(
                 knuis_page.wait_for_timeout(3000)
                 wait_for_grid_rows(context, "WHHSKV", "G1", timeout_sec=30)
                 timetable_json = parse_timetable_data(context)
+                academic_observed_at["timetable"] = time.time_ns() // 1_000_000
                 print(f"[4/9] 시간표 파싱 완료 (테이블 수: {len(timetable_json) if timetable_json else 0})", flush=True)
             except Exception as te:
                 print(f"시간표 연동 중 오류 발생: {te}", file=sys.stderr, flush=True)
@@ -669,6 +685,7 @@ def run_portal_sync(
                 knuis_page.wait_for_timeout(3000)
                 wait_for_grid_rows(context, "WHHSJV0275", "G1", timeout_sec=30)
                 grade_distribution_json = parse_grade_distribution(context)
+                academic_observed_at["grade_distribution"] = time.time_ns() // 1_000_000
                 print(f"[5/9] 나의 성적분포 파싱 완료 (그리드 수: {len(grade_distribution_json['grids']) if grade_distribution_json else 0})", flush=True)
             except Exception as ge:
                 print(f"나의 성적분포 연동 중 오류 발생: {ge}", file=sys.stderr, flush=True)
@@ -695,6 +712,7 @@ def run_portal_sync(
                         pass
                 wait_for_grid_rows(context, "WHHSJV0270", "G1", timeout_sec=20)
                 cumulative_grades_json = parse_cumulative_grades(context)
+                academic_observed_at["cumulative_grades"] = time.time_ns() // 1_000_000
                 print(f"[6/9] 누적성적조회 파싱 완료 (그리드 수: {len(cumulative_grades_json['grids']) if cumulative_grades_json else 0})", flush=True)
             except Exception as ce:
                 print(f"누적성적조회 연동 중 오류 발생: {ce}", file=sys.stderr, flush=True)
@@ -728,6 +746,7 @@ def run_portal_sync(
                 if graduation_frame is None:
                     raise RuntimeError("졸업학점 데이터(G4)를 찾지 못했습니다.")
                 grad_json = parse_graduation_credits(graduation_frame)
+                academic_observed_at["graduation_credits"] = time.time_ns() // 1_000_000
                 print("[7/9] 졸업학점 파싱 완료", flush=True)
             except Exception as gae:
                 print(
@@ -773,6 +792,7 @@ def run_portal_sync(
                     timetable=timetable_json,
                     grade_distribution=grade_distribution_json,
                     cumulative_grades=cumulative_grades_json,
+                    academic_observed_at=academic_observed_at,
                 )
             if profile_error:
                 message = f"포털 프로필 동기화 실패: {profile_error}"

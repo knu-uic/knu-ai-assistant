@@ -15,6 +15,7 @@ class LmsPlayerActivity : ComponentActivity() {
         const val DIRECT_PLAYER = "direct_player"
         const val TITLE = "page_title"
     }
+    private val filePicker = LmsFilePicker(this)
     private var viewer: SchoolLmsPlayerView? = null
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -24,7 +25,7 @@ class LmsPlayerActivity : ComponentActivity() {
         val request = LmsPageRequest(id, url, intent.getStringExtra(TITLE) ?: "학교 강의실",
             intent.getBooleanExtra(DIRECT_PLAYER, false))
         setResult(RESULT_OK, Intent().putExtra(COURSE_ID, id))
-        viewer = SchoolLmsPlayerView(this, request, inlineMode = false, onClosed = ::finish)
+        viewer = SchoolLmsPlayerView(this, request, filePicker, inlineMode = false, onClosed = ::finish)
         setContentView(viewer)
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() { if (viewer?.handleBack() != true) finish() }

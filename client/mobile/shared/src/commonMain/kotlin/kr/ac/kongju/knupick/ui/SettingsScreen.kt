@@ -122,9 +122,7 @@ internal enum class SettingsPage(val title: String, val icon: Int) {
             else -> "설정 목록으로 돌아가기"
         }
         val pageTitle = page?.title ?: "설정"
-        PageTitle(pageTitle, onBack = back, backDescription = backDescription) {
-            if (page != SettingsPage.LmsAlerts) RecentNotificationsButton()
-        }
+        PageTitle(pageTitle, onBack = back, backDescription = backDescription)
         Box(Modifier.weight(1f).fillMaxWidth()) {
             when (page) {
                 null -> SettingsMenu(

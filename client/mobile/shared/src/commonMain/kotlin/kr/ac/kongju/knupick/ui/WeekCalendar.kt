@@ -35,8 +35,7 @@ private val courseColors = listOf(Color(0xFFE1EDFF), Color(0xFFE2F3EA), Color(0x
                 Text(lesson.room.ifBlank { "강의실 정보 없음" })
             } }, confirmButton = { TextButton(onClick = { selected = null }) { Text("닫기") } })
     }
-    Column(modifier.clip(RoundedCornerShape(12.dp)).background(Color.White)
-        .border(1.dp, Color(0xFFE2E8F1), RoundedCornerShape(12.dp))) {
+    Column(modifier) {
         Row(Modifier.fillMaxWidth().height(32.dp).background(Soft), verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.width(42.dp), contentAlignment = Alignment.Center) { Text("교시", color = Muted, fontSize = 10.sp) }
             grid.days.forEach { day -> Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
@@ -50,7 +49,9 @@ private val courseColors = listOf(Color(0xFFE1EDFF), Color(0xFFE2F3EA), Color(0x
                     contentAlignment = Alignment.Center) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Text(row.period, fontSize = 9.sp, fontWeight = FontWeight.SemiBold, color = Muted, maxLines = 1)
-                        Text(row.time.substringBefore('~'), fontSize = 8.sp, color = Muted, maxLines = 1)
+                        if (row.time.isNotBlank()) {
+                            Text(row.time.substringBefore('~'), fontSize = 8.sp, color = Muted, maxLines = 1)
+                        }
                     }
                 } }
             }
